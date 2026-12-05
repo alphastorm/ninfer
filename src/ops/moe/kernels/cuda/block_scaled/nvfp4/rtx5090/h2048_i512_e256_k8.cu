@@ -2,6 +2,7 @@
 
 #include "core/pdl.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_decode.cuh"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/slot_sum.cuh"
 #include "ops/linear/swiglu/paired_output.cuh"
 #include "ops/common/host/launch.h"
 #include "ops/moe/kernels/cuda/block_scaled/clamped/nvfp4/a16.cuh"
@@ -118,23 +119,12 @@ __global__ void prepare_a4_input(const __nv_bfloat16* x, A4InputStorage s, float
     }
 }
 
-// Expert CTAs own disjoint (slot, token) rows. Missing local experts write nothing.
 __global__ void sum_a4_slots(float4* planes, const int* packed, const int* ids,
                              const unsigned* physical, int tokens) {
     const int column = blockIdx.x * blockDim.x + threadIdx.x, token = blockIdx.y;
     const int index = token * (H / 4) + column;
-    float4 sum{};
-#pragma unroll
-    for (int slot = 0; slot < K; ++slot) {
-        const int a = token * K + slot;
-        if (packed[a] < 0 || (physical && physical[ids[a]] == UINT32_MAX)) continue;
-        const auto value = planes[(slot * tokens) * (H / 4) + index];
-        sum.x += value.x;
-        sum.y += value.y;
-        sum.z += value.z;
-        sum.w += value.w;
-    }
-    planes[index] = sum;
+    planes[index] = sum_a4_row<K>(planes + index, tokens * (H / 4), packed + token * K,
+                                  ids + token * K, physical);
 }
 
 template <class Output>
