@@ -85,6 +85,9 @@ struct RuntimeStats {
     std::uint64_t checkpoint_selections         = 0;
     std::uint64_t reused_prompt_tokens          = 0;
     std::uint32_t last_selected_frontier_tokens = 0;
+    PrefixReusePath last_selected_reuse_path    = PrefixReusePath::Root;
+    // Live private continuation owners and shared catalog entries, not physical replicas.
+    std::uint64_t private_catalog_occupied = 0, shared_catalog_occupied = 0;
 
     std::uint64_t state_moves                 = 0;
     std::uint64_t state_forks                 = 0;

@@ -2,6 +2,10 @@ ninfer_add_test(ninfer_scheduler_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_scheduler.cpp"
   LIBRARIES ninfer_runtime_support)
 
+ninfer_add_test(ninfer_idle_warm_window_test BOUNDED_HOST
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_idle_warm_window.cpp"
+  LIBRARIES ninfer_runtime_support)
+
 ninfer_add_test(ninfer_context_cost_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_context_cost.cpp"
   LIBRARIES ninfer_runtime_support ninfer::json)

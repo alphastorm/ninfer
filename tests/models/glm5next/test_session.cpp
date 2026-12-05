@@ -1741,7 +1741,7 @@ struct PackedPrefillRuntime : glm::RuntimeTypes {
 };
 
 void engine_packed_prefill(std::shared_ptr<const glm::ModelDefinition> definition,
-                           bool cancel_in_flight = false) {
+                           bool cancel_in_flight = false, bool reject_grammar = false) {
     auto layout                = plan(*definition);
     layout.shape.prefill_chunk = 128;
     auto frontend              = make_frontend();
@@ -1776,6 +1776,14 @@ void engine_packed_prefill(std::shared_ptr<const glm::ModelDefinition> definitio
         request.execution.allow_prefix_reuse      = cache;
         request.output.raw                        = true;
         request.stop.include_model_defaults       = false;
+        if (reject_grammar && token == 0) {
+            // The deterministic executor returns token 0 or 1 regardless of this grammar.
+            // Exercise the real output matcher after result publication, not a device dead end.
+            request.constraint = OutputConstraint{.kind = OutputConstraintKind::Choice,
+                                                  .choices = {"zz"}};
+            request.output.raw = false;
+            request.stop.include_model_defaults = true;
+        }
         return engine.submit(std::move(prompt), summary, 0, request,
                              stream ? OutputConsumerMode::Streaming : OutputConsumerMode::Aggregate,
                              {.prompt_progress = stream});
@@ -1785,6 +1793,24 @@ void engine_packed_prefill(std::shared_ptr<const glm::ModelDefinition> definitio
     executor.hold_poll  = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     const CancellationView timeout([&] { return std::chrono::steady_clock::now() >= deadline; });
+    if (reject_grammar) {
+        bool rejected = false;
+        try {
+            (void)short_prompt.wait(nullptr, timeout);
+        } catch (const RequestError& error) {
+            rejected = error.kind() == RequestErrorKind::ConstraintDeadEnd &&
+                       std::string_view(error.what()) == "selected token violates the request grammar";
+        }
+        const auto healthy = capture_prompt.wait(nullptr, timeout);
+        require(rejected && healthy.finish_reason == FinishReason::OutputLimit &&
+                    healthy.generated_token_ids.size() == 1 && engine.is_available() &&
+                    executor.packed_commit.size() == 2 && !executor.packed_commit[0].accepted &&
+                    executor.packed_commit[1].accepted == 96,
+                "frontend matcher rejection escaped its row or adopted the rejected token");
+        require(submit(8, 1, false).wait(nullptr, timeout).generated_token_ids.size() == 1,
+                "matcher rejection poisoned the next request");
+        return;
+    }
     if (cancel_in_flight) {
         while (!executor.mixed_prefill_held && std::chrono::steady_clock::now() < deadline)
             std::this_thread::yield();
@@ -1914,6 +1940,8 @@ void cancelled_prefix_statistics(std::shared_ptr<const glm::ModelDefinition> def
                 warmup.stats.timings.first_token_seconds.has_value(),
             "prefix statistics warmup did not produce a token");
     (void)engine.measure({rt::MeasurementAction::Reset});
+    require(engine.snapshot().runtime.last_selected_reuse_path == PrefixReusePath::Root,
+            "cold request advertised a cache hit");
     auto pending        = submit(224);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!f.executor.hold_poll && std::chrono::steady_clock::now() < deadline)
@@ -1937,7 +1965,12 @@ void cancelled_prefix_statistics(std::shared_ptr<const glm::ModelDefinition> def
                 cancelled.stats.computed_prefill_tokens < 224 - 64,
             "cancelled prefill lost its admitted prefix or completed work");
     (void)engine.measure({rt::MeasurementAction::Reset});
-    require(!engine.snapshot().runtime.running_requests && !f.executor.has_pending_work(),
+    const auto snapshot = engine.snapshot().runtime;
+    require(snapshot.last_selected_frontier_tokens == 64 &&
+                snapshot.last_selected_reuse_path != PrefixReusePath::Root &&
+                snapshot.last_selected_reuse_path != PrefixReusePath::Checkpoint,
+            "runtime snapshot lost the role or frontier of the last admitted checkpoint");
+    require(!snapshot.running_requests && !f.executor.has_pending_work(),
             "cancelled prefill retained execution resources");
 }
 
@@ -2047,6 +2080,7 @@ int main(int argc, char** argv) {
         engine_stop(glm::read_definition(reader, {}));
         engine_packed_prefill(glm::read_definition(reader, {}));
         engine_packed_prefill(glm::read_definition(reader, {}), true);
+        engine_packed_prefill(glm::read_definition(reader, {}), false, true);
         independent_prefill(glm::read_definition(reader, {}));
         cancelled_prefix_statistics(glm::read_definition(reader, {}));
         non_owner_cold_cache_reclaim_under_pressure(glm::read_definition(reader, {}));
