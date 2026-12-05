@@ -167,8 +167,10 @@ KV pages. It identifies each rank's executable and loaded ninfer library content
 versions, permitted CPU topology, hybrid workers' common ISA, execution plan (cache formats,
 graph routes, capacity, PLE and expert offload), and selected native RDMA links. Capture with
 the exact binaries you will run: a different build can require a new table even from the same
-source. Disk PLE additionally requires an identifiable ext-family volume or XFS data volume
-(not a realtime file), and matching direct-I/O alignment for every open backing file.
+source. All workers must report v4 rank profiles. Disk PLE additionally requires an identifiable
+ext-family volume or XFS data volume (not a realtime file) on a single disk with a visible
+worldwide identifier in sysfs. Device-mapper and software RAID volumes cannot be pinned.
+The volume UUID, disk identity and direct-I/O alignment must match for each open backing file.
 A selected NCCL collective or peer route cannot save
 or load tables: the public communicator API does not identify its live network plugin/device.
 These restrictions do not affect ordinary unpinned calibration.

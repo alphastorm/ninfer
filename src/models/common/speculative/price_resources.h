@@ -7,8 +7,7 @@
 namespace ninfer::models::speculative {
 
 struct DiskPriceFile {
-    std::uint32_t device_major, device_minor;
-    std::string volume_uuid;
+    std::string backing_id, volume_uuid;
     std::size_t memory_alignment, offset_alignment;
 };
 

@@ -201,7 +201,7 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
     base.resources.worker_features = CpuFeatures{static_cast<unsigned>(CpuFeature::Avx2) |
                                                 static_cast<unsigned>(CpuFeature::Fma) |
                                                 static_cast<unsigned>(CpuFeature::F16c)};
-    base.resources.disk_files = {{259, 1, "volume-a", 4096, 512}};
+    base.resources.disk_files = {{"disk-a", "volume-a", 4096, 512}};
     const auto describe = [&](const Profile& p) {
         auto summary = p.load;
         price_profile::Fingerprint route;
@@ -231,6 +231,16 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
         try { attempt(); } catch (const std::invalid_argument&) { return; }
         throw std::runtime_error("accepted incompatible or malformed measured costs");
     };
+    // An older worker's valid DescribePriceProfile digest has no schema marker.
+    // In a mixed group it must not certify even a freshly captured table.
+    auto mixed = describe(base);
+    mixed.price_rank_profiles.back() = price_profile::digest(plan);
+    auto capture = base.options;
+    capture.save_speculative_cost_table = path;
+    must_refuse([&] {
+        measured.pin_startup_table(capture, base.execution, mixed, artifact, widths, base.calibration);
+    });
+    require(!std::filesystem::exists(path), "a legacy worker certified a v4 pin");
     save(base);
     load(base);
     const auto price = measured.predict_ms(query);
@@ -260,7 +270,7 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
                     static_cast<unsigned>(CpuFeature::Avx512Dq) | static_cast<unsigned>(CpuFeature::Avx512Vl); },
              +[](Profile& p) { p.resources.worker_features.reset(); },
              +[](Profile& p) { p.resources.disk_files[0].volume_uuid = "volume-b"; },
-             +[](Profile& p) { ++p.resources.disk_files[0].device_minor; },
+             +[](Profile& p) { p.resources.disk_files[0].backing_id = "disk-b"; },
              +[](Profile& p) { p.resources.disk_files[0].offset_alignment = 4096; },
          }) {
         auto other = base;

@@ -90,6 +90,9 @@ ninfer_add_test(ninfer_price_profile_test BOUNDED_HOST
           "${PROJECT_SOURCE_DIR}/src/models/common/batch.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/speculative/round_plan.cpp"
   LIBRARIES ninfer_sha256 ninfer::json CUDA::cudart)
+ninfer_add_test(ninfer_price_files_test BOUNDED_HOST
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_price_files.cpp" LIBRARIES ninfer_sha256)
+target_link_options(ninfer_price_files_test PRIVATE "LINKER:--wrap=fstat" "LINKER:--wrap=ioctl")
 if(NINFER_ENABLE_DISTRIBUTED)
   target_link_libraries(ninfer_speculative_controller_test PRIVATE ninfer_model_control)
 else()

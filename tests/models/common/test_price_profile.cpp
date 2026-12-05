@@ -171,7 +171,7 @@ int main() {
     check<CpuTopologyInfo>("CPU placement", {11, 0});
     check<BuildInfo>("executable", {9, 0});
     check<speculative::LoadedBuild>("loaded executable and libraries", {4, 0});
-    check<speculative::PriceResources>("materialized CPU ISA and Disk PLE files", {8, 0});
+    check<speculative::PriceResources>("materialized CPU ISA and Disk PLE files", {7, 0});
     check<distributed::ResolvedGroupRoute>("selected transport", {25, 0});
     // Structural mutation alone cannot classify an unobservable delegate. Freeze
     // the accepted and refused collective × peer selections at the actual pin gate.

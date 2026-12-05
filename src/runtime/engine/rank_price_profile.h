@@ -19,7 +19,7 @@ template<class Plan, class... Transport>
 std::string rank_price_profile(const PriceDevice& device, const Plan& plan,
                                const models::speculative::LoadedBuild& images,
                                const Transport&... transport) {
-    return price_profile::digest(device, plan, images, transport...);
+    return std::string(rank_price_v4) + price_profile::digest(device, plan, images, transport...);
 }
 template<class Plan, class... Transport>
 std::string rank_price_profile(const DeviceContext& device, const Plan& plan,

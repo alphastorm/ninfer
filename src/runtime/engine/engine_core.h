@@ -836,7 +836,8 @@ private:
         if (options.length_policy != SpeculativeLengthPolicy::Adaptive) return summary;
         const auto constraints = instance_.session->calibration_constraints();
         if (!load) {
-            if (const auto calibration = calibrate_speculative(instance_, observer, constraints)) {
+            const auto mode = save ? CalibrationMode::Capture : CalibrationMode::Adaptive;
+            if (const auto calibration = calibrate_speculative(instance_, observer, constraints, mode)) {
                 summary.calibrated           = true;
                 summary.calibration_anchors  = calibration->anchors;
                 summary.calibration_contexts = calibration->contexts;

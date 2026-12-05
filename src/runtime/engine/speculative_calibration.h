@@ -23,15 +23,16 @@ struct SpeculativeCalibrationResult {
     double seconds;
 };
 
+enum class CalibrationMode { Adaptive, Capture };
+
 namespace detail {
 
-template <class Instance>
+template <class Instance, class Clock>
 class SpeculativeCalibration {
     using Model        = typename Instance::ModelContract;
     using Sequence     = typename Model::SequenceHandle;
     using Checkpoint   = typename Model::CheckpointHandle;
     using PendingBatch = typename Model::PendingBatch;
-    using Clock        = std::chrono::steady_clock;
     using Probe        = models::speculative::CalibrationProbeSpec;
     using Route        = models::speculative::RoundRoute;
 
@@ -42,11 +43,12 @@ public:
           constraints_(constraints) {}
 
     std::optional<SpeculativeCalibrationResult> run(const StartupObserver& observer,
-                                                    std::string_view prompt_text) {
+                                                    std::string_view prompt_text, CalibrationMode mode) {
         const auto schedule = models::speculative::build_corner_calibration_schedule(constraints_);
         if (schedule.empty()) return {};
+        if (mode == CalibrationMode::Adaptive) started_ = Clock::now();
         StartupPhaseScope phase(observer, StartupPhase::SpeculativeCalibration);
-        started_ = Clock::now(); // Synchronous Begin reporting is outside the probe budget.
+        if (mode == CalibrationMode::Capture) started_ = Clock::now(); // Exclude synchronous Begin.
         const auto pattern = instance_.frontend.tokenize_text(prompt_text);
         if (pattern.empty()) throw std::logic_error("speculative calibration prompt is empty");
         try {
@@ -278,7 +280,7 @@ private:
         drain();
     }
 
-    Clock::time_point started_;
+    typename Clock::time_point started_;
     Instance& instance_;
     typename Model::Session& session_;
     Executor<typename Model::ExecutionTypes>& executor_;
@@ -291,14 +293,14 @@ private:
 } // namespace detail
 
 // Called on the executor's bound thread before the Session admits user requests.
-template <class Instance>
+template <class Clock = std::chrono::steady_clock, class Instance>
 std::optional<SpeculativeCalibrationResult> calibrate_speculative(
     Instance& instance, const StartupObserver& observer,
     const models::speculative::CalibrationConstraints& constraints,
-    std::string_view prompt_text =
+    CalibrationMode mode = CalibrationMode::Adaptive, std::string_view prompt_text =
         "A field notebook records the date, weather, and observations from each walk. ") {
-    return detail::SpeculativeCalibration<Instance>(instance, constraints)
-        .run(observer, prompt_text);
+    return detail::SpeculativeCalibration<Instance, Clock>(instance, constraints)
+        .run(observer, prompt_text, mode);
 }
 
 } // namespace ninfer::runtime
