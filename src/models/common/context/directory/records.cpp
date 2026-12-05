@@ -480,6 +480,18 @@ ContextPool& RecordDomains::pool(ContextDomainId id) { return *domain(id).pool; 
 
 const ContextPool& RecordDomains::pool(ContextDomainId id) const { return *domain(id).pool; }
 
+const ContextPool& RecordDomains::Projection::pool(ContextDomainId id) const {
+    for (const auto& [domain, pool] : changed_)
+        if (domain == id) return *pool;
+    return base_.pool(id);
+}
+
+ContextPool& RecordDomains::Projection::write(ContextDomainId id) {
+    for (auto& [domain, pool] : changed_)
+        if (domain == id) return *pool;
+    return *changed_.emplace_back(id, base_.pool(id).fork_placement()).second;
+}
+
 namespace {
 bool selected_rank(const RecordDemand& demand, std::uint32_t rank) {
     return demand.ranks.empty() ||
@@ -488,8 +500,9 @@ bool selected_rank(const RecordDemand& demand, std::uint32_t rank) {
 } // namespace
 
 RecordAssessment RecordDomains::assess(std::span<const RecordDemand> demands,
-                                       std::span<const RecordRelease> releases) const {
-    return assess_impl(demands, releases, nullptr);
+                                       std::span<const RecordRelease> releases,
+                                       const Projection* projection) const {
+    return assess_impl(demands, releases, nullptr, projection);
 }
 
 RecordAssessment RecordDomains::assess_immediate(std::span<const RecordDemand> demands,
@@ -499,7 +512,8 @@ RecordAssessment RecordDomains::assess_immediate(std::span<const RecordDemand> d
 
 RecordAssessment RecordDomains::assess_impl(std::span<const RecordDemand> demands,
                                             std::span<const RecordRelease> releases,
-                                            std::size_t* immediate_classes) const {
+                                            std::size_t* immediate_classes,
+                                            const Projection* projection) const {
     RecordAssessment result;
     for (const auto& demand : demands) {
         const auto& spec = layout(demand.layout);
@@ -525,11 +539,12 @@ RecordAssessment RecordDomains::assess_impl(std::span<const RecordDemand> demand
         std::vector<AllocationId> freed;
         for (const auto& release : releases)
             if (release.domain == value->id) freed.push_back(release.allocation);
+        const auto& pool = projection ? projection->pool(value->id) : *value->pool;
         result.domains.push_back({value->id,
                                   immediate_classes
-                                      ? value->pool->assess_immediate(requests, *immediate_classes)
-                                      : value->pool->assess(requests, freed),
-                                  value->pool->required_bytes(requests)});
+                                      ? pool.assess_immediate(requests, *immediate_classes)
+                                      : pool.assess(requests, freed),
+                                  pool.required_bytes(requests)});
     }
     return result;
 }

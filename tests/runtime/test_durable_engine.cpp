@@ -261,6 +261,14 @@ void stored_lineage_and_restore() {
     make_candidate("abandoned");
     require(f.cache.export_points(*gate) == std::vector{first}, "fork consumed last acknowledged source");
     f.cache.resolve_candidate(digest, "abandoned", false);
+    const auto expired = make_candidate("expired");
+    const auto deadline = f.cache.settlement_deadline();
+    f.cache.expire_settlements(deadline);
+    f.cache.resolve_candidate(digest, "expired", true);
+    require(f.cache.export_points(*gate) == std::vector{first} && old.value == gate->observed() &&
+            f.program.valid_checkpoint(expired) && f.cache.permit({&expired, 1}) &&
+            f.cache.settlement_deadline() == std::chrono::steady_clock::time_point::max(),
+            "expiry revoked a live record, changed publication, or left a settlement armed");
     make_candidate("late");
     auto newest = make_candidate("newest");
     f.cache.resolve_candidate(digest, "newest", true);
@@ -301,7 +309,66 @@ void stored_lineage_and_restore() {
             !matches(3).front().source.consume_source, "import lost scope or allowed Move of named state");
 }
 
+void promotion_enables_host_victim() {
+    Fixture f(24);
+    const auto gate = std::make_shared<CheckpointGate>(std::string(64, 'a'));
+    const auto host_endpoint = [&](unsigned token, unsigned bytes, const char* tag) {
+        const auto h = f.program.add({token}, {f.program.host_block(bytes)}, Role::Continuation);
+        f.program.contents[h.index].device_state = false;
+        f.program.contents[h.index].main_pages = 0;
+        f.cache.finished_candidate(f.publish(h), gate, tag);
+        return h;
+    };
+    const auto old = host_endpoint(1, 16, "old");
+    f.cache.resolve_candidate(gate->digest, "old", true);
+    const auto newer = host_endpoint(2, 8, "new");
+    const auto gpu = f.program.add({3, 4, 5, 6}, {}, Role::Continuation);
+    const auto keep = std::make_shared<CheckpointGate>(std::string(64, 'b'));
+    f.program.contents[gpu.index].demotion_bytes = 16;
+    // This case prices disjoint State transfers. Its resident KV is not movable.
+    f.program.contents[gpu.index].demotion_page_limit = 0;
+    f.cache.finished_candidate(f.publish(gpu), keep, "keep");
+    f.cache.resolve_candidate(keep->digest, "keep", true);
+
+    // Only the old Host endpoint can pay for one lossless Device demotion.
+    // Neither its Host destination nor a second Device unit is free afterward.
+    for (const auto demand : {f.program.pressure(2), f.program.pressure(1, 8)})
+        require(f.cache.reclaim(f.program, demand) == ReclaimProgress::Protected &&
+                !f.cache.waiting_for_checkpoint, "partial demotion justified a settlement wait");
+    const auto demand = f.program.pressure(1);
+    require(f.cache.reclaim(f.program, demand) == ReclaimProgress::Deferred &&
+            f.cache.waiting_for_checkpoint && f.program.released.empty() && f.program.demoted.empty() &&
+            f.cache.export_points(*gate) == std::vector{old},
+            "promotion was not quoted through a read-only Host-victim demotion");
+
+    // Two disjoint moves can also share that destination. The abandoned endpoint
+    // has room for only one move; charging its eight bytes twice is not legal.
+    const auto second = f.program.add({7, 8, 9}, {}, Role::Continuation);
+    const auto other_gate = std::make_shared<CheckpointGate>(std::string(64, 'c'));
+    f.program.contents[second.index].demotion_bytes = 12;
+    f.program.contents[second.index].demotion_page_limit = 0;
+    f.program.contents[gpu.index].demotion_bytes = 8;
+    f.cache.finished_candidate(f.publish(second), other_gate, "second");
+    f.cache.resolve_candidate(other_gate->digest, "second", true);
+    const auto both = f.program.pressure(2);
+    f.cache.waiting_for_checkpoint = false;
+    require(f.cache.reclaim(f.program, both) == ReclaimProgress::Protected &&
+            !f.cache.waiting_for_checkpoint, "two moves spent the same Host bytes twice");
+    f.program.contents[second.index].demotion_bytes = 8;
+    require(f.cache.reclaim(f.program, both) == ReclaimProgress::Deferred &&
+            f.program.demoted.empty() && f.program.released.empty(),
+            "promotion did not quote the joint Host destination");
+    f.cache.resolve_candidate(gate->digest, "new", true);
+    for (unsigned move = 0; move < 2 && !f.program.assess(both.demand).feasible(); ++move)
+        require(f.cache.reclaim(f.program, both) == ReclaimProgress::Changed, "real demotion did not start");
+    require(f.program.assess(both.demand).feasible() && !f.program.valid_checkpoint(old) &&
+            f.program.valid_checkpoint(gpu) && f.program.valid_checkpoint(second) &&
+            f.cache.export_points(*gate) == std::vector{newer},
+            "settled replacement did not admit the real lossless demotion");
+}
+
 void destructive_plans() {
+    promotion_enables_host_victim();
     Fixture f(16);
     auto host = f.program.add({1}, {f.program.host_block(16)}, Role::Continuation);
     f.program.contents[host.index].device_state = false;
@@ -383,6 +450,84 @@ void destructive_plans() {
     auto choices = isolated.cache.candidates(isolated.program, input, UINT32_MAX, {}, 5, 9, &empty);
     require(!choices.front().source.checkpoint && choices.front().source.remaining_work.tokens == 3,
             "empty resume discarded the generated portion of its replay ledger");
+}
+
+struct Geometry {
+    unsigned slots, cohorts, states, pages, shared, demand;
+};
+
+// Run each settlement from an independently populated directory. The oracle is
+// repeated normal reclaim and physical placement, not a second release formula.
+bool settlement_geometry(Geometry g, bool stored) {
+    Fixture f(g.slots);
+    auto& p = f.program;
+    auto gate = std::make_shared<CheckpointGate>("old-session");
+    const Base base{{1, 2}};
+    auto lineage = f.begin(base);
+    for (unsigned i = 0; i != 2; ++i) {
+        const auto slots = i ? g.slots / 2 : g.slots - g.slots / 2;
+        auto h = p.add(i ? Key{1, 2} : Key{1}, slots ? std::vector{p.host_block(slots)} :
+                       std::vector<std::size_t>{}, i ? Role::Continuation : Role::InputReplay);
+        auto& c = p.contents[h.index];
+        c.device_state = false;
+        c.main_pages = 0;
+        if (g.shared) c.shared_pages = {0};
+        f.cache.publish(p, lineage, h);
+    }
+    f.cache.finish(p, lineage, base, f.next_order);
+    f.cache.finished_candidate(lineage, gate, "old");
+    f.cache.resolve_candidate(gate->digest, "old", true);
+    const auto next = p.add({3}, {}, Role::Continuation);
+    p.contents[next.index].device_state = false;
+    p.contents[next.index].main_pages = 0;
+    f.cache.finished_candidate(f.publish(next), gate, "new");
+    for (unsigned i = 0; i < g.cohorts; ++i) {
+        const auto h = p.add(Key(12, 10 + i), {}, Role::Continuation);
+        p.contents[h.index].device_state = i < g.states;
+        p.contents[h.index].main_pages = g.pages;
+        p.contents[h.index].demotion_bytes = 1;
+        auto keep = std::make_shared<CheckpointGate>("keep" + std::to_string(i));
+        f.cache.finished_candidate(f.publish(h), keep, "stored");
+        f.cache.resolve_candidate(keep->digest, "stored", true);
+    }
+    const auto need = p.pressure(g.demand);
+    const auto epoch = gate->observed();
+    const auto result = f.cache.reclaim(p, need);
+    const bool deferred = result == ReclaimProgress::Deferred;
+    require(f.cache.waiting_for_checkpoint == deferred && !p.demotion_submissions && p.released.empty() &&
+            gate->observed() == epoch, "settlement quote modified its input or started physical work");
+    f.cache.resolve_candidate(gate->digest, "new", stored);
+    auto cursor = f.cache.begin_reclaim(p);
+    for (unsigned i = 0; i <= g.cohorts * (1 + g.pages) && !p.assess(need.demand).ready(); ++i)
+        if (f.cache.reclaim(p, need, {}, cursor) != ReclaimProgress::Changed) break;
+    // The unacknowledged successor holds no resources: abandonment cannot pay.
+    const bool fits = p.assess(need.demand).ready();
+    if (stored) require(deferred == fits, "settlement quote disagreed with real promotion and reclaim");
+    else require(!fits, "abandonment incorrectly made the stored victim available");
+    return fits;
+}
+
+void shared_device_page_after_host_victim() {
+    require(settlement_geometry({2, 1, 1, 0, 1, 2}, true),
+            "Host victim and later release did not close the shared Device page");
+}
+
+void demand_sized_second_demotion() {
+    require(settlement_geometry({3, 2, 0, 2, 0, 3}, true),
+            "second two-page cohort was not resized after the first move");
+}
+
+void settlement_geometries() {
+    for (unsigned slots = 1; slots <= 3; ++slots)
+        for (unsigned cohorts = 1; cohorts <= 2; ++cohorts)
+            for (unsigned states = 0; states <= cohorts; ++states)
+                for (unsigned pages = 0; pages <= 2; ++pages)
+                    for (unsigned shared : {0U, 1U})
+                        for (unsigned demand = 1; demand <= states + cohorts * pages + shared; ++demand) {
+                            const Geometry g{slots, cohorts, states, pages, shared, demand};
+                            settlement_geometry(g, true);
+                            settlement_geometry(g, false);
+                        }
 }
 
 struct Verdicts final : PressureCheckpointHandler {
@@ -766,6 +911,9 @@ int main(int argc, char** argv) {
             else if (name == "cancelled_pressure_releases_generation") cancelled_pressure_releases_generation();
             else if (name == "publication_deadline_releases_credit") publication_deadline_releases_credit();
             else if (name == "bounded_pressure_loss") bounded_pressure_loss();
+            else if (name == "shared_device_page_after_host_victim") shared_device_page_after_host_victim();
+            else if (name == "demand_sized_second_demotion") demand_sized_second_demotion();
+            else if (name == "settlement_geometries") settlement_geometries();
             else if (name == "rejected_proof_releases_quota_before_retry") rejected_proof_releases_quota_before_retry();
             else throw std::invalid_argument("unknown checkpoint case");
         } else {

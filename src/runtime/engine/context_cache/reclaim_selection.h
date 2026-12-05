@@ -84,8 +84,8 @@ public:
                      std::span<const ContextReleaseMeasure> measures  = {})
         : policy_(policy), session_(session), cursor_(cursor), evaluation_(evaluation),
           index_(policy.recovery(session, evaluation)), inventory_(inventory), releases_(releases),
-          limits_(session.release_limits(assessment)),
-          measures_(measures.empty() ? measure(session, assessment, inventory)
+          limits_(evaluation.read(session, [&](auto& v) { return v.release_limits(assessment); })),
+          measures_(measures.empty() ? evaluation.read(session, [&](auto& v) { return measure(v, assessment, inventory); })
                                      : std::vector<ContextReleaseMeasure>{}),
           measured_(inventory.select(measures.empty()
                                          ? std::span<const ContextReleaseMeasure>(measures_)
@@ -329,7 +329,7 @@ public:
 
 private:
     static std::vector<ContextReleaseMeasure>
-    measure(Session& session, const Assessment& assessment, const Inventory& inventory) {
+    measure(auto& session, const Assessment& assessment, const Inventory& inventory) {
         std::vector<ContextReleaseMeasure> values;
         values.reserve(inventory.objects().size());
         for (const auto& object : inventory.objects())

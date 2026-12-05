@@ -147,6 +147,18 @@ struct RecoveryLedger {
         memory.release(native.capacity() * sizeof(RecoveryPoint<Handle>));
     }
 
+    RecoveryLedger(Session& session, const RecoveryLedger& base)
+        : memory(session.recovery_budget()), loss_after(base.loss_after), paid_actions(base.paid_actions),
+          revision(base.revision), bounded_actions(base.bounded_actions),
+          target_before(base.target_before), initial_gain(base.initial_gain) {
+        memory.reserve(basis, base.basis.size());
+        basis.assign(base.basis.begin(), base.basis.end());
+        memory.reserve(advertised, base.advertised.size());
+        advertised.assign(base.advertised.begin(), base.advertised.end());
+        memory.reserve(effects, basis.size());
+        effects.assign(base.effects.begin(), base.effects.end());
+    }
+
     void project_relations(Session& session) {
         typename Session::RecoveryAccount scratch(session.recovery_budget());
         std::vector<PrefixId> ids;
@@ -419,11 +431,12 @@ class RecoveryCostEvaluation {
 public:
     RecoveryCostEvaluation(Session& session, std::span<const Handle> advertised, Ledger* ledger,
                            const ContextMachineCostModel& costs,
-                           std::span<const Point> projected = {})
+                           std::span<const Point> projected = {},
+                           std::vector<Point>* current_view = nullptr)
         : memory_(session.recovery_budget()), session_(session), ledger_(ledger), costs_(costs),
           view_{*this}, topology_(session.recovery_budget()) {
         const bool reuse_ledger = [&]() {
-            if (!ledger || !ledger->tracks_residency || !ledger->effects.empty()) return false;
+            if (current_view || !ledger || !ledger->tracks_residency || !ledger->effects.empty()) return false;
             if constexpr (requires(const Session& s) {
                               s.checkpoint_catalog_revision();
                               s.residency_revision();
@@ -444,7 +457,7 @@ public:
                                          .target    = true});
             }
         } else {
-            auto current = session.recovery_points();
+            auto current = current_view ? std::move(*current_view) : session.recovery_points();
             temp_bytes   = current.capacity() * sizeof(Point);
             memory_.acquire(temp_bytes);
             const auto by_slot = [](const auto& a, const auto& b) {

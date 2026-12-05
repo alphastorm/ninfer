@@ -207,6 +207,19 @@ struct ContextPool::Impl {
         return (*segments[index / segment_records])[index % segment_records];
     }
 
+    explicit Impl(const Impl& p)
+        : pool_id(p.pool_id), capacity(p.capacity), geometry(p.geometry), blocks(p.blocks),
+          classes(p.classes), free_blocks(p.free_blocks), free_entries(p.free_entries),
+          entry_count(p.entry_count), record_limit(p.record_limit), revision(p.revision),
+          next_reservation(p.next_reservation), occupied_bytes(p.occupied_bytes),
+          peak_occupied_bytes(p.peak_occupied_bytes) {
+        if (p.maintenance) throw std::logic_error("cannot fork an in-flight pool relocation");
+        segments.reserve(p.segments.size());
+        for (const auto& s : p.segments)
+            segments.push_back(std::make_unique<std::array<Entry, segment_records>>(*s));
+        for (const auto& b : blocks) block_vector_metadata_bytes += block_vec_bytes(b);
+    }
+
     const Entry& entry(std::uint32_t index) const noexcept {
         return (*segments[index / segment_records])[index % segment_records];
     }
@@ -762,6 +775,12 @@ ContextPool::ContextPool(std::uint32_t pool_id, std::size_t capacity_bytes,
     : impl_(std::make_unique<Impl>(pool_id, capacity_bytes, specs)) {}
 
 ContextPool::~ContextPool() = default;
+
+ContextPool::ContextPool(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+std::unique_ptr<ContextPool> ContextPool::fork_placement() const {
+    return std::unique_ptr<ContextPool>(new ContextPool(std::make_unique<Impl>(*impl_)));
+}
 
 std::uint32_t ContextPool::pool_id() const noexcept { return impl_->pool_id; }
 

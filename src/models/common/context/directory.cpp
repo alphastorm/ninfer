@@ -533,12 +533,14 @@ std::vector<RecordDemand> ContextDirectory::record_demand(const ContextDemand& d
 }
 
 ContextAssessment ContextDirectory::assess(const ContextDemand& demand,
-                                           const ContextReleaseSet& released) const {
-    return assess_impl(demand, released, nullptr);
+                                           const ContextReleaseSet& released,
+                                           const RecordDomains::Projection* projection) const {
+    return assess_impl(demand, released, nullptr, nullptr, projection);
 }
 
 std::optional<ContextDemand> ContextDirectory::watermark_demand(const ContextAssessment& assessment,
-                                                                std::uint32_t active_lanes) const {
+    std::uint32_t active_lanes, const ContextReleaseSet& released,
+    const RecordDomains::Projection* projection) const {
     if (assessment.status != ContextAvailability::NeedsReclaim || assessment.metadata_shortage ||
         assessment.demand.empty() || !assessment.demand.uses_memory(ContextMemory::Device))
         return std::nullopt;
@@ -642,7 +644,7 @@ std::optional<ContextDemand> ContextDirectory::watermark_demand(const ContextAss
         }
     }
     if (!changed) return std::nullopt;
-    const auto probe = assess(expanded);
+    const auto probe = assess(expanded, released, projection);
     if (probe.status != ContextAvailability::NeedsReclaim || probe.metadata_shortage)
         return std::nullopt;
     return expanded;
@@ -671,7 +673,8 @@ bool ContextDirectory::device_needs_proactive_demote() const noexcept {
 ContextAssessment ContextDirectory::assess_impl(const ContextDemand& demand,
                                                 const ContextReleaseSet& released,
                                                 OptionalAdmissionWork* immediate,
-                                                ProtectedMetadataSegments* pins) const {
+                                                ProtectedMetadataSegments* pins,
+                                                const RecordDomains::Projection* projection) const {
     ContextAssessment result;
     if (!immediate) result.demand = demand;
     if (failed_) {
@@ -690,7 +693,7 @@ ContextAssessment ContextDirectory::assess_impl(const ContextDemand& demand,
     std::vector<RecordRelease> normalized_storage;
     const auto releases = normalized_release_view(released.records, normalized_storage);
     result.placement    = immediate ? records_.assess_immediate(requests, immediate->physical_classes)
-                                    : records_.assess(requests, releases);
+                                    : records_.assess(requests, releases, projection);
     if (immediate && !result.placement.ready()) {
         result.status = ContextAvailability::NeedsReclaim;
         return result;
@@ -723,7 +726,7 @@ ContextAssessment ContextDirectory::assess_impl(const ContextDemand& demand,
         return result;
     }
     result.metadata_required_bytes = states_.metadata_requirement(state_count, pins) +
-                                     page_allocations_.metadata_requirement(requests);
+                                     page_allocations_.metadata_requirement(requests, projection);
     const auto& page_counts = metadata.pages;
     for (std::size_t i = 0; i < page_counts.size(); ++i) {
         const auto& pages = pools_[i]->pages();
@@ -885,17 +888,20 @@ ContextDirectory::reserve_assessed(const ContextDemand& demand, OptionalAdmissio
     return reservation;
 }
 
-std::size_t ContextDirectory::released_bytes(const ContextReleaseSet& release) const {
+std::size_t ContextDirectory::released_bytes(const ContextReleaseSet& release,
+                                              const RecordDomains::Projection* projection) const {
     std::vector<RecordRelease> normalized_storage;
     const auto records = normalized_release_view(release.records, normalized_storage);
     std::size_t bytes  = 0;
     for (const auto& record : records)
-        bytes += records_.pool(record.domain).resolve(record.allocation).bytes;
+        bytes += (projection ? projection->pool(record.domain) : records_.pool(record.domain))
+                     .resolve(record.allocation).bytes;
     return bytes;
 }
 
 std::size_t ContextDirectory::useful_release_bytes(const ContextReleaseSet& release,
-                                                   const ContextAssessment& assessment) const {
+                                                   const ContextAssessment& assessment,
+                                                   const RecordDomains::Projection* projection) const {
     std::vector<RecordRelease> normalized_storage;
     const auto records = normalized_release_view(release.records, normalized_storage);
     std::size_t useful = 0;
@@ -904,7 +910,8 @@ std::size_t ContextDirectory::useful_release_bytes(const ContextReleaseSet& rele
         std::size_t bytes = 0;
         for (const auto& record : records)
             if (record.domain == domain.domain)
-                bytes += records_.pool(record.domain).resolve(record.allocation).bytes;
+                bytes += (projection ? projection->pool(record.domain) : records_.pool(record.domain))
+                             .resolve(record.allocation).bytes;
         useful += std::min(bytes, domain.placement.reclaim_bytes);
     }
     return useful;
@@ -921,7 +928,8 @@ ContextDirectory::release_limits(const ContextAssessment& assessment) const {
 
 runtime::ContextReleaseMeasure
 ContextDirectory::release_measure(const ContextReleaseSet& release,
-                                  const ContextAssessment& assessment) const {
+                                  const ContextAssessment& assessment,
+                                  const RecordDomains::Projection* projection) const {
     runtime::ContextReleaseMeasure result;
     std::vector<RecordRelease> normalized_storage;
     const auto records = normalized_release_view(release.records, normalized_storage);
@@ -930,7 +938,8 @@ ContextDirectory::release_measure(const ContextReleaseSet& release,
         std::uint64_t bytes = 0;
         for (const auto& record : records)
             if (record.domain == domain.domain)
-                bytes += records_.pool(record.domain).resolve(record.allocation).bytes;
+                bytes += (projection ? projection->pool(record.domain) : records_.pool(record.domain))
+                             .resolve(record.allocation).bytes;
         result.bytes.push_back(bytes);
     }
     if (assessment.metadata_shortage)

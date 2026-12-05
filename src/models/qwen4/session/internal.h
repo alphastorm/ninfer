@@ -282,7 +282,8 @@ public:
     [[nodiscard]] std::uint32_t unit_end(const Sequence&, ExecutionUnitKind, std::uint32_t) const;
     [[nodiscard]] BindingPlan plan_binding(const RequestBasePlan&, runtime::LaneId,
                                            const SourceCandidate&, const ResumeState*,
-                                           ExecutionUnitKind, std::uint32_t) const;
+                                           ExecutionUnitKind, std::uint32_t,
+                                           const ReclaimProjection* = nullptr) const;
     [[nodiscard]] bool source_matches(const RequestBasePlan&, CheckpointHandle,
                                       const ResumeState*) const;
     void complete_write(Sequence&);
@@ -335,7 +336,7 @@ public:
     [[nodiscard]] ContextDemotion combine_demotions(std::span<const ContextDemotion>) const;
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,
-                                                  const ContextDemand&) const;
+                                                  const ContextDemand&, const ReclaimProjection* = nullptr) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
                   const ContextDemand&) const;

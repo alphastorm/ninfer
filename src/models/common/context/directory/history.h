@@ -251,6 +251,8 @@ public:
     [[nodiscard]] bool active(HistoryId history) const;
     [[nodiscard]] std::uint32_t retained_after(HistoryId history,
                                                std::span<const HistoryPrefix* const> removed) const;
+    [[nodiscard]] std::uint32_t required_above_after(PageId, std::uint32_t position,
+        std::uint32_t columns, std::span<const HistoryPrefix* const> retired) const;
     [[nodiscard]] std::vector<PageId>
     released_pages(std::span<const HistoryPrefix* const> removed) const;
     [[nodiscard]] std::vector<HistoryId>

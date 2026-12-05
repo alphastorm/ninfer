@@ -246,6 +246,7 @@ public:
     void consume_checkpoint(StateId image);
     [[nodiscard]] bool drop_device_replica(StateId image) noexcept;
     [[nodiscard]] bool drop_host_replica(StateId image) noexcept;
+    [[nodiscard]] bool can_drop_host_replica(StateId image) const noexcept;
 
     // A Both source retains its immutable Host identity; the destination adopts its Device records.
     void split_device_replica_identity(StateId source, StateId destination);

@@ -41,7 +41,8 @@ struct PageTableLocation {
 class PageAllocationIndex {
 public:
     PageAllocationIndex(RecordDomains&, MetadataBudget&);
-    [[nodiscard]] std::size_t metadata_requirement(std::span<const RecordDemand>) const;
+    [[nodiscard]] std::size_t metadata_requirement(std::span<const RecordDemand>,
+                                                   const RecordDomains::Projection* = nullptr) const;
     void prepare(std::span<const RecordDemand>);
 
     struct Replica {
@@ -71,7 +72,8 @@ private:
         DirectorySlots<Replica> entries;
     };
 
-    [[nodiscard]] std::size_t extent(const Domain&, std::span<const RecordDemand>) const;
+    [[nodiscard]] std::size_t extent(const Domain&, std::span<const RecordDemand>,
+                                     const RecordDomains::Projection* = nullptr) const;
     RecordDomains* records_;
     MetadataAccount metadata_;
     std::vector<std::unique_ptr<Domain>> domains_;

@@ -238,6 +238,15 @@ struct RecordReserveResult {
 // to this directory; the allocator only receives record sizes, alignments and counts.
 class RecordDomains {
 public:
+    class Projection {
+    public:
+        explicit Projection(const RecordDomains& base) : base_(base) {}
+        const ContextPool& pool(ContextDomainId) const;
+        ContextPool& write(ContextDomainId);
+    private:
+        const RecordDomains& base_;
+        std::vector<std::pair<ContextDomainId, std::unique_ptr<ContextPool>>> changed_;
+    };
     RecordDomains(std::span<const ContextRankSpec>, std::span<const ContextRecordLayout>);
     ~RecordDomains();
     RecordDomains(const RecordDomains&)            = delete;
@@ -253,7 +262,8 @@ public:
     void classify(RecordLease&, std::uint32_t layout);
     [[nodiscard]] const RecordUsage& usage(ContextDomainId, std::uint32_t layout) const;
     [[nodiscard]] RecordAssessment assess(std::span<const RecordDemand>,
-                                          std::span<const RecordRelease> = {}) const;
+                                          std::span<const RecordRelease> = {},
+                                          const Projection* = nullptr) const;
     [[nodiscard]] RecordAssessment assess_immediate(std::span<const RecordDemand>,
                                                     std::size_t& examined_classes) const;
     [[nodiscard]] RecordReserveResult reserve(std::span<const RecordDemand>);
@@ -266,7 +276,7 @@ public:
 private:
     RecordReserveResult reserve_impl(std::span<const RecordDemand>, std::size_t* immediate_classes);
     RecordAssessment assess_impl(std::span<const RecordDemand>, std::span<const RecordRelease>,
-                                 std::size_t* immediate_classes) const;
+                                 std::size_t* immediate_classes, const Projection* = nullptr) const;
     struct Domain;
     std::vector<ContextRankSpec> ranks_;
     std::vector<ContextRecordLayout> layouts_;

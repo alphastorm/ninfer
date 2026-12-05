@@ -184,6 +184,8 @@ public:
     [[nodiscard]] RecordClassId record_class(std::size_t spec_index) const;
     [[nodiscard]] RecordSpec record_spec(RecordClassId record_class) const;
     [[nodiscard]] ContextPoolOccupancy usage() const;
+    // Independent allocator metadata, never a backing or a live reservation.
+    [[nodiscard]] std::unique_ptr<ContextPool> fork_placement() const;
 
     [[nodiscard]] PoolAssessment assess(std::span<const RecordRequest> demand,
                                         std::span<const AllocationId> releases = {}) const;
@@ -223,6 +225,7 @@ private:
     friend class PoolReservation;
     friend struct ContextPoolGeometry;
     struct Impl;
+    explicit ContextPool(std::unique_ptr<Impl>);
     std::unique_ptr<Impl> impl_;
 };
 

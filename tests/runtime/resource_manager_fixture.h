@@ -47,6 +47,7 @@ private:
 
 struct Demand {
     std::size_t device_bytes = 0, host_bytes = 0;
+    void add_host(std::size_t bytes) { host_bytes += bytes; }
 };
 
 struct Assessment {
@@ -155,6 +156,8 @@ bool prefix_precedes(ninfer::runtime::PrefixId a, std::uint32_t af, ninfer::runt
 }
 
 struct Program {
+    struct Projection;
+    Projection project_reclaim() const;
     using ContextDemand     = Demand;
     using ContextAssessment = Assessment;
     using ContextReleaseSet = Usage;
@@ -177,6 +180,7 @@ struct Program {
         ninfer::runtime::CheckpointOrigin origin = ninfer::runtime::CheckpointOrigin::Semantic;
         ninfer::SharedCandidateEvidence evidence = ninfer::SharedCandidateEvidence::None;
         PlacementId placement;
+        std::vector<unsigned> shared_pages;
     };
 
     struct HostBlock {
@@ -231,9 +235,10 @@ struct Program {
     mutable std::uint64_t rebuild_quotes   = 0;
     mutable std::uint64_t recovery_scans   = 0;
     mutable PrefixFixture prefixes;
+    const Program* original = nullptr;
 
-    auto checkpoint_prefix(Handle h) const {
-        return prefixes.endpoint(contents.at(h.index).tokens);
+    ninfer::runtime::PrefixId checkpoint_prefix(Handle h) const {
+        return original ? original->checkpoint_prefix(h) : prefixes.endpoint(contents.at(h.index).tokens);
     }
 
     auto matching_prefixes(const Base& base) const {
@@ -517,8 +522,14 @@ struct Program {
     [[nodiscard]] PhysicalUsage physical_usage() const {
         PhysicalUsage result{
             .capacity = {.device_bytes = device_capacity, .host_bytes = host_capacity}};
+        std::vector<unsigned> shared;
         for (const auto& content : contents)
-            if (content.alive) result.occupied.device_bytes += device_size(content);
+            if (content.alive) {
+                result.occupied.device_bytes += device_size(content);
+                for (auto page : content.shared_pages)
+                    if (std::ranges::find(shared, page) == shared.end()) shared.push_back(page);
+            }
+        result.occupied.device_bytes += shared.size();
         for (std::size_t block = 0; block < blocks.size(); ++block) {
             if (blocks[block].external_reference ||
                 std::any_of(contents.begin(), contents.end(),
@@ -650,11 +661,16 @@ struct Program {
             if (!content.alive || !content.evictable || content.leased || !content.demotion_bytes ||
                 std::find(excluded.begin(), excluded.end(), handle) != excluded.end())
                 continue;
-            const auto pages =
+            auto pages =
                 content.device_state
                     ? 0
                     : std::min(content.main_pages,
                                content.demotion_page_limit.value_or(content.main_pages));
+            if (pages && demand.device_bytes) {
+                const auto free = device_capacity - physical_usage().occupied.device_bytes;
+                if (demand.device_bytes > free)
+                    pages = std::min<std::size_t>(pages, demand.device_bytes - free);
+            }
             const auto bytes = content.device_state ? 1 : pages;
             if (!bytes) continue;
             result.push_back({handle,
@@ -713,6 +729,15 @@ struct Program {
             }
         };
         for (const auto handle : allowed) { append({handle}); }
+        std::map<unsigned, std::vector<Handle>> shared;
+        for (std::uint32_t i = 0; i < contents.size(); ++i)
+            if (contents[i].alive)
+                for (auto page : contents[i].shared_pages) shared[page].push_back({i});
+        for (const auto& [page, holders] : shared)
+            if (std::ranges::all_of(holders, eligible)) {
+                inventory->add(holders, {.device_bytes = 1});
+                append(holders);
+            }
         if (demand.host_bytes) {
             for (std::size_t block = 0; block < blocks.size(); ++block) {
                 std::vector<Handle> sources;
@@ -853,6 +878,23 @@ struct Program {
         return ContextStart::Started;
     }
 };
+
+struct Program::Projection : Program {
+    explicit Projection(const Program& p) : Program{.host_capacity = p.host_capacity} {
+        contents = p.contents;
+        blocks = p.blocks;
+        device_capacity = p.device_capacity;
+        watermark_device_bytes = p.watermark_device_bytes;
+        placement_holders = p.placement_holders;
+        available_placements = p.available_placements;
+        original = &p;
+    }
+    void project_demotion(const Demotion& move, std::span<const Handle> victims, const Usage&) {
+        require(start_demote(move, victims) == ninfer::runtime::ContextStart::Started,
+                "projected fixture lost its quoted Host destinations");
+    }
+};
+inline Program::Projection Program::project_reclaim() const { return Projection(*this); }
 
 struct Model {
     using Session          = ::Program;

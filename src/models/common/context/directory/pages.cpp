@@ -28,7 +28,8 @@ std::size_t PageAllocationIndex::metadata_bytes(std::size_t records) {
 }
 
 std::size_t PageAllocationIndex::extent(const Domain& domain,
-                                        std::span<const RecordDemand> requests) const {
+                                        std::span<const RecordDemand> requests,
+                                        const RecordDomains::Projection* projection) const {
     std::size_t count = 0;
     for (const auto& request : requests) {
         if (request.memory != domain.id.memory || !request.count) continue;
@@ -40,14 +41,16 @@ std::size_t PageAllocationIndex::extent(const Domain& domain,
                         [&](const auto& part) { return part.rank == domain.id.rank; }))
             count += request.count;
     }
+    if (projection) return projection->pool(domain.id).allocation_extent(count);
     return count ? domain.pool->allocation_extent(count) : 0;
 }
 
 std::size_t
-PageAllocationIndex::metadata_requirement(std::span<const RecordDemand> requests) const {
+PageAllocationIndex::metadata_requirement(std::span<const RecordDemand> requests,
+                                         const RecordDomains::Projection* projection) const {
     std::size_t bytes = 0;
     for (const auto& domain : domains_)
-        bytes += domain->entries.growth_bytes(extent(*domain, requests));
+        bytes += domain->entries.growth_bytes(extent(*domain, requests, projection));
     return bytes;
 }
 

@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -46,26 +47,37 @@ struct PhysicalReclaim {
     std::vector<Group> groups;
     std::shared_ptr<ReleaseInventory<ContextReleaseSet>> inventory;
 
-    template <class Store>
+    template <class Store, class AdjustResidency = std::nullptr_t>
     PhysicalReclaim(const Store& checkpoints, const ContextDirectory& directory,
                     std::span<const ReclaimPool> pools, std::span<const CheckpointHandle> allowed,
-                    std::span<const CheckpointHandle> excluded)
+                    std::span<const CheckpointHandle> excluded,
+                    std::span<const CheckpointHandle> retired = {}, AdjustResidency adjust = {})
         : inventory(std::make_shared<ReleaseInventory<ContextReleaseSet>>(checkpoints.size())) {
         const auto& states = directory.states();
-        std::vector<bool> eligible(checkpoints.size());
+        enum Holder : std::uint8_t { Protected, Allowed, Retired };
+        std::vector<Holder> eligibility(checkpoints.size());
         for (const auto h : allowed)
-            if (checkpoints.erasable(h)) eligible[h.index] = true;
+            if (checkpoints.erasable(h)) eligibility[h.index] = Allowed;
         for (const auto h : excluded)
-            if (checkpoints.valid(h)) eligible[h.index] = false;
+            if (checkpoints.valid(h)) eligibility[h.index] = Protected;
+        for (const auto h : retired) eligibility[h.index] = Retired;
         for (std::uint32_t i = 0; i < checkpoints.size(); ++i)
-            if (checkpoints.valid(checkpoints.handle(i))) inventory->include(checkpoints.handle(i));
+            if (eligibility[i] != Retired && checkpoints.valid(checkpoints.handle(i)))
+                inventory->include(checkpoints.handle(i));
 
         std::map<std::vector<std::uint32_t>, Group> cohorts;
-        const auto permitted = [&](const auto& holders) {
-            return std::all_of(holders.begin(), holders.end(), [&](auto i) { return eligible[i]; });
+        // Prove last-reference against *all* holders, including paid victims. Charge
+        // the object only to its remaining holders, in the normal descriptor order.
+        std::vector<std::uint32_t> remaining;
+        const auto cohort = [&](const auto& holders) -> Group* {
+            if (std::ranges::any_of(holders, [&](auto i) { return eligibility[i] == Protected; })) return nullptr;
+            if (retired.empty()) return &cohorts[holders];
+            remaining.clear();
+            for (auto i : holders) if (eligibility[i] == Allowed) remaining.push_back(i);
+            return remaining.empty() ? nullptr : &cohorts[remaining];
         };
-        for (std::uint32_t i = 0; i < eligible.size(); ++i)
-            if (eligible[i])
+        for (std::uint32_t i = 0; i < eligibility.size(); ++i)
+            if (eligibility[i] == Allowed)
                 cohorts[std::vector{i}].released.catalog.push_back(
                     checkpoints.retirement(checkpoints.handle(i)));
 
@@ -87,14 +99,15 @@ struct PhysicalReclaim {
                 entry.holders.push_back(i);
             }
             for (const auto& image : images) {
-                if (image.holders.empty() || !permitted(image.holders)) continue;
-                auto& group = cohorts[image.holders];
-                if (states.device_resident(image.handle)) group.states.push_back(image.handle);
+                if (image.holders.empty()) continue;
+                auto* group = cohort(image.holders);
+                if (!group) continue;
+                if (states.device_resident(image.handle)) group->states.push_back(image.handle);
                 if (image.holders.size() != states.checkpoint_references(image.handle) ||
                     !states.can_release_after_checkpoint_references(image.handle,
                                                                     image.holders.size()))
                     continue;
-                group.released.append(directory.state_release(image.handle));
+                group->released.append(directory.state_release(image.handle));
             }
         }
 
@@ -126,7 +139,7 @@ struct PhysicalReclaim {
             const auto retired_histories = histories.released_histories(prefixes);
             for (const auto handle : retired_histories) {
                 const auto& holders = histories_by_id[handle.index].holders;
-                if (permitted(holders)) cohorts[holders].released.histories.push_back(handle);
+                if (auto* group = cohort(holders)) group->released.histories.push_back(handle);
             }
             // Store proof includes owners outside the checkpoint catalog, active histories,
             // unfinished bindings, and source pins. They never become fictitious free bytes.
@@ -161,7 +174,14 @@ struct PhysicalReclaim {
                         if (kv_pages_for_frontier(
                                 checkpoints[i].value->snapshot.prefix(pool).frontier()) > begin)
                             holders.push_back(i);
-                    const auto last_owner = holders.back();
+                    auto last_owner = holders.back();
+                    if (eligibility[last_owner] == Retired) {
+                        const auto it = std::find_if(holders.rbegin(), holders.rend(),
+                                                     [&](auto i) { return eligibility[i] != Retired; });
+                        last_owner = it == holders.rend() ? 0 : *it + 1;
+                    } else {
+                        ++last_owner;
+                    }
                     const auto set        = static_cast<std::uint32_t>(holder_sets.size());
                     holder_sets.push_back(std::move(holders));
                     for (auto position = begin; position < end; ++position) {
@@ -194,10 +214,10 @@ struct PhysicalReclaim {
             }
             std::vector<Group*> cohort_for_set(holder_sets.size(), nullptr);
             for (std::size_t s = 0; s < holder_sets.size(); ++s) {
-                if (!permitted(holder_sets[s])) continue;
-                auto& group = cohorts[holder_sets[s]];
-                if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
-                cohort_for_set[s] = &group;
+                auto* group = cohort(holder_sets[s]);
+                if (!group) continue;
+                if (group->pages.size() < pools.size()) group->pages.resize(pools.size());
+                cohort_for_set[s] = group;
             }
             for (std::uint32_t i = 0; i < owners.size(); ++i) {
                 const auto& entry = owners[i];
@@ -210,6 +230,7 @@ struct PhysicalReclaim {
             }
         }
         for (auto& [indices, group] : cohorts) {
+            if constexpr (!std::is_same_v<AdjustResidency, std::nullptr_t>) adjust(group);
             group.released.normalize();
             for (const auto i : indices) group.sources.push_back(checkpoints.handle(i));
             for (auto& pages : group.pages)
