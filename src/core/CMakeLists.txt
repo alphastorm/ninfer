@@ -12,6 +12,7 @@ if(NINFER_TARGET STREQUAL "rtx5090")
 endif()
 
 add_library(ninfer_sha256 STATIC sha256.cpp sha256_x86.cpp)
+set_target_properties(ninfer_sha256 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 ninfer_internal_includes(ninfer_sha256)
 
 add_library(ninfer_durable_io STATIC io/durable_file.cpp)

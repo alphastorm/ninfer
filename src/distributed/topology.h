@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace ninfer::distributed {
@@ -27,6 +28,7 @@ struct RankIdentity {
     std::uint32_t node = 0, local_rank = 0;
     int device = 0;
     ParallelCoordinate tp, ep, dp, pp, adp;
+    friend auto price_exclusions(const RankIdentity& r) { return std::tie(r.device); }
 };
 
 struct RoleGroup {

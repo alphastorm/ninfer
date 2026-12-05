@@ -20,9 +20,10 @@ struct alignas(128) Maps {
 
 template <int Hidden, int Intermediate, int TopK, class ActivationFn, bool Divisors, bool Gate,
           int Columns, int Features, int Stages, int RowWarps, int TokenWarps,
-          bool Persistent = false, int Step = 128, bool Coalesced = false>
+          bool Persistent = false, int Step = 128, bool Coalesced = false, bool SlotOutput = false>
 struct Shape {
     static constexpr bool gate = Gate, divisors = Divisors, coalesced = Coalesced;
+    static constexpr bool slot_output = SlotOutput;
     static constexpr int hidden = Hidden, intermediate = Intermediate, top_k = TopK;
     // The scale tensor map loads 16-byte chunks per packed assignment.
     static constexpr int product_scale_stride = ((Intermediate + 255) / 256) * 16;
@@ -241,11 +242,22 @@ __device__ __forceinline__ ProductGroup encode_product(float2 a, float2 b, auto 
     return {make_uint2(lo, hi), scale};
 }
 
-__device__ __forceinline__ void add_output(float* destination, float x, float y, float z, float w) {
-    asm volatile("red.global.add.v4.f32 [%0], {%1,%2,%3,%4};"
-                 :
-                 : "l"(destination), "f"(x), "f"(y), "f"(z), "f"(w)
-                 : "memory");
+template <class S>
+__device__ __forceinline__ void emit_output(float* destination, float x, float y, float z, float w) {
+    if constexpr (S::slot_output)
+        common::store_vec(destination, make_float4(x, y, z, w));
+    else
+        asm volatile("red.global.add.v4.f32 [%0], {%1,%2,%3,%4};"
+                     :
+                     : "l"(destination), "f"(x), "f"(y), "f"(z), "f"(w)
+                     : "memory");
+}
+
+template <class S>
+__device__ __forceinline__ int output_row(int assignment, int tokens) {
+    const int token = assignment / S::top_k;
+    if constexpr (S::slot_output) return (assignment % S::top_k) * tokens + token;
+    return token;
 }
 
 struct Job {
@@ -365,7 +377,7 @@ emit_tile(const Job job, const ExpertMatrixDeviceView& bank, const Destinations<
                         const float z = __shfl_xor_sync(0xffffffff, x, 1);
                         const float w = __shfl_xor_sync(0xffffffff, y, 1);
                         if (live && !(lane & 1))
-                            add_output(output + token * S::hidden + row, x, y, z, w);
+                            emit_output<S>(output + token * S::hidden + row, x, y, z, w);
                     }
                 };
                 if (__builtin_expect(__all_sync(0xffffffff, finite_weighted), true))
@@ -425,8 +437,8 @@ emit_coalesced(const Job job, const ExpertMatrixDeviceView& bank,
             if (col < job.columns) {
                 const auto value = common::load_vec<float4>(tile + local_col * stride + row);
                 const int token  = destinations.tokens[col];
-                add_output(output + token * S::hidden + first_row + row, value.x, value.y, value.z,
-                           value.w);
+                emit_output<S>(output + token * S::hidden + first_row + row, value.x, value.y,
+                               value.z, value.w);
             }
         }
         __syncwarp();
@@ -458,7 +470,7 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
         const auto job = get_job<S>(groups, bank, task_at(0));
         if (job.physical != UINT32_MAX && threadIdx.x < job.columns) {
             const int assignment                   = groups.assignments[job.packed + threadIdx.x];
-            destinations.tokens[threadIdx.x]       = assignment / S::top_k;
+            destinations.tokens[threadIdx.x]       = output_row<S>(assignment, tokens);
             destinations.coefficients[threadIdx.x] = coefficients[assignment];
         }
     }
@@ -502,7 +514,7 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
                 const int tid           = threadIdx.x - S::producer_warps * 32;
                 for (int col = tid; col < job.columns; col += consumers) {
                     const int a                    = groups.assignments[job.packed + col];
-                    destinations.tokens[col]       = a / S::top_k;
+                    destinations.tokens[col]       = output_row<S>(a, tokens);
                     destinations.coefficients[col] = coefficients[a];
                 }
                 asm volatile("bar.sync 1, %0;" : : "r"(consumers) : "memory");

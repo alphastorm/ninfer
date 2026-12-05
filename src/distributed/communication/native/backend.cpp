@@ -1,4 +1,5 @@
 #include "distributed/communication/implementation.h"
+#include "core/price_profile.h"
 #include "distributed/communication/native/rdma.h"
 
 #include "core/layout.h"
@@ -40,6 +41,16 @@ public:
     bool supports_graph_gating() const noexcept override { return true; }
 
     CommunicationBackend kind() const noexcept override { return CommunicationBackend::Native; }
+
+    std::string price_fingerprint() const override {
+        price_profile::Fingerprint key;
+        key.append(progress_.cpu());
+        for (const auto& link : links_) {
+            key.append(bool(link));
+            if (link) key.append(link->price_fingerprint());
+        }
+        return key.finish();
+    }
 
     BackendConnection prepare(const GroupRequirements& requirements) override {
         bool small = !requirements.peers.empty(), bulk = false;

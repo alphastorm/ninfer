@@ -46,7 +46,8 @@ enum class PreparationAction : std::uint8_t {
     Calibrate,
     PrepareRebuildProbe,
     CalibrateRebuild,
-    PrepareExecution
+    PrepareExecution,
+    DescribePriceProfile
 };
 
 struct ControlPreparation {
@@ -67,5 +68,7 @@ prepare_execution_group(distributed::ExecutionGroup&,
                         std::chrono::milliseconds timeout, ControlPreparation = {});
 void activate_execution_group(distributed::ExecutionGroup&, const GroupPreparation&,
                               std::chrono::milliseconds timeout);
+[[nodiscard]] std::vector<std::string>
+rank_price_profiles(distributed::ExecutionGroup&, const GroupPreparation&, std::chrono::milliseconds);
 
 } // namespace ninfer::runtime

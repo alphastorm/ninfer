@@ -4,6 +4,7 @@
 #include "distributed/communication/preparation.h"
 #include "runtime/executor/preparation.h"
 #include "runtime/engine/startup_memory.h"
+#include "runtime/engine/rank_price_profile.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/observability/snapshot.h"
 
@@ -215,6 +216,23 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
             entered = accepted = false;
             phase.complete();
             report();
+            continue;
+        }
+        if (action == PreparationAction::DescribePriceProfile) {
+            if (!accepted || capacity != allocated_capacity)
+                throw std::logic_error("rank price profile requires an accepted plan");
+            price_profile::Fingerprint transport;
+            for (const auto& g : topology.groups) {
+                if (std::ranges::find(g.members, connection.bootstrap().identity.rank) ==
+                    g.members.end()) continue;
+                const auto& route = connection.communication().group(g.id);
+                transport.append(route.price_fingerprint());
+            }
+            wire::Encoder out;
+            out.u64(topology.plan);
+            out.u32(attempt);
+            out.string(rank_price_profile(device, preparing->price_plan(), transport.finish()));
+            connection.send(wire::Kind::Allocated, std::move(out).take());
             continue;
         }
         if (action == PreparationAction::Activate) {

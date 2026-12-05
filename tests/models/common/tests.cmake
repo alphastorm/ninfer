@@ -73,8 +73,20 @@ ninfer_add_test(ninfer_speculative_round_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_round_plan.cpp"
   LIBRARIES ninfer_model_control)
 ninfer_add_test(ninfer_speculative_controller_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_controller.cpp"
-  LIBRARIES ninfer_model_control)
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_controller.cpp" LIBRARIES ninfer::json)
+ninfer_add_test(ninfer_price_profile_test BOUNDED_HOST
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_price_profile.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/common/batch.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/common/speculative/round_plan.cpp"
+  LIBRARIES ninfer_sha256 ninfer::json CUDA::cudart)
+if(NINFER_ENABLE_DISTRIBUTED)
+  target_link_libraries(ninfer_speculative_controller_test PRIVATE ninfer_model_control)
+else()
+  # Reuse the device-free build of the same controller and cost model.
+  target_link_libraries(ninfer_speculative_controller_test PRIVATE ninfer_qwen4_checkpoint_host)
+  target_link_options(ninfer_speculative_controller_test PRIVATE "LINKER:--gc-sections")
+  ninfer_bounded_host_test(ninfer_speculative_controller_test ninfer_speculative_controller_test)
+endif()
 ninfer_add_test(ninfer_optional_context_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/context/test_optional.cpp"
   LIBRARIES ninfer_model_control)

@@ -3,6 +3,7 @@
 #include <compare>
 #include <cstdint>
 #include <span>
+#include <tuple>
 #include <vector>
 
 namespace ninfer::models {
@@ -54,6 +55,10 @@ public:
     [[nodiscard]] std::vector<std::uint32_t> representative_owners(PhysicalBatchShape) const;
 
 private:
+    friend auto price_projection(const BatchExecutionPlan& plan) {
+        const auto& [spec, shapes] = plan;
+        return std::tie(spec, shapes);
+    }
     BatchExecutionSpec spec_;
     std::vector<PhysicalBatchShape> graph_shapes_;
 };

@@ -215,6 +215,23 @@ speculative.draft_tokens = 3
     files.write(R"(
 model.path = 'model.ninfer'
 cli.prompt = 'hello'
+speculative.backend = 'dflash2'
+speculative.draft_tokens = 7
+speculative.length_policy = 'adaptive'
+speculative.save_cost_table = 'first.json'
+)");
+    const auto pin = parse({"ninfer", "--config", path.string(), "--spec-cost-table", "chosen.json"});
+    require(pin.launch.engine.speculative_cost_table.filename() == "chosen.json" &&
+                pin.launch.engine.save_speculative_cost_table.empty(),
+            "a CLI input table did not replace the configured calibration export");
+    const auto off = parse({"ninfer", "--config", path.string(), "--spec", "none"});
+    require(off.launch.engine.save_speculative_cost_table.empty(),
+            "disabling speculation retained an inherited calibration export");
+    rejection([&] { parse({"ninfer", "--config", path.string(), "--spec-length-policy", "fixed"}); });
+
+    files.write(R"(
+model.path = 'model.ninfer'
+cli.prompt = 'hello'
 speculative.backend = 'none'
 speculative.length_policy = 'fixed'
 )");

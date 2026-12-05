@@ -10,6 +10,10 @@ class Backend {
 public:
     virtual ~Backend()                                                          = default;
     [[nodiscard]] virtual CommunicationBackend kind() const noexcept            = 0;
+    // A backend with no stable description remains usable, but cannot export/import prices.
+    [[nodiscard]] virtual std::string price_fingerprint() const {
+        throw std::invalid_argument("communication backend has no speculative price profile");
+    }
     [[nodiscard]] virtual BackendConnection prepare(const GroupRequirements&)   = 0;
     [[nodiscard]] virtual BackendConnection configure(const GroupRequirements&) = 0;
     // Supported counts form a prefix of each declared arithmetic range.

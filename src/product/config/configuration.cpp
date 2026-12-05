@@ -186,6 +186,14 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::SpecLengthPolicy:
             value = std::string(speculative_length_policy_name(e.speculative.length_policy));
             break;
+        case Field::SpecCostTable:
+            if (e.speculative_cost_table.empty()) continue;
+            value = e.speculative_cost_table.string();
+            break;
+        case Field::SpecSaveCostTable:
+            if (e.save_speculative_cost_table.empty()) continue;
+            value = e.save_speculative_cost_table.string();
+            break;
         case Field::MediaCache:
             value = std::uint64_t{e.media_cache_bytes};
             break;

@@ -78,6 +78,14 @@ struct GroupRouting {
     bool operator==(const GroupRouting&) const = default;
 };
 
+// Immutable selection consumed by the execution path; excludes connection handshakes,
+// backend handles, work counters, and resource observations.
+struct ResolvedGroupRoute {
+    GroupRequirements requirements;
+    GroupRouting routing;
+    bool graph_gating = false;
+};
+
 struct GroupPreparation {
     GroupRequirements requirements;
     std::vector<BackendConnection> connections;
@@ -114,6 +122,7 @@ public:
     [[nodiscard]] std::uint32_t size() const noexcept;
     [[nodiscard]] Device device() const noexcept;
     [[nodiscard]] CommunicationStatistics statistics() const;
+    [[nodiscard]] std::string price_fingerprint() const;
     [[nodiscard]] bool supports_graph_gating() const noexcept;
     [[nodiscard]] CommunicationGraphWork captured_work() const;
     void record_graph(CommunicationGraphWork&, const std::function<void()>&) const;

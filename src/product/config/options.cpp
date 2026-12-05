@@ -236,6 +236,8 @@ void check_layer(const StartupPatch& patch, EntryPoint entry, const std::filesys
     if (entry == EntryPoint::Serve && assignment(patch, Field::ApiKey) &&
         assignment(patch, Field::ApiKeyFile))
         fail(Field::ApiKeyFile, "specify only one of server.api_key and server.api_key_file per layer");
+    if (assignment(patch, Field::SpecCostTable) && assignment(patch, Field::SpecSaveCostTable))
+        fail(Field::SpecSaveCostTable, "choose either an input or an output cost table");
     if (const auto& backend = assignment(patch, Field::SpecBackend);
         backend && applies_to(field_spec(Field::SpecBackend), entry) &&
         std::get<std::string>(backend->value) == "none") {
@@ -249,6 +251,8 @@ void check_layer(const StartupPatch& patch, EntryPoint entry, const std::filesys
             policy && !std::holds_alternative<DefaultValue>(policy->value))
             fail(Field::SpecLengthPolicy,
                  "disabled speculative backend requires default length policy");
+        for (const auto field : {Field::SpecCostTable, Field::SpecSaveCostTable})
+            if (assignment(patch, field)) fail(field, "cost tables require an enabled backend");
     }
     if (entry != EntryPoint::Cli) return;
     if (assignment(patch, Field::Prompt) && assignment(patch, Field::Messages))
@@ -282,7 +286,11 @@ void merge_layer(StartupPatch& merged, StartupPatch layer, EntryPoint entry) {
         assignment(merged, Field::DraftTokens)  = Assignment{std::uint64_t{0}, backend->source};
         assignment(merged, Field::ProposalHead) = Assignment{std::string("full"), backend->source};
         assignment(merged, Field::SpecLengthPolicy) = Assignment{DefaultValue{}, backend->source};
+        assignment(merged, Field::SpecCostTable).reset();
+        assignment(merged, Field::SpecSaveCostTable).reset();
     }
+    if (assignment(layer, Field::SpecCostTable)) assignment(merged, Field::SpecSaveCostTable).reset();
+    if (assignment(layer, Field::SpecSaveCostTable)) assignment(merged, Field::SpecCostTable).reset();
     if (entry == EntryPoint::Serve) {
         if (assignment(layer, Field::ApiKey)) assignment(merged, Field::ApiKeyFile).reset();
         if (assignment(layer, Field::ApiKeyFile)) assignment(merged, Field::ApiKey).reset();
@@ -485,6 +493,12 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::SpecLengthPolicy:
             engine.speculative.length_policy = parse_speculative_length_policy(string());
             break;
+        case Field::SpecCostTable:
+            engine.speculative_cost_table = path();
+            break;
+        case Field::SpecSaveCostTable:
+            engine.save_speculative_cost_table = path();
+            break;
         case Field::MediaCache:
             engine.media_cache_bytes = u64();
             break;
@@ -643,6 +657,13 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
     if (engine.artifact_path.empty())
         throw std::invalid_argument("model.path or a model artifact argument is required");
     if (applies_to(field_spec(Field::SpecBackend), entry)) {
+        if (!engine.speculative_cost_table.empty() || !engine.save_speculative_cost_table.empty()) {
+            const auto field = engine.speculative_cost_table.empty() ? Field::SpecSaveCostTable
+                                                                     : Field::SpecCostTable;
+            if (engine.speculative.backend == SpeculativeBackend::None ||
+                engine.speculative.length_policy != SpeculativeLengthPolicy::Adaptive)
+                fail(field, "cost tables require an enabled adaptive speculative backend");
+        }
         if (engine.speculative.backend == SpeculativeBackend::DSpark &&
             !assignment(merged, Field::DraftTokens)) {
             engine.speculative.draft_tokens = 7;

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <span>
 #include <stdexcept>
+#include <tuple>
 #include <variant>
 
 namespace ninfer::ops {
@@ -56,6 +57,12 @@ public:
     }
 
 private:
+    friend auto price_projection(const ActivationCalibrationView& view) {
+        const auto& [op, backing, values] = view;
+        // Persist the represented calibration, never the process-local CUDA pointer.
+        const auto& [address, bytes, device, pinned] = backing;
+        return std::tuple{op, values, address != nullptr, bytes, device.type(), pinned};
+    }
     std::variant<std::monostate, float, std::span<const float>> values_;
 };
 

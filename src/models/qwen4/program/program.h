@@ -28,6 +28,7 @@ public:
     [[nodiscard]] static constexpr runtime::ExecutionCapacity capacity() noexcept { return {1, 1}; }
 
     [[nodiscard]] SessionPlan session_plan() const;
+    [[nodiscard]] const ExecutionPlan& plan() const;
     GraphPreparationSample prepare_execution(GraphPreparationMode = GraphPreparationMode::Complete);
     void release_execution();
     void validate_work(const Work&, runtime::FrameKind) const;

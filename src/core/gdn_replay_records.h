@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
 
 namespace ninfer {
 
@@ -35,6 +36,10 @@ public:
 private:
     TensorRegion key_, delta_, alpha_;
 
+    friend auto price_projection(const GdnReplayRecordLayout& layout) {
+        const auto& [spec, conv, key, delta, alpha] = layout;
+        return std::tie(spec, conv, key, delta, alpha);
+    }
     friend struct detail::GdnReplayRecordAccess;
     friend GdnReplayRecordLayout plan_gdn_replay_records(LayoutBuilder&,
                                                          const GdnReplayRecordSpec&);

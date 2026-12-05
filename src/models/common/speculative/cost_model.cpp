@@ -1,8 +1,14 @@
 #include "models/common/speculative/cost_model.h"
 
+#include "models/common/speculative/price_profile.h"
+#include "models/common/speculative/calibration.h"
 #include "models/common/speculative/cost_query.h"
+#include "ninfer/types.h"
+
+#include <nlohmann/json.hpp>
 
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -17,6 +23,47 @@ double unique_experts(std::uint32_t experts, std::uint32_t per_token, std::uint3
 }
 
 bool usable_time(double total_ms) { return total_ms > 0.0 && std::isfinite(total_ms); }
+
+using Json = nlohmann::json;
+
+Json table_key(const CostModelConfig& c, const EngineOptions& o, const EngineDescription& execution,
+               const LoadSummary& load, std::span<const std::byte> artifact,
+               std::span<const std::uint32_t> widths, const CalibrationConstraints& constraints) {
+    if (execution.ranks.empty() || load.prefill_signature.empty() ||
+        (execution.ranks.size() > 1 && load.price_parallel_plan.empty()) ||
+        load.price_rank_profiles.size() != execution.ranks.size() ||
+        std::ranges::any_of(load.price_rank_profiles, [](const auto& p) { return p.empty(); }))
+        throw std::invalid_argument("cost table requires an identified executor and load plan");
+    for (const auto& r : execution.ranks) {
+        if (r.hardware.empty())
+            throw std::invalid_argument("cost table requires an identified GPU for every rank");
+    }
+    return price_profile::digest(artifact, c, o, execution, load, widths, constraints);
+}
+
+// Publish a complete document without replacing an operator's existing pin or another export.
+void publish_table(const std::filesystem::path& path, const std::string& bytes) {
+    auto staging = path;
+    staging += ".writing";
+    if (!std::filesystem::create_directory(staging))
+        throw std::runtime_error("speculative cost table staging path already exists: " + staging.string());
+    const auto file = staging / "table";
+    try {
+        std::ofstream output;
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output.open(file, std::ios::binary);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        output.close();
+        std::filesystem::create_hard_link(file, path);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(file, ignored);
+        std::filesystem::remove(staging, ignored);
+        throw;
+    }
+    std::filesystem::remove(file);
+    std::filesystem::remove(staging);
+}
 
 } // namespace
 
@@ -142,6 +189,7 @@ detail::RouteCost::RouteCost(const SpeculativeCostModel& model, const CostQuery&
 }
 
 void SpeculativeCostModel::fit(std::span<const TimedCostAnchor> anchors, double elapsed_ms) {
+    pinned_ = false;
     constexpr auto columns = std::tuple_size_v<Features>;
     using Row              = std::array<long double, columns>;
     std::vector<Row> relative;
@@ -229,12 +277,55 @@ double SpeculativeCostModel::cell_multiplier(const CostQuery& q) const {
 }
 
 void SpeculativeCostModel::observe_retired_step(const CostQuery& q, double total_ms) {
-    if (!usable_time(total_ms)) return;
+    if (pinned_ || !usable_time(total_ms)) return;
     constexpr double decay  = 0.85;
     const auto sample_ratio = std::clamp(total_ms / base_predict_ms(q), 0.35, 3.0);
     auto& cell              = online_[cell_key(q)];
     cell.weighted_sum       = decay * cell.weighted_sum + sample_ratio;
     cell.weighted_count     = decay * cell.weighted_count + 1.0;
+}
+
+void SpeculativeCostModel::pin_startup_table(const EngineOptions& options,
+                                            const EngineDescription& execution,
+                                            const LoadSummary& load,
+                                            std::span<const std::byte> artifact,
+                                            std::span<const std::uint32_t> widths,
+                                            const CalibrationConstraints& constraints) {
+    constexpr std::string_view format = "ninfer.speculative-cost.v3";
+    const auto key = table_key(config_, options, execution, load, artifact, widths, constraints);
+    if (!options.save_speculative_cost_table.empty()) {
+        if (!calibration_.fitted)
+            throw std::runtime_error("cannot export a speculative cost table without a measured fit");
+        publish_table(options.save_speculative_cost_table,
+                      Json{{"format", format}, {"key", key}, {"weights", weights_}}.dump(2) + '\n');
+    } else {
+        std::ifstream file(options.speculative_cost_table, std::ios::binary);
+        if (!file) throw std::runtime_error("cannot open speculative cost table: " +
+                                             options.speculative_cost_table.string());
+        std::array<char, 8192> bytes;
+        file.read(bytes.data(), bytes.size());
+        if (!file.eof() || file.bad())
+            throw std::invalid_argument("unreadable or oversized speculative cost table");
+        const auto doc = Json::parse(bytes.begin(), bytes.begin() + file.gcount(), nullptr, false);
+        if (!doc.contains("format") || doc["format"] != format || !doc.contains("key") ||
+            doc["key"] != key)
+            throw std::invalid_argument("incompatible speculative cost table");
+        const auto coefficients = doc.find("weights");
+        if (coefficients == doc.end() || !coefficients->is_array() ||
+            coefficients->size() != weights_.size())
+            throw std::invalid_argument("invalid speculative cost table dimensions");
+        Features weights;
+        for (std::size_t i = 0; i < weights.size(); ++i) {
+            const auto& value = (*coefficients)[i];
+            if (!value.is_number() || !std::isfinite(weights[i] = value.get<double>()) ||
+                weights[i] < 0)
+                throw std::invalid_argument("invalid speculative cost table coefficient");
+        }
+        weights_ = weights;
+        calibration_ = {.fitted = true};
+    }
+    reset_online();
+    pinned_ = true;
 }
 
 void SpeculativeCostModel::reset_online() noexcept { online_.clear(); }

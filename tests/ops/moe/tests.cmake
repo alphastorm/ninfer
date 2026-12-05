@@ -8,6 +8,11 @@ ninfer_add_op_test(ninfer_moe_test
   LIBRARIES ninfer_ops)
 
 if(NINFER_TARGET STREQUAL "rtx5090")
+  ninfer_add_test(ninfer_moe_slot_sum_test BOUNDED_HOST
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_slot_sum.cu" LIBRARIES CUDA::cudart)
+  add_test(NAME ninfer_moe_slot_sum_gpu_test COMMAND ninfer_moe_slot_sum_test --gpu)
+  set_tests_properties(ninfer_moe_slot_sum_gpu_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
+
   ninfer_add_op_test(ninfer_moe_softcap_test
     PROCESSORS 2 COST 100
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_softcap.cpp"

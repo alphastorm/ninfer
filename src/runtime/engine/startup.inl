@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/engine/instance.h"
+#include "runtime/engine/rank_price_profile.h"
 #include "runtime/executor/local_executor.h"
 #include "runtime/executor/preparation.h"
 #include "runtime/engine/context_cache/context_cost.h"
@@ -68,6 +69,7 @@ template <class Plan>
 struct CalibratedPlan {
     Plan startup;
     GraphMemorySummary graph;
+    std::string price_profile;
 };
 
 template <class Setup>
@@ -158,6 +160,8 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
         std::optional<DeviceMemorySnapshot> ready;
         try {
             auto control_plan = plan_session(startup.sequence);
+            if (needs_price_profile(options))
+                plan.price_profile = rank_price_profile(device, startup);
             instance.program = create_rank_program(instance.parameters, std::move(startup.sequence),
                                                    device, options.startup_observer,
                                                    models::GraphPreparationMode::Capture);
@@ -428,6 +432,8 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     summary.architecture      = models::architecture_name(setup.architecture());
     summary.model_name        = setup.definition()->info().name;
     summary.prefill_signature = signature;
+    if (needs_price_profile(options))
+        summary.price_rank_profiles.push_back(std::move(calibrated->price_profile));
     std::set<std::string> formats;
     for (const auto& weight : setup.definition()->weight_data()) {
         for (const auto& part : weight.view.parts) {

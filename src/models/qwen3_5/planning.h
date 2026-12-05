@@ -107,6 +107,7 @@ public:
     [[nodiscard]] std::size_t device_reservation_bytes() const noexcept;
     [[nodiscard]] std::size_t workspace_capacity_bytes() const noexcept;
     [[nodiscard]] std::size_t host_capacity_bytes() const noexcept;
+    friend std::string price_projection(const SequencePlan&);
 
 private:
     explicit SequencePlan(std::unique_ptr<detail::SequencePlanImpl>) noexcept;

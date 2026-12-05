@@ -212,6 +212,7 @@ struct Case {
     LowPrecisionProjection low_precision = LowPrecisionProjection::Both;
     BankEntries bank_entries             = BankEntries::Present;
     bool single_expert                   = false;
+    bool permute_experts                 = false;
 };
 
 ops::MoeProfile profile(const Case& test) {
@@ -321,7 +322,7 @@ int run(Fixture& f, const Case& c, const std::string& label) {
         set_addressing(gate_bank, gate_addressing, false);
         set_addressing(down_bank, down_addressing, true);
     }
-    const ops::CudaSwiGLUExperts experts{
+    ops::CudaSwiGLUExperts experts{
         {gate_bank, down_bank, E, context.device()},
         {ops::allows_a4(p.routed.ffn.gate_up_policy) ? calibration(714.F)
                                                      : ops::ActivationCalibrationView{},
@@ -391,7 +392,24 @@ int run(Fixture& f, const Case& c, const std::string& label) {
     const bool small_graph = c.complete && t <= 16 && c.subset != ExpertSubsetKind::None;
     if (!c.validity && !small_graph) {
         call();
-        return verify();
+        if (const auto failure = verify(); failure || !c.permute_experts) return failure;
+        const auto original = from_device<std::uint32_t>(dy, elements);
+        // Reverse the expert-major job order without changing a route's slot, weights or input.
+        for (auto& id : ids)
+            if (id >= 0) id = E - 1 - id;
+        did.copy_from_host(ids.data(), ids.size() * sizeof(int));
+        std::vector<unsigned> physical(E);
+        for (int e = 0; e < E; ++e) physical[e] = (E - 1 - e) % Slots;
+        auto mapping = to_device(physical);
+        experts.bank.gate_up.expert_indices = experts.bank.down.expert_indices =
+            static_cast<const unsigned*>(mapping.data());
+        call();
+        cuda_check(cudaStreamSynchronize(execution.stream()), "finish permuted experts");
+        if (original != from_device<std::uint32_t>(dy, elements)) {
+            std::cerr << label << ": changing expert job order changed FP32 output\n";
+            return 1;
+        }
+        return 0;
     }
     cudaGraph_t graph          = nullptr;
     cudaGraphExec_t executable = nullptr;
@@ -532,6 +550,9 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
         one.single_expert = true;
         add(one, "routed/one-expert/t" + std::to_string(t));
     }
+    Case permuted{33, false, false, false, true, false, ExpertSubsetKind::All, DType::FP32};
+    permuted.permute_experts = true;
+    add(permuted, "routed/ordered-slot-sum");
     Case sparse{1024, true, false, true, true, true, ExpertSubsetKind::MaskOnes, DType::FP32};
     sparse.empty_mask = true;
     add(sparse, "routed/unified/empty-mask");

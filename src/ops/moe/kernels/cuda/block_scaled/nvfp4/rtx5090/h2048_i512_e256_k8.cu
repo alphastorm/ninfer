@@ -2,6 +2,7 @@
 
 #include "core/pdl.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_decode.cuh"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/slot_sum.cuh"
 #include "ops/linear/swiglu/paired_output.cuh"
 #include "ops/common/host/launch.h"
 #include "ops/moe/kernels/cuda/block_scaled/clamped/nvfp4/a16.cuh"
@@ -91,7 +92,6 @@ __global__ void scan_routes(grouped::Groups g, const int* histograms, int tiles,
 }
 
 struct A4InputStorage {
-    float* routed_sum;
     std::uint8_t* codes;
     std::uint8_t* scales;
     const int* packed_routes;
@@ -101,9 +101,6 @@ struct A4InputStorage {
 __global__ void prepare_a4_input(const __nv_bfloat16* x, A4InputStorage s, float divisor,
                                  int tokens) {
     const int token = blockIdx.x, group = threadIdx.x;
-    auto* sums = reinterpret_cast<float4*>(s.routed_sum + token * H);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) sums[group + i * (H / 16)] = {};
     const bool broadcast = s.load_range[0] == tokens;
     const auto q         = common::quantize_nvfp4_k16(x + token * H + group * 16, divisor);
     const auto store     = [&](int packed) {
@@ -120,6 +117,14 @@ __global__ void prepare_a4_input(const __nv_bfloat16* x, A4InputStorage s, float
             if (packed >= 0) store(packed);
         }
     }
+}
+
+__global__ void sum_a4_slots(float4* planes, const int* packed, const int* ids,
+                             const unsigned* physical, int tokens) {
+    const int column = blockIdx.x * blockDim.x + threadIdx.x, token = blockIdx.y;
+    const int index = token * (H / 4) + column;
+    planes[index] = sum_a4_row<K>(planes + index, tokens * (H / 4), packed + token * K,
+                                  ids + token * K, physical);
 }
 
 template <class Output>
@@ -280,13 +285,17 @@ void launch_grouped(const Tensor& x, const SwiGLUProfile& profile, const CudaSwi
         const float dn = experts.activation_calibration.down.scalar_divisor();
         prepare_a4_input<<<tokens, H / 16, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
-            {s.experts.routed_sum, s.experts.input_codes,
-             static_cast<std::uint8_t*>(s.experts.input_scales), s.packed_routes, g.load_range},
+            {s.experts.input_codes, static_cast<std::uint8_t*>(s.experts.input_scales),
+             s.packed_routes, g.load_range},
             gu, tokens);
         contract_h2048(true, columns, experts.bank.gate_up, gu, dn, s.experts, coefficients, jobs,
                        tokens, execution);
         contract_h2048(false, columns, experts.bank.down, dn, dn, s.experts, coefficients, jobs,
                        tokens, execution);
+        static_assert(H % (4 * 128) == 0);
+        sum_a4_slots<<<dim3(H / (4 * 128), tokens), 128, 0, stream>>>(
+            reinterpret_cast<float4*>(s.experts.routed_sum), s.packed_routes, ids,
+            experts.bank.down.expert_indices, tokens);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

@@ -222,7 +222,8 @@ public:
                     phase.complete();
                 } else {
                     auto generation = std::make_unique<runtime::EngineCore<Instance>>(
-                        *instance, options, std::move(constructed.context_cost));
+                        *instance, options, std::move(constructed.context_cost), description,
+                        startup.load);
                     startup.speculative = generation->take_speculative_startup();
                     core                = std::move(generation);
                 }

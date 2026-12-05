@@ -36,9 +36,10 @@ class SpeculativeCalibration {
     using Route        = models::speculative::RoundRoute;
 
 public:
-    explicit SpeculativeCalibration(Instance& instance)
+    SpeculativeCalibration(Instance& instance,
+                           const models::speculative::CalibrationConstraints& constraints)
         : instance_(instance), session_(*instance.session), executor_(*instance.executor),
-          constraints_(session_.calibration_constraints()) {}
+          constraints_(constraints) {}
 
     std::optional<SpeculativeCalibrationResult> run(const StartupObserver& observer,
                                                     std::string_view prompt_text) {
@@ -281,7 +282,7 @@ private:
     Instance& instance_;
     typename Model::Session& session_;
     Executor<typename Model::ExecutionTypes>& executor_;
-    models::speculative::CalibrationConstraints constraints_;
+    const models::speculative::CalibrationConstraints& constraints_;
     std::vector<models::speculative::TimedCostAnchor> anchors_;
     std::vector<Sequence> failed_members_;
     std::uint32_t contexts_ = 0;
@@ -293,9 +294,11 @@ private:
 template <class Instance>
 std::optional<SpeculativeCalibrationResult> calibrate_speculative(
     Instance& instance, const StartupObserver& observer,
+    const models::speculative::CalibrationConstraints& constraints,
     std::string_view prompt_text =
         "A field notebook records the date, weather, and observations from each walk. ") {
-    return detail::SpeculativeCalibration<Instance>(instance).run(observer, prompt_text);
+    return detail::SpeculativeCalibration<Instance>(instance, constraints)
+        .run(observer, prompt_text);
 }
 
 } // namespace ninfer::runtime

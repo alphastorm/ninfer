@@ -193,6 +193,9 @@ struct EngineOptions {
     ContextCacheOptions context_cache;
     ContextCostOptions context_cost;
     StartupObserver startup_observer;
+    // Coordinator-only paths. Load immutable adaptive prices, or export and pin a fresh fit.
+    // Both empty retains startup calibration and online timing updates.
+    std::filesystem::path speculative_cost_table, save_speculative_cost_table;
 };
 
 // Immutable model-owned values used when a request does not override a sampling field. Seed is

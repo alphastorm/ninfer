@@ -15,7 +15,7 @@ if(NINFER_ENABLE_DISTRIBUTED)
   add_library(ninfer_distributed_cuda SHARED
     communication.cpp communication/selection.cpp communication/nccl.cpp)
   ninfer_internal_includes(ninfer_distributed_cuda)
-  target_link_libraries(ninfer_distributed_cuda PUBLIC ninfer_core ninfer_deployment PRIVATE ninfer::nccl)
+  target_link_libraries(ninfer_distributed_cuda PUBLIC ninfer_core ninfer_deployment PRIVATE ninfer::nccl ninfer_sha256)
   if(NINFER_TARGET STREQUAL "dgx_spark")
     pkg_check_modules(IBVERBS REQUIRED IMPORTED_TARGET libibverbs)
     target_sources(ninfer_distributed_cuda PRIVATE

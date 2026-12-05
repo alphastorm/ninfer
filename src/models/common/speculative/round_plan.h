@@ -41,6 +41,10 @@ public:
                                           std::uint32_t depth) const;
 
 private:
+    friend auto price_projection(const DecodeGraphRoutes& r) {
+        const auto& [buckets, backend] = r;
+        return std::tie(buckets, backend);
+    }
     std::map<PhysicalBatchShape, std::vector<RoundRoute>> buckets_;
     SpeculativeBackend backend_;
 };

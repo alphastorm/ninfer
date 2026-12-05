@@ -159,6 +159,9 @@ struct LoadSummary {
     std::size_t host_object_count        = 0;
     std::optional<PleLoadSummary> ple;
     ContextCostSummary context_cost;
+    // Present only for an explicit speculative price import/export, in physical rank order.
+    std::vector<std::string> price_rank_profiles;
+    std::string price_parallel_plan;
 };
 
 struct RankDescriptor {
@@ -198,6 +201,7 @@ struct SpeculativeStartupSummary {
     std::uint32_t calibration_contexts = 0;
     double calibration_seconds         = 0.0;
     std::vector<std::uint32_t> target_widths;
+    bool costs_pinned = false;
 };
 
 struct StartupReport {
