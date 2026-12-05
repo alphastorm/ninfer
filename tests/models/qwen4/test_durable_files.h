@@ -3,7 +3,6 @@
 #include "core/sha256.h"
 #include "runtime/contract/continuation_checkpoint.h"
 #include <nlohmann/json.hpp>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -18,11 +17,6 @@ inline void require(bool ok, const char* message) { if (!ok) throw std::runtime_
 inline Json load(const fs::path& p) { std::ifstream f(p); return Json::parse(f); }
 inline void save(const fs::path& p, const Json& data) {
     std::ofstream f(p); f << data; f.close(); require(f.good(), "writing gate metadata failed");
-}
-
-inline bool require_cross_process_determinism() {
-    const auto* enabled = std::getenv("NINFER_TEST_REQUIRE_CROSS_PROCESS_DETERMINISM");
-    return enabled && std::string_view(enabled) == "1";
 }
 
 class Writer : public ContinuationCheckpointWriter {

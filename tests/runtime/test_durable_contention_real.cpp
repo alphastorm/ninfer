@@ -5,6 +5,32 @@
 namespace {
 using namespace ninfer;
 using namespace test::checkpoint;
+
+constexpr std::array<std::uint32_t, 2> fork_lengths{20, 16};
+
+EngineOptions contention_options(std::uint64_t host_bytes) {
+    auto o = options(host_bytes);
+    o.speculative = {};
+    return o;
+}
+
+struct SerialSample {
+    std::uint32_t reused;
+    std::vector<TokenId> ids;
+    bool operator==(const SerialSample&) const = default;
+};
+
+SerialSample sample(Engine& engine) {
+    auto input = named_input();
+    input.context_cache.update_session_index = false;
+    input.context_cache.allow_engine_automatic_shared_prefixes = false;
+    input.context_cache.markers.clear();
+    auto result = engine.generate(engine.prepare(std::move(input)), generation(fork_lengths[0]));
+    require(result.stats.reused_prompt_tokens && result.generated_token_ids.size() == fork_lengths[0],
+            "serial continuation did not reuse or finish the short fork");
+    return {result.stats.reused_prompt_tokens, std::move(result.generated_token_ids)};
+}
+
 class HeldWriter : public Writer {
 public:
     using Writer::Writer;
@@ -22,13 +48,16 @@ public:
 struct Reference {
     RuntimeFingerprintV2 fingerprint;
     DurableCheckpointStats stats;
-    std::array<std::vector<TokenId>,2> next_ids;
-    std::array<std::uint32_t,2> reused;
+    SerialSample serial;
+    std::array<std::uint32_t, 2> reused;
 };
 Reference run(const fs::path& root, std::uint64_t host_bytes) {
     require(fs::create_directory(root), "gate requires a fresh output directory");
-    Engine engine(options(host_bytes));
+    Engine engine(contention_options(host_bytes));
     seed(engine);
+    // The tagged seed is the only live owner so far. Sample without taking it over;
+    // the writer below will export that same owner, not the serial fork's output.
+    auto serial = sample(engine);
     HeldWriter writer(root);
     auto export_job = std::async(std::launch::async, [&] {
         return Access::export_session(engine, digest, seed_tag, writer,
@@ -36,12 +65,13 @@ Reference run(const fs::path& root, std::uint64_t host_bytes) {
     });
     require(writer.borrowing.try_acquire_for(90s), "native writer did not reach a borrowed chunk");
     // Two real requests share the named input while its committed endpoint remains leased.
-    auto a = engine.submit(named(engine), generation(20));
-    auto b = engine.submit(named(engine, " Then list the next two."), generation(16));
+    auto a = engine.submit(named(engine), generation(fork_lengths[0]));
+    auto b = engine.submit(named(engine, " Then list the next two."), generation(fork_lengths[1]));
     auto result_a = a.wait(), result_b = b.wait();
     writer.resume.release();
     const auto exported = export_job.get();
-    require(result_a.generated_token_ids.size() == 20 && result_b.generated_token_ids.size() == 16 &&
+    require(result_a.generated_token_ids.size() == fork_lengths[0] &&
+            result_b.generated_token_ids.size() == fork_lengths[1] &&
             result_a.stats.reused_prompt_tokens && result_b.stats.reused_prompt_tokens &&
             exported.state == DurableExportState::Exported, "fork or export failed under C2");
     bool replaced = false;
@@ -64,8 +94,7 @@ Reference run(const fs::path& root, std::uint64_t host_bytes) {
                 "K4 published handles over a later submission");
         require(c.wait().generated_token_ids.size() == 4, "failed K4 commit disturbed inference");
     }
-    Reference reference{identity(engine), exported.stats,
-        {std::move(result_a.generated_token_ids), std::move(result_b.generated_token_ids)},
+    Reference reference{identity(engine), exported.stats, std::move(serial),
         {result_a.stats.reused_prompt_tokens, result_b.stats.reused_prompt_tokens}};
     HeldWriter draining;
     auto last = std::async(std::launch::async, [&] {
@@ -82,49 +111,41 @@ Reference run(const fs::path& root, std::uint64_t host_bytes) {
     return reference;
 }
 
-void restore(const fs::path& root, std::uint64_t host_bytes, const Reference& ref) {
-    Engine engine(options(host_bytes));
-    {
-        Reader reader(root);
-        auto prepared = Access::prepare_import(engine, {digest, std::string(seed_tag),
-            Access::session_epoch(engine, digest), "principal:" + std::string(64, 'c'), true, true},
-            reader, ref.fingerprint, ref.stats, {});
-        require(prepared.state == DurablePrepareState::Prepared, "fresh engine failed native prepare");
-        require(prepared.prepared->commit().state == DurableImportState::Imported,
-                "fresh engine did not commit the complete native owner");
+void import_seed(Engine& engine, const fs::path& root, const Reference& ref) {
+    Reader reader(root);
+    auto prepared = Access::prepare_import(engine, {digest, std::string(seed_tag),
+        Access::session_epoch(engine, digest), "principal:" + std::string(64, 'c'), true, true},
+        reader, ref.fingerprint, ref.stats, {});
+    require(prepared.state == DurablePrepareState::Prepared, "fresh engine failed native prepare");
+    require(prepared.prepared->commit().state == DurableImportState::Imported,
+            "fresh engine did not commit the complete native owner");
+}
 
+void restore_contention(const fs::path& root, std::uint64_t host_bytes, const Reference& ref) {
+    Engine engine(contention_options(host_bytes));
+    import_seed(engine, root, ref);
+    {
         RoundTripWriter bytes(root);
         auto exported = Access::export_session(engine, digest, seed_tag, bytes, {}, DurableSaveIntent::Explicit);
         require(exported.state == DurableExportState::Exported, "immediate re-export of restored owner failed");
         bytes.require_equal();
     }
 
-    // Use the short fork alone, without taking over the imported owner or publishing new prefixes.
-    // The long fork can re-prefill across the grouped kernel boundary even in one engine.
-    const auto resume = [&] {
-        auto input = named_input();
-        input.context_cache.update_session_index = false;
-        input.context_cache.allow_engine_automatic_shared_prefixes = false;
-        input.context_cache.markers.clear();
-        auto result = engine.generate(engine.prepare(std::move(input)), generation(20));
-        require(result.stats.reused_prompt_tokens == ref.reused[0] && result.generated_token_ids.size() == 20,
-                "serial continuation did not reuse the restored short fork");
-        return std::move(result.generated_token_ids);
-    };
-    const auto first = resume();
-    require(first == resume(), "restored short fork diverged within one engine");
-
-    std::array next{engine.submit(named(engine), generation(20)),
-                    engine.submit(named(engine, " Then list the next two."), generation(16))};
-    const bool strict = require_cross_process_determinism();
+    // This pair is the first inference on the cold imported owner.
+    std::array next{engine.submit(named(engine), generation(fork_lengths[0])),
+                    engine.submit(named(engine, " Then list the next two."), generation(fork_lengths[1]))};
     for (std::size_t i = 0; i < next.size(); ++i) {
         auto r = next[i].wait();
         require(r.stats.reused_prompt_tokens == ref.reused[i] &&
-                r.generated_token_ids.size() == ref.next_ids[i].size(),
+                r.generated_token_ids.size() == fork_lengths[i],
                 "restored request did not reuse or finish its fork");
-        if (strict) require(r.generated_token_ids == ref.next_ids[i],
-                            "restored request diverged from its uninterrupted fork");
     }
+}
+
+void restore_serial(const fs::path& root, std::uint64_t host_bytes, const Reference& ref) {
+    Engine engine(contention_options(host_bytes));
+    import_seed(engine, root, ref);
+    require(sample(engine) == ref.serial, "serial continuation diverged from live seed");
 }
 
 void fragment(std::uint64_t host_bytes) {
@@ -168,7 +189,9 @@ int main(int argc, char** argv) {
                                " | --fragment HOST_BYTES");
             auto reference = run(argv[1], std::stoull(argv[2]));
             // Import needs a Host arena even when the canonical export was Device-staged.
-            restore(argv[1], std::stoull(argv[3]), reference);
+            const auto restore_host_bytes = std::stoull(argv[3]);
+            restore_contention(argv[1], restore_host_bytes, reference);
+            restore_serial(argv[1], restore_host_bytes, reference);
         }
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

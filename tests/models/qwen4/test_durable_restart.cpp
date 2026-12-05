@@ -2,9 +2,12 @@
 #include "test_durable_files.h"
 #include "models/common/qwen/frontend/test_access.h"
 #include "models/qwen4/session/durable_layout.h"
+#include "runtime/engine/rank_price_profile.h"
+#include "runtime/engine/speculative_calibration.h"
 #include "runtime/executor/local_executor.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <thread>
 #include <unistd.h>
@@ -16,6 +19,7 @@ namespace q4 = models::qwen4;
 namespace qwen = models::qwen;
 namespace ctx = models::context;
 using Clock = std::chrono::steady_clock;
+constexpr std::uint32_t dflash2_window = 7;
 
 void pump(q4::Session& s, auto&& pending) {
     const auto deadline = Clock::now() + std::chrono::minutes(3);
@@ -94,7 +98,12 @@ Generation generate(q4::Session& s, qwen::PreparedPrompt prompt,
     while (!cut && g.tokens.size() < target) {
         const runtime::RoundBudget budget{target - static_cast<unsigned>(g.tokens.size())};
         reserve(q4::ExecutionUnitKind::Decode, budget.generated_tokens_remaining);
-        require(s.start_decode({&seq, 1}, {&budget, 1}).has_value(), "decode submission failed");
+        // The wrap fixture needs an actual draft to cut, regardless of whether the
+        // pinned adaptive table would select ordinary decode at that frontier.
+        const auto drafts = std::min(dflash2_window, budget.generated_tokens_remaining - 1);
+        const auto submitted = partial ? s.start_decode_extents({&seq, 1}, {&drafts, 1})
+                                       : s.start_decode({&seq, 1}, {&budget, 1});
+        require(submitted.has_value(), "decode submission failed");
         accept(next<q4::PendingBatch>(s), true);
     }
     require(!partial || cut, "workload did not partially accept a draft");
@@ -173,7 +182,9 @@ int main(int argc, char** argv) try {
     const auto* path = std::getenv("NINFER_QWEN4_TEST_ARTIFACT");
     if (!path) return 77;
     std::string mode(argv[1]), backend(argv[3]);
-    const bool strict = require_cross_process_determinism();
+    const bool exporting = mode == "export";
+    const bool importing = mode == "import";
+    const bool pin_prices = backend == "dflash2" && (exporting || importing);
     const fs::path root(argv[2]);
     auto device = std::make_unique<DeviceContext>();
     EngineOptions o;
@@ -188,13 +199,23 @@ int main(int argc, char** argv) try {
     const auto selected_backend = mode == "different-backend" ? (backend == "none" ? "mtp" : "none") : backend;
     o.speculative = {selected_backend == "none" ? SpeculativeBackend::None :
                      selected_backend == "mtp" ? SpeculativeBackend::Mtp : SpeculativeBackend::DFlash2,
-                     selected_backend == "none" ? 0U : selected_backend == "mtp" ? 1U : 7U,
-                     ProposalHead::Full, SpeculativeLengthPolicy::Fixed};
+                     selected_backend == "none" ? 0U : selected_backend == "mtp" ? 1U : dflash2_window,
+                     // Fixed MTP with an explicit budget never consults the timing model.
+                     ProposalHead::Full, backend == "dflash2" ? SpeculativeLengthPolicy::Adaptive
+                                                               : SpeculativeLengthPolicy::Fixed};
     artifact::Reader reader(path);
     q4::Startup startup(reader, reader, o, device->device());
     auto selected = test::flash_next::plan_rank(startup, *device, o);
     auto control = q4::plan_session(selected.sequence);
     auto model = startup.materialize(*device, selected, {});
+    LoadSummary load_summary;
+    if (pin_prices) {
+        const auto table = root / "speculative-cost.json";
+        (exporting ? o.save_speculative_cost_table : o.speculative_cost_table) = table;
+        startup.describe_load(load_summary, *model);
+        load_summary.prefill_signature = startup.prefill_signature(selected.preparation, selected.chunk);
+        load_summary.price_rank_profiles.push_back(runtime::rank_price_profile(*device, selected));
+    }
     auto instance = std::make_unique<runtime::RankModelInstance<q4::RuntimeTypes>>(
         std::move(model), startup.profile);
     instance->program = std::make_unique<q4::RankProgram>(instance->parameters,
@@ -205,6 +226,24 @@ int main(int argc, char** argv) try {
     runtime::LocalExecutor<q4::RuntimeTypes> executor(std::move(worker), {1}, 1);
     q4::Session s(q4::prepare_session(startup.definition(), std::move(control)), executor);
     auto frontend = startup.frontend(o);
+    if (pin_prices) {
+        const auto constraints = s.calibration_constraints();
+        if (exporting) {
+            struct CalibrationInput {
+                using ModelContract = q4::RuntimeTypes;
+                qwen::Frontend& frontend;
+                runtime::LocalExecutor<q4::RuntimeTypes>* executor;
+                q4::Session* session;
+            } calibration{frontend, &executor, &s};
+            executor.bind_to_current_thread();
+            require(runtime::calibrate_speculative(calibration, {}, constraints).has_value(),
+                    "DFlash2 cost calibration did not measure a fit");
+            empty(s);
+        }
+        const EngineDescription execution{.ranks = {executor.rank_descriptions().front()}};
+        s.startup_cost_model().pin_startup_table(o, execution, load_summary,
+            startup.definition()->artifact_id(), s.decode_target_widths(), constraints);
+    }
     const auto* layout = s.checkpoint_layout();
     require(layout, "missing local rank binding");
     const auto ring = layout->draft_ring.empty() ? 0 : layout->draft_ring[0].capacity;
@@ -215,7 +254,7 @@ int main(int argc, char** argv) try {
     for (const auto& name : cases) {
         const auto dir = root / name;
         std::vector<q4::CheckpointHandle> points;
-        if (mode == "export") {
+        if (exporting) {
             auto original = seed(frontend, name, root, ring);
             if (name == "tool")
                 require(qwen::PreparedPromptAccess::view(original).identity.rewrite_checkpoint.has_value(),
@@ -272,7 +311,7 @@ int main(int argc, char** argv) try {
             }), "gate did not capture the shared page and partial QSA block");
         }
         Json reference;
-        if (mode == "import") {
+        if (importing) {
             reference = load(dir / "reference.json");
             require(reference.at("pid") != ::getpid(), "restore reused export PID");
             s.validate_checkpoint_import(set, in, limits);
@@ -305,32 +344,26 @@ int main(int argc, char** argv) try {
             auto lease = s.prepare_checkpoint_export(points, limits, ctx::ContextMemory::Host);
             (void)lease.write(out);
             out.require_equal();
+            require(reference.at("samples").size() == points.size(), "continuation point count changed");
         }
-        Json samples;
+        Json samples = Json::array();
         for (std::size_t i = 0; i < points.size(); ++i) {
             const auto& p = set.points.at(i);
-            const auto resume = [&] {
-                auto g = generate(s, follow(seed(frontend, name, root, ring), set.identities.at(p.identity)),
-                                  points[i], 5, false, false);
-                require(g.reused == p.main_frontier, "continuation replayed instead of binding point");
-                clean(s, g.points);
-                return std::move(g.tokens);
-            };
-            const auto tokens = resume();
-            // The endpoint has only the appended token to prefill. Earlier points can replay
-            // a longer suffix, whose grouped kernel need not reduce in the same order.
-            if (mode == "import" && i == set.endpoint)
-                require(tokens == resume(), "restored endpoint diverged within one process");
-            if (strict) {
-                std::string bytes;
-                for (auto t : tokens)
-                    bytes += startup.definition()->resources().text.tokenizer->decode_token_bytes(t);
-                samples.push_back({p.main_frontier, tokens,
-                    crypto::sha256_hex(crypto::sha256(std::as_bytes(std::span(bytes))))});
-            }
+            auto g = generate(s, follow(seed(frontend, name, root, ring), set.identities.at(p.identity)),
+                              points[i], 5, false, false);
+            require(g.reused == p.main_frontier, "continuation replayed instead of binding point");
+            clean(s, g.points);
+            std::string bytes;
+            for (auto t : g.tokens)
+                bytes += startup.definition()->resources().text.tokenizer->decode_token_bytes(t);
+            Json sample = {g.reused, std::move(g.tokens),
+                           crypto::sha256_hex(crypto::sha256(std::as_bytes(std::span(bytes))))};
+            if (exporting) samples.push_back(std::move(sample));
+            else if (sample != reference.at("samples").at(i))
+                throw std::runtime_error(name + " point " + std::to_string(i) +
+                                         ": restored next IDs or bytes differ from live");
         }
-        if (mode == "export") save(dir / "reference.json", {{"pid", ::getpid()}, {"samples", std::move(samples)}});
-        else if (strict) require(samples == reference.at("samples"), "next IDs/bytes diverged");
+        if (exporting) save(dir / "reference.json", {{"pid", ::getpid()}, {"samples", std::move(samples)}});
         clean(s, points);
         empty(s);
     }
