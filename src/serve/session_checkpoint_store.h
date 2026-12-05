@@ -54,6 +54,14 @@ struct SessionCheckpointLoadResult {
     SessionCheckpointLoadState state = SessionCheckpointLoadState::Missing;
     runtime::DurableReason reason = runtime::DurableReason::NoSessionRecords;
     std::optional<VerifiedSessionCheckpoint> checkpoint;
+
+    [[nodiscard]] runtime::DurableReason native_coverage(std::string_view tag) const noexcept {
+        using Reason = runtime::DurableReason;
+        if (!checkpoint) return state == SessionCheckpointLoadState::Missing ? Reason::RequiredResponseMissing : reason;
+        if (!checkpoint->origin_authenticated) return Reason::OriginRequired;
+        if (!checkpoint->engine || checkpoint->responses.latest_response_id != tag) return Reason::RequiredResponseMissing;
+        return Reason::None;
+    }
 };
 
 struct SessionCheckpointEraseResult {

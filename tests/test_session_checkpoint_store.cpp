@@ -35,6 +35,7 @@ void kill_at_pointer(const std::filesystem::path& root, Fault fault, std::string
     const auto child = ::fork();
     if (child == 0) {
         ::close(notify[0]);
+        failure = 0; // The kill barrier is the only injected fault in this writer.
         barrier_fd = notify[1];
         barrier = fault;
         hook.store(pointer_fault);
@@ -110,6 +111,39 @@ void restart_with_exclusive_root() {
         for (const auto& entry : std::filesystem::directory_iterator(current(temp.path).parent_path()))
             check(!entry.path().filename().string().starts_with(".current-"),
                   "restart cleanup leaked an unpublished pointer");
+    }
+}
+
+void gc_requires_confirmed_pointer() {
+    for (const bool deleting : {false, true}) {
+        Temp temp;
+        sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+        const auto first = save(store, snapshot());
+        check(first.committed(), "seed acknowledged generation");
+        failure = 3;
+        pointer_renamed = deleting;
+        if (deleting) {
+            const auto old = store.load(session);
+            hook.store(pointer_fault);
+            check(store.erase(session, old.checkpoint->version).reason == Reason::IoUnavailable &&
+                  !std::filesystem::exists(current(temp.path)), "expected visible, unconfirmed deletion");
+        } else {
+            hook.store(pointer_fault);
+            check(save(store, snapshot(session, "resp-b")).reason == Reason::IoUnavailable &&
+                  read(current(temp.path)) != first.generation + "\n", "expected visible, unconfirmed replacement");
+        }
+        // No load or physical pin on the old generation. Exercise both the quota scan and direct GC.
+        check(save(store, snapshot(foreign)).committed(), "unrelated session with spare quota could not save");
+        store.collect_garbage();
+        const auto old_dir = generations(temp.path) / first.generation;
+        check(std::filesystem::exists(old_dir), "GC removed the last acknowledged generation before pointer sync");
+        if (deleting) check(store.load(session).reason == Reason::IoUnavailable, "unconfirmed absence reported missing");
+        hook.store(nullptr);
+        store.collect_garbage();
+        check(!std::filesystem::exists(old_dir), "confirmed retirement did not reclaim the old generation");
+        const auto disk = store.load(session);
+        check(deleting ? disk.state == Load::Missing : disk.checkpoint && disk.checkpoint->responses.latest_response_id == "resp-b",
+              "confirmed pointer did not select the expected checkpoint");
     }
 }
 
@@ -267,6 +301,7 @@ void unavailable_queue_has_no_fallback() {
 int main() {
     return run([] {
         publication_faults();
+        gc_requires_confirmed_pointer();
         restart_with_exclusive_root();
         origin_and_read_failures();
         pinned_current_and_quota();

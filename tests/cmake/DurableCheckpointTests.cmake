@@ -24,6 +24,7 @@ foreach(part IN ITEMS session_checkpoint_store session_checkpoint_export session
     LIBRARIES ninfer_checkpoint_store ninfer_durable_test_responses)
   set_tests_properties(ninfer_${part}_test PROPERTIES TIMEOUT 8)
 endforeach()
+ninfer_bounded_host_test(ninfer_automatic_checkpoint_queue_test ninfer_automatic_checkpoint_queue_test)
 foreach(part IN ITEMS session_checkpoint_store session_checkpoint_service)
   ninfer_bounded_host_test(ninfer_${part}_test ninfer_${part}_test)
   target_link_options(ninfer_${part}_test PRIVATE

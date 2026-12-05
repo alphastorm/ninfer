@@ -162,8 +162,8 @@ void bounded_pressure() {
     check(scenario.ask("loss").outcome == Outcome::Pending, "abandonment was visible before its receipt returned");
     scenario.release_loss();
     scenario.fence();
-    check(scenario.ask("loss").reason == Reason::Capacity && scenario.ask("loss").outcome == Outcome::Settled,
-          "receipt did not settle the pressure-only reason");
+    check(scenario.ask("loss").reason == Reason::Capacity && scenario.ask("loss").outcome == Outcome::Abandoned,
+          "exhausted retry budget did not authorize receipted abandonment");
     scenario.queue.invalidate_saved("saved", "wrong");
     scenario.fence();
     check(scenario.calls("saved") == 1, "wrong victim invalidated unrelated coverage");
@@ -179,10 +179,15 @@ void window_and_full_table() {
     Scenario window([](auto, unsigned) { return AutomaticCheckpointResult{"tag", Reason::IoUnavailable}; });
     (void)window.ask("loss");
     window.fence();
+    check(window.ask("loss").outcome == Outcome::Pending, "transient storage refusal authorized release");
     window.advance(10'000);
     const auto abandoned = window.abandonment();
+    window.fence();
     check(abandoned.limit == PressureAbandonLimit::Window && abandoned.attempts == 1,
           "consecutive refusal window did not terminate without further saves");
+    const auto answer = window.ask("loss");
+    check(answer.outcome == Outcome::Abandoned && answer.reason == Reason::IoUnavailable,
+          "exhausted storage window was indistinguishable from a transient refusal");
     window.queue.drain();
 
     Scenario full([](auto, unsigned) { return AutomaticCheckpointResult{"tag", Reason::TransactionBusy, true}; });

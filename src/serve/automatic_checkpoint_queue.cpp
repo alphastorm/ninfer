@@ -73,7 +73,7 @@ void AutomaticCheckpointQueue::save_before_eviction(
         if (at != entries_.end() && at->second.tag == victim.checkpoint_tag) {
             auto& entry = at->second;
             if (entry.phase == Phase::Settled && (!stopping_ || entry.reason == Reason::None)) {
-                victim.outcome = Outcome::Settled;
+                victim.outcome = entry.abandoned ? Outcome::Abandoned : Outcome::Settled;
                 victim.reason = entry.reason;
             }
             if (stopping_ || entry.pressure) continue;
@@ -181,6 +181,7 @@ void AutomaticCheckpointQueue::run() {
             lock.lock();
             const auto live = entries_.find(key);
             if (stopping_ || live == entries_.end() || live->second.revision != revision) continue;
+            live->second.abandoned = true;
             live->second.phase = Phase::Settled;
         } else {
             const auto tag = selected->second.tag;

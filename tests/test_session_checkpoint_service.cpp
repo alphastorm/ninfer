@@ -242,6 +242,12 @@ void shutdown_reconciles_eviction() {
           "Stop counted a generation evicted by a subsequent successful final save");
 }
 
+int fail_published_sync(Fault op, std::string_view path) {
+    if (op == Fault::AfterRename && path == "current")
+        hook.store(+[](Fault op, std::string_view path) { return op == Fault::Sync && path.ends_with(session) ? EIO : 0; });
+    return 0;
+}
+
 void unconfirmed_pointer_is_not_coverage() {
     Temp temp;
     Authority owner;
@@ -249,9 +255,7 @@ void unconfirmed_pointer_is_not_coverage() {
     sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
     sv::SessionCheckpointService service(store, owner.bind(),
         {.principal_scope = principal, .shutdown_report = temp.path / "stop.json"}, [](const Json&) {});
-    hook.store(+[](Fault op, std::string_view path) {
-        return op == Fault::Sync && path.ends_with(session) ? EIO : 0;
-    });
+    hook.store(fail_published_sync);
     const auto result = service.save(session);
     check(result.at("committed") == false && std::filesystem::exists(current(temp.path)),
           "expected visible, unacknowledged publication");
@@ -266,36 +270,81 @@ void unconfirmed_pointer_is_not_coverage() {
     check(proof->attest() && proof->try_guard_current(), "reconciled publication did not support reclaim");
 }
 
-void rejected_native_proof_reexports() {
+struct PressureObserver {
+    std::mutex mutex;
+    std::condition_variable changed;
+    void notify() { std::lock_guard lock(mutex); changed.notify_all(); }
+    void await_saved(sv::SessionCheckpointService& service) {
+        std::unique_lock lock(mutex);
+        rt::PressureCheckpointVictim victim{session, "resp-a"};
+        check(changed.wait_for(lock, std::chrono::seconds(3), [&] {
+            service.save_before_eviction(std::span(&victim, 1));
+            return victim.outcome != rt::PressureCheckpointOutcome::Pending;
+        }) && victim.outcome == rt::PressureCheckpointOutcome::Settled && victim.reason == Reason::None,
+              "pressure save did not settle with coverage");
+    }
+};
+
+void absent_response_retries_pointer_sync() {
+    Temp temp;
+    Authority owner; // The native victim's Response is no longer resident.
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    hook.store(fail_published_sync);
+    check(save(store, snapshot()).reason == Reason::IoUnavailable && std::filesystem::exists(current(temp.path)),
+          "expected disk-only unconfirmed checkpoint");
+    PressureObserver observer;
+    auto bindings = owner.bind();
+    bindings.notify_engine = [&] { observer.notify(); };
+    sv::SessionCheckpointService service(store, std::move(bindings), {.principal_scope = principal}, [](const Json&) {});
+    hook.store(+[](Fault op, std::string_view path) {
+        if (op != Fault::Sync || !path.ends_with(session)) return 0;
+        hook.store(nullptr);
+        return EIO; // Only the first pressure reconciliation fails.
+    });
+    observer.await_saved(service);
+    check(!hook.load() && service.pin_recoverable(session, "resp-a"), "disk-only retry failed to recover native coverage");
+}
+
+void rejected_native_proof_reexports(bool retain_pin) {
     Temp temp;
     Authority owner;
     owner.live.emplace(session, snapshot());
-    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
-    const auto first = save(store, snapshot());
+    auto options = store_options(temp.path);
+    const auto queue = std::make_shared<FileReadQueue>();
+    const auto first = save(sv::SessionCheckpointStore(options, identity(), queue), snapshot());
     check(first.committed(), "seed pressure coverage");
-    std::mutex mutex;
-    std::condition_variable changed;
+    options.quota_bytes = ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes();
+    sv::SessionCheckpointStore store(options, identity(), queue);
+    PressureObserver observer;
     auto bindings = owner.bind();
-    bindings.notify_engine = [&] { std::lock_guard lock(mutex); changed.notify_all(); };
-    sv::SessionCheckpointService service(store, std::move(bindings), {.principal_scope = principal}, [](const Json&) {});
-    const auto await_saved = [&] {
-        std::unique_lock lock(mutex);
-        rt::PressureCheckpointVictim victim{session, "resp-a"};
-        check(changed.wait_for(lock, std::chrono::seconds(2), [&] {
-            service.save_before_eviction(std::span(&victim, 1));
-            return victim.outcome == rt::PressureCheckpointOutcome::Settled;
-        }) && victim.reason == Reason::None, "pressure save did not settle with coverage");
-    };
-    await_saved();
+    bindings.notify_engine = [&] { observer.notify(); };
+    std::promise<Json> retry;
+    std::atomic_flag seen;
+    sv::SessionCheckpointService service(store, std::move(bindings), {.principal_scope = principal},
+        [&](const Json& receipt) {
+            if (receipt.at("operation") == "save" && !seen.test_and_set()) retry.set_value(receipt);
+        });
+    observer.await_saved(service);
     auto proof = service.pin_recoverable(session, "resp-a");
     check(bool(proof), "expected initial pressure proof");
     std::array<std::byte, 16> delivered;
     write(generations(temp.path) / first.generation / "engine/state/0.bin", std::string(delivered.size(), 'x'));
     check(!proof->reader()->read_file("engine/state/0.bin", 0, delivered) &&
           proof->reader()->failure_reason() == Reason::PayloadDigestMismatch, "verifier accepted changed native bytes");
-    proof.reset(); // No reader or other generation token is alive when the coordinator retries.
+    auto first_retry = retry.get_future();
+    // Exercise both verifier orders: evidence must survive its last reader, but a
+    // reader still alive when invalidation wakes the retry must not force quota loss.
+    if (!retain_pin) proof.reset();
     service.invalidate_saved(session, "resp-a");
-    await_saved();
+    if (retain_pin) {
+        check(first_retry.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
+              first_retry.get().at("reason") == "transaction_busy",
+              "rejected proof pin turned temporary quota pressure terminal");
+        proof.reset();
+        ++owner.epoch;
+        service.engine_progress_changed();
+    }
+    observer.await_saved(service);
     check(read(current(temp.path)) != first.generation + "\n", "pressure retry reused the rejected generation");
     auto fresh = service.pin_recoverable(session, "resp-a");
     check(bool(fresh), "retry did not produce a new proof");
@@ -423,7 +472,9 @@ int main() {
         pinned_survivor_quota();
         shutdown_reconciles_eviction();
         unconfirmed_pointer_is_not_coverage();
-        rejected_native_proof_reexports();
+        absent_response_retries_pointer_sync();
+        rejected_native_proof_reexports(true);
+        rejected_native_proof_reexports(false);
         restore_during_snapshot_to_export();
         guarded_restore_and_delete();
         shutdown_retries();

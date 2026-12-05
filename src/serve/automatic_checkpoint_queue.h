@@ -73,6 +73,7 @@ private:
         unsigned rearms = 0;
         bool pressure = false;
         bool busy = false;
+        bool abandoned = false;
         CheckpointProgressSource progress = CheckpointProgressSource::None;
         CheckpointSaveProgress observed;
         Clock::time_point refused_at{};
