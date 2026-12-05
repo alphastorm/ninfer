@@ -31,6 +31,13 @@ inline std::string block_identity(const std::filesystem::path& sys_device) {
     if (ec || slaves != std::filesystem::directory_iterator{} ||
         std::filesystem::exists(disk / "dm") || std::filesystem::exists(disk / "md"))
         throw std::invalid_argument("Disk PLE prices require a non-stacked block device");
+    // Hyper-V reports the guest disk ID, which survives moving the VHDX to another disk.
+    std::string vendor, model, type;
+    if ((std::ifstream(disk / "device/vendor") >> vendor) && vendor == "Msft" &&
+        (std::ifstream(disk / "device/model") >> model >> type) && model == "Virtual" && type == "Disk")
+        throw std::invalid_argument(
+            "Disk PLE backing is a WSL virtual disk whose physical disk cannot be identified; "
+            "use Host or Device PLE, or capture without Disk PLE");
     for (const auto attribute : {"wwid", "device/wwid"}) {
         std::string wwid;
         if (std::getline(std::ifstream(disk / attribute), wwid) && !wwid.empty())

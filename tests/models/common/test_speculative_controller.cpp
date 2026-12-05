@@ -19,6 +19,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 namespace {
@@ -169,6 +170,7 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
         distributed::ResolvedGroupRoute group;
         PriceResources resources;
         LoadedBuild build;
+        std::filesystem::path backing_partition;
     };
     Profile base;
     base.execution.ranks = {{.hardware = "GPU A"}, {.rank = 1, .node = 1, .hardware = "GPU A"}};
@@ -207,9 +209,19 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
         price_profile::Fingerprint route;
         distributed::append_price_route(route, p.group);
         const auto transport = route.finish();
-        for (auto& key : summary.price_rank_profiles)
-            key = runtime::rank_price_profile(runtime::PriceDevice{}, key, p.build,
-                                              p.resources, transport);
+        const auto describe_ranks = [&](const PriceResources& resources) {
+            for (auto& key : summary.price_rank_profiles)
+                key = runtime::rank_price_profile(runtime::PriceDevice{}, key, p.build,
+                                                  resources, transport);
+        };
+        if (!p.backing_partition.empty() && summary.ple->placement == ResolvedPlePlacement::Disk) {
+            auto resources = p.resources;
+            resources.disk_files.front().backing_id =
+                qwen4::ple::disk::block_identity(p.backing_partition);
+            describe_ranks(resources);
+        } else {
+            describe_ranks(p.resources);
+        }
         return summary;
     };
     base.load.price_rank_profiles.assign(2, price_profile::digest(plan));
@@ -227,8 +239,12 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
         options.speculative_cost_table = path;
         loaded.pin_startup_table(options, p.execution, describe(p), std::array{id}, widths, p.calibration);
     };
-    const auto must_refuse = [](auto attempt) {
-        try { attempt(); } catch (const std::invalid_argument&) { return; }
+    const auto must_refuse = [](auto attempt, std::string_view reason = {}) {
+        try { attempt(); }
+        catch (const std::invalid_argument& e) {
+            require(std::string_view(e.what()).find(reason) != std::string_view::npos, e.what());
+            return;
+        }
         throw std::runtime_error("accepted incompatible or malformed measured costs");
     };
     // An older worker's valid DescribePriceProfile digest has no schema marker.
@@ -314,6 +330,43 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
             mismatch(left, right);
         }
     std::filesystem::remove(path);
+    {
+        auto backing = base;
+        const auto disk = dir.path / "disk";
+        const auto inquiry = disk / "device";
+        backing.backing_partition = disk / "part";
+        std::filesystem::create_directories(backing.backing_partition);
+        std::filesystem::create_directory(disk / "slaves");
+        std::filesystem::create_directory(inquiry);
+        durable_test::write(backing.backing_partition / "partition", "1\n");
+        durable_test::write(backing.backing_partition / "start", "2048\n");
+        durable_test::write(inquiry / "wwid", "naa.6002248012345678\n");
+        durable_test::write(inquiry / "vendor", "ATA     \n");
+        durable_test::write(inquiry / "model", "Physical SSD    \n");
+
+        const auto round_trip = [&](const Profile& p) {
+            save(p);
+            loaded = SpeculativeCostModel(measured.config());
+            load(p);
+            require(loaded.summary().fitted && loaded.weights() == measured.weights(),
+                    "prices for an identified backing did not round-trip");
+        };
+        round_trip(backing);
+        // Only the inquiry strings change; the guest ID, partition and volume still match.
+        durable_test::write(inquiry / "vendor", "Msft    \n");
+        durable_test::write(inquiry / "model", "Virtual Disk    \n");
+        must_refuse([&] { load(backing); }, "WSL virtual disk");
+        std::filesystem::remove(path);
+        must_refuse([&] { save(backing); }, "WSL virtual disk");
+        require(!std::filesystem::exists(path), "a WSL virtual disk certified a Disk PLE pin");
+
+        backing.resources.disk_files.clear();
+        for (const auto placement : {ResolvedPlePlacement::Host, ResolvedPlePlacement::Device}) {
+            backing.load.ple->placement = placement;
+            round_trip(backing);
+            std::filesystem::remove(path);
+        }
+    }
     auto missing = base;
     missing.execution.ranks[1].hardware.clear();
     must_refuse([&] { save(missing); });
