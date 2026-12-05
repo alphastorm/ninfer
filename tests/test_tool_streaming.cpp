@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <iostream>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 
 namespace {
@@ -20,7 +21,8 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-std::shared_ptr<const fi::ToolCallOutputContract> contract(bool strict, bool constrained) {
+std::shared_ptr<const fi::ToolCallOutputContract> contract(bool strict, bool constrained,
+                                                         bool typed_payload = true) {
     Json definition{{"type", "function"},
                     {"function",
                      {{"name", "write"},
@@ -37,6 +39,11 @@ std::shared_ptr<const fi::ToolCallOutputContract> contract(bool strict, bool con
                             {"additionalProperties", false}}}}},
                         {"required", {"path", "content", "payload"}},
                         {"additionalProperties", false}}}}}};
+    if (!typed_payload) {
+        auto& schema = definition["function"]["parameters"];
+        schema["properties"].erase("payload");
+        schema["required"] = {"path", "content"};
+    }
     const std::vector<std::string> definitions{definition.dump()};
     auto result = fi::build_tool_call_output_contract(definitions);
     if (!constrained) return result;
@@ -92,20 +99,25 @@ void long_arguments() {
     const std::string tail = "\n</parameter>\n" +
                              parameter("payload", R"({"text":"</parameter>"})") +
                              "</function>\n</tool_call>";
-    for (const auto [strict, constrained] :
-         {std::pair{false, false}, {false, true}, {true, true}}) {
+    for (const auto [strict, constrained, typed_payload] :
+         {std::tuple{false, false, true}, {false, true, true}, {false, true, false}, {true, true, true}}) {
         for (std::size_t chunk : {1U, 7U, 257U}) {
-            fi::ToolCallOutputDecoder decoder(contract(strict, constrained), 64);
+            fi::ToolCallOutputDecoder decoder(contract(strict, constrained, typed_payload), 64);
             Recorded observed;
             observed.accept(decoder.feed(prefix));
             for (std::size_t i = 0; i < html.size(); i += chunk)
                 observed.accept(decoder.feed(std::string_view(html).substr(i, chunk)));
             require(!decoder.error(), "valid long string failed before close");
-            require(observed.deltas > 10 && observed.calls.size() == 1 &&
-                        observed.calls[0].status == ToolCallStatus::InProgress &&
-                        observed.calls[0].arguments_json.find("<!DOCTYPE html>") !=
-                            std::string::npos,
-                    "large argument was withheld until parameter or call completion");
+            if (strict || (constrained && !typed_payload)) {
+                require(observed.deltas > 10 && observed.calls.size() == 1 &&
+                            observed.calls[0].status == ToolCallStatus::InProgress &&
+                            observed.calls[0].arguments_json.find("<!DOCTYPE html>") !=
+                                std::string::npos,
+                        "unambiguous large argument was withheld until completion");
+            } else {
+                require(!observed.deltas && observed.calls.empty() && observed.text.empty(),
+                        "large argument escaped before the later typed payload was resolved");
+            }
             observed.accept(decoder.feed(tail));
             observed.accept(decoder.finish());
             require(!decoder.error(), "valid long call failed");
@@ -122,11 +134,11 @@ void long_arguments() {
 }
 
 void json_parameters_and_errors() {
-    const auto bound = contract(false, true);
+    const auto bound = contract(true, true);
     fi::ToolCallOutputDecoder decoder(bound, 64);
     Recorded observed;
-    observed.accept(
-        decoder.feed("<tool_call>\n<function=write>\n<parameter=payload>\n{\"text\":\""));
+    observed.accept(decoder.feed("<tool_call>\n<function=write>\n" + parameter("path", "p") +
+                                 parameter("content", "c") + "<parameter=payload>\n{\"text\":\""));
     const std::string large(16000, 'x');
     observed.accept(decoder.feed(large));
     require(observed.calls[0].arguments_json.size() > large.size(), "JSON value did not stream");
@@ -140,17 +152,22 @@ void json_parameters_and_errors() {
                                        parameter("payload", R"({"text":broken})")}) {
             fi::ToolCallOutputDecoder bad(contract(false, constrained), 64);
             Recorded partial;
-            partial.accept(bad.feed("<tool_call>\n<function=write>\n" + body));
-            require(bad.error().has_value(),
-                    "malformed committed tool did not report a request error");
-            require(bad.error()->kind ==
-                        (constrained
-                             ? ninfer::models::frontend::ToolOutputErrorKind::ContractViolation
-                             : ninfer::models::frontend::ToolOutputErrorKind::InvalidModelOutput),
-                    "constrained decoder disagreement was classified as ordinary model output");
-            require(partial.text.empty() && partial.calls[0].status == ToolCallStatus::Incomplete,
-                    "failed call was retracted or marked complete");
+            const auto wire = "<tool_call>\n<function=write>\n" + body + "</function>\n</tool_call>";
+            partial.accept(bad.feed(wire));
+            partial.accept(bad.finish());
+            require(!bad.error() && partial.calls.empty() && partial.text == wire,
+                    "a non-strict mismatch retracted an event or lost input bytes");
         }
+    // Once a strict call has published a start, grammar/decoder disagreement cannot retract it.
+    fi::ToolCallOutputDecoder bad(bound, 64);
+    Recorded partial;
+    partial.accept(bad.feed("<tool_call>\n<function=write>\n" +
+                            parameter("path", "one") + parameter("path", "two")));
+    require(bad.error() && bad.error()->kind ==
+                ninfer::models::frontend::ToolOutputErrorKind::ContractViolation &&
+                partial.text.empty() && partial.calls.size() == 1 &&
+                partial.calls[0].status == ToolCallStatus::Incomplete,
+            "strict grammar disagreement retracted a call or marked it complete");
 }
 
 void buffered_normalization() {
@@ -159,13 +176,14 @@ void buffered_normalization() {
     for (const bool constrained : {false, true})
         for (const auto value : {"[1,]", "{\"a\": 1,}", "\"unfinished", "[1,2]", "  text  ",
                                  "{\"tag\":\"</parameter>\"}"}) {
-            fi::ToolCallOutputDecoder decoder(contract(false, constrained), 64);
+            fi::ToolCallOutputDecoder decoder(contract(false, constrained, false), 64);
             Recorded observed;
             observed.accept(decoder.feed(head));
-            const auto prefix = observed.calls.at(0).arguments_json;
+            const auto prefix = constrained ? observed.calls.at(0).arguments_json : std::string{};
             for (const char byte : std::string_view(value))
                 observed.accept(decoder.feed(std::string_view(&byte, 1)));
-            require(observed.calls.at(0).arguments_json == prefix,
+            require(constrained ? observed.calls.at(0).arguments_json == prefix
+                                : observed.calls.empty(),
                     "inferred value committed its representation before the delimiter");
             observed.accept(decoder.feed(tail));
             observed.accept(decoder.finish());
@@ -270,7 +288,7 @@ void protocols() {
                                           {{"write", true}});
         (void)anthropic.start();
         std::vector<std::string> c, r, a;
-        fi::ToolCallOutputDecoder decoder(contract(false, true), 64);
+        fi::ToolCallOutputDecoder decoder(contract(false, true, false), 64);
         const auto consume = [&](const std::vector<OutputEvent>& events) {
             for (const auto& event : events) {
                 const auto add = [&](auto& stream, auto& wire) {

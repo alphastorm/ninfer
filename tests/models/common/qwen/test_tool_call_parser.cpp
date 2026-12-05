@@ -740,6 +740,18 @@ int test_deferred_events() {
     const auto good = tool_call("record", {{"n", "7"}});
     const auto bad = tool_call("record", {{"n", "untyped"}});
     int failures = 0;
+    {
+        const auto alternatives = contract_from_definitions({
+            tool_definition("record", {{"n", {{"type", "integer"}}}}),
+            tool_definition("write", {{"content", {{"type", "string"}}}})});
+        ninfer::ToolChoice one;
+        one.parallel = false;
+        fi::ToolCallOutputDecoder decoder(fi::select_tool_call_contract(alternatives, one), 64);
+        const auto events = decoder.feed("<tool_call>\n<function=write>\n<parameter=content>\nbytes");
+        failures += check(events.size() >= 2 && std::holds_alternative<ninfer::ToolCallStart>(events.front()) &&
+                              std::get<ninfer::ToolArgumentsDelta>(events.back()).text.ends_with("bytes"),
+                          "an excluded later call delayed a single safe string argument");
+    }
     for (auto protocol : {fi::ChatProtocol::Legacy, fi::ChatProtocol::Qwen4}) {
         for (bool fallback : {false, true}) {
             const auto wire = fallback ? good + "\n" + bad : good;

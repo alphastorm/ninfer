@@ -309,11 +309,14 @@ public:
     Impl(std::shared_ptr<const Contract> bound, std::size_t max_name, ChatProtocol protocol)
         : contract(std::move(bound)), max_name_length(max_name), protocol(protocol) {
         if (contract)
-            may_fallback = std::ranges::any_of(contract->tools, [&](const auto& t) {
-                return !t.strict && (!contract->constrained ||
-                    (t.kind == ToolKind::Function && std::ranges::any_of(
-                        t.parameters, [](const auto& p) { return p.encoding == Codec::JsonValue; })));
-            });
+            may_fallback = std::ranges::any_of(contract->tools,
+                                              [&](const auto& t) { return needs_fallback(t); });
+    }
+
+    bool needs_fallback(const Contract::Tool& t) const {
+        return !t.strict && (!contract->constrained ||
+            (t.kind == ToolKind::Function && std::ranges::any_of(
+                t.parameters, [](const auto& p) { return p.encoding == Codec::JsonValue; })));
     }
 
     void content(std::string value) {
@@ -624,7 +627,7 @@ public:
             if (!contract->parallel && !calls.empty())
                 return fail("multiple tool calls are not allowed");
             if (tool->strict) publish_deferred();
-            else if (!deferred && may_fallback) {
+            else if (!deferred && (contract->parallel ? may_fallback : needs_fallback(*tool))) {
                 first_deferred = calls.size();
                 deferred = true;
                 wire = std::move(preamble);

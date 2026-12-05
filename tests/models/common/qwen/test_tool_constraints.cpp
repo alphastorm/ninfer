@@ -377,12 +377,15 @@ void name_transactions() {
 // Pin the entire admitted vocabulary, not only the target token. The same inputs also exercise
 // cross-delimiter tokens and transactional draft lookahead before and after real eviction.
 void product_mask_identity() {
-    const std::string prefix = "<tool_call>\n<function=call>\n<parameter=input>\n";
+    const std::string head = "<tool_call>\n<function=call>\n";
+    const std::string parameter = "<parameter=input>\n";
+    const std::string prefix = head + parameter;
     const std::string close = "\n</parameter>\n</function>\n</tool_call>";
     std::vector<std::string> vocab;
     for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
     vocab.emplace_back(); // EOS
-    for (const auto& token : {prefix, close, close + prefix, close + "\n" + prefix,
+    for (const auto& token : {head, parameter, std::string("<parameter=other>\n"),
+                              close, close + head, close + "\n" + head,
                               std::string("</think>{"), std::string("\"}\n")}) vocab.push_back(token);
     ninfer::text::GrammarCompiler compiled(vocab, {256}, 1);
     const std::vector<std::string> definitions{
@@ -391,6 +394,7 @@ void product_mask_identity() {
         frontend::build_tool_call_output_contract(definitions), {});
     const auto body = ninfer::OutputConstraint::json_schema(
         R"({"type":"object","properties":{"x":{"const":"v"}},"required":["x"],"additionalProperties":false})");
+    std::string differences;
     for (auto protocol : {frontend::ChatProtocol::Legacy, frontend::ChatProtocol::Qwen4}) {
         for (bool tool : {false, true}) {
             const auto framing = frontend::reasoning_close(protocol);
@@ -423,6 +427,11 @@ void product_mask_identity() {
                     require(std::equal(restored.begin(), restored.end(), used.begin()) &&
                                 (restored[ids[i] / 32] & (1u << (ids[i] % 32))),
                             "draft masks changed the committed language or rejected the product sequence");
+                    if (tool && i && vocab[ids[i - 1]].ends_with(head)) {
+                        constexpr unsigned other = 259; // <parameter=other>\n
+                        require(!(restored[other / 32] & (1u << (other % 32))),
+                                "custom mask admitted a parameter other than input");
+                    }
                     for (auto word : used)
                         for (unsigned shift = 0; shift < 32; shift += 8)
                             serialized.push_back(static_cast<std::uint8_t>(word >> shift));
@@ -436,17 +445,17 @@ void product_mask_identity() {
                 (void)compiled.compile(ninfer::OutputConstraint::grammar("root ::= \"evict\""), {}, {});
             }
             constexpr std::array<std::array<std::string_view, 2>, 2> expected{{
-                {"95a09fbaaf5564ae4fd9a8d13ff96a14241d8e89574e40d2d5373092c701fe82",
-                 "e85f85542127240bd726a5b021d3184761540d367c111f4fb690ffb0d8959d79"},
-                {"431306b2ddec920dd266834d8f36c72b4ab01f1d3833136242982883b96c543b",
-                 "5c27fe2b0301d7fdf342afaa18a7eaba474fa6df18dbae2a16cdf3a8202296d5"}
+                {"15ec9763bca3dee577a1c8c57ccf41d126f5b988230fbd6a29658bc293364f77",
+                 "23b0cc48033d8a6f92651664e09b169f8939b6e1eefb95f2055a796da0900623"},
+                {"44dd77f40c97f094125bc77c6c1c9fb6436fa326ed215024859202d1bc846db0",
+                 "82710fc6f55d47e9b92d8cab686e428bf0a4c435c76e095617f6ebee9438c8d0"}
             }};
             if (first != expected[protocol == frontend::ChatProtocol::Qwen4][tool])
-                throw std::runtime_error("product mask changed for " +
-                    std::string(protocol == frontend::ChatProtocol::Qwen4 ? "Qwen4" : "Legacy") +
-                    (tool ? " custom: " : " JSON: ") + first);
+                differences += std::string(protocol == frontend::ChatProtocol::Qwen4 ? "Qwen4" : "Legacy") +
+                               (tool ? " custom: " : " JSON: ") + first + "\n";
         }
     }
+    if (!differences.empty()) throw std::runtime_error("product masks changed:\n" + differences);
 }
 
 void qwen4_tool_contracts(ninfer::text::GrammarCompiler& compiled) {
