@@ -11,6 +11,7 @@
 #include "models/common/context/release_inventory.h"
 #include "models/common/qwen/frontend/prepared_prompt.h"
 #include "models/qwen4/session/planning.h"
+#include "models/qwen4/session/durable.h"
 #include "models/qwen4/work.h"
 #include "runtime/executor/executor.h"
 #include "runtime/contract/execution.h"
@@ -334,6 +335,16 @@ public:
     Session& operator=(const Session&) = delete;
 
     [[nodiscard]] std::span<const runtime::KvPoolDescriptor> kv_pools() const noexcept;
+    [[nodiscard]] const runtime::DurableNativeLayout* checkpoint_layout() const noexcept;
+    [[nodiscard]] CheckpointExport prepare_checkpoint_export(
+        std::span<const CheckpointHandle>, const runtime::DurableLimits&, context::ContextMemory);
+    void validate_checkpoint_import(const runtime::DurableCheckpointSet&,
+                                    const runtime::ContinuationCheckpointReader&,
+                                    const runtime::DurableLimits&) const;
+    [[nodiscard]] CheckpointImport prepare_checkpoint_import(runtime::DurableCheckpointSet,
+                                                            const runtime::DurableLimits&);
+    // Requires stage(); refuses stale or foreign reservations before publishing anything.
+    [[nodiscard]] bool commit_import(CheckpointImport&) noexcept;
     [[nodiscard]] RequestBasePlan plan_request(qwen::PreparedPrompt&&,
                                                const runtime::ResolvedExecutionOptions&);
     [[nodiscard]] std::vector<PlacementDescriptor> placement_descriptions() const;
@@ -466,7 +477,7 @@ private:
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_decode_round(std::span<const SequenceHandle>, speculative::DecodeRoundRequest,
                        std::span<const std::uint8_t> constrained);
-    std::unique_ptr<detail::SessionImpl> impl_;
+    std::shared_ptr<detail::SessionImpl> impl_;
 };
 
 } // namespace ninfer::models::qwen4

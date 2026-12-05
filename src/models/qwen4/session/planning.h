@@ -5,9 +5,12 @@
 #include "models/common/batch.h"
 #include "models/common/speculative/round_plan.h"
 
+namespace ninfer::runtime { struct DurableNativeLayout; }
+
 namespace ninfer::models::qwen4 {
 
 struct ExecutionPlan;
+class DurableRank;
 
 struct SessionPlan {
     ExecutionShape shape;
@@ -19,6 +22,9 @@ struct SessionPlan {
     std::shared_ptr<const speculative::DecodeGraphRoutes> decode_routes;
     ExecutionPath decode_path = ExecutionPath::Eager;
     std::optional<LayoutRegion> draft_context;
+    // Process-local only; distributed rank descriptions do not carry these.
+    std::shared_ptr<const runtime::DurableNativeLayout> checkpoint_layout;
+    std::weak_ptr<DurableRank> checkpoint_rank;
 
     [[nodiscard]] std::optional<runtime::ContextTransferRequirement> draft_fork_transfer() const;
 

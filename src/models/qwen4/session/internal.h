@@ -346,6 +346,8 @@ public:
     mutable context::RecoveryIndex<> recovery_index{directory.metadata_budget(),
                                                     &recovery_metadata};
     Checkpoints checkpoints;
+    std::size_t durable_operations = 0;
+    bool checkpoint_cleanup_pending = false;
     context::MetadataAccount count_storage{directory.metadata_budget()};
     TokenCountBuilder count_builder;
     std::vector<std::unique_ptr<Sequence>> sequences;

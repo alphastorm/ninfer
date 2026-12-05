@@ -161,6 +161,9 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
             instance.program = create_rank_program(instance.parameters, std::move(startup.sequence),
                                                    device, options.startup_observer,
                                                    models::GraphPreparationMode::Capture);
+            // D2: bind local checkpoint transfers before ownership moves into the executor.
+            if constexpr (requires { bind_durable_rank(control_plan, *instance.program); })
+                bind_durable_rank(control_plan, *instance.program);
             prepared_session.emplace(prepare_session(setup.definition(), std::move(control_plan)));
             device.synchronize();
             ready = device_memory_snapshot(device.device());

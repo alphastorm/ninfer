@@ -167,7 +167,10 @@ void SessionImpl::cleanup() noexcept {
             if (s) clear(*s);
             s.reset();
         }
-        checkpoints.clear();
+        if (durable_operations)
+            checkpoint_cleanup_pending = true;
+        else
+            checkpoints.clear();
         events.clear();
         releases.clear();
         release_ticket.reset();
@@ -350,7 +353,11 @@ Session::Session(PreparedSession&& prepared, runtime::Executor<ExecutionTypes>& 
     impl_->identity_generation = executor.epoch().value;
 }
 
-Session::~Session() = default;
+Session::~Session() {
+    impl_->cleanup();
+    // An outstanding I/O operation owns directory lifetime, never executor lifetime.
+    impl_->executor = nullptr;
+}
 
 std::span<const runtime::KvPoolDescriptor> Session::kv_pools() const noexcept {
     return impl_->pools;

@@ -40,6 +40,30 @@ set_tests_properties(ninfer_qwen4_state_test PROPERTIES SKIP_RETURN_CODE 77 LABE
 add_test(NAME ninfer_qwen4_state_layout_test COMMAND ninfer_qwen4_state_test --host)
 set_tests_properties(ninfer_qwen4_state_layout_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
 
+ninfer_add_test(ninfer_qwen4_durable_metadata_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_durable_metadata.cpp"
+  LIBRARIES ninfer_model_execution)
+ninfer_add_test(ninfer_qwen4_durable_transfer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_durable_transfer.cpp"
+  LIBRARIES ninfer_model_execution)
+ninfer_test_interpose(ninfer_qwen4_durable_transfer_test cudaGetDeviceCount cudaSetDevice
+  cudaGetDevice cudaSetDeviceFlags cudaGetDeviceProperties_v2 cudaStreamCreateWithFlags
+  cudaStreamIsCapturing cudaStreamGetDevice cudaStreamDestroy cudaMalloc cudaMallocHost
+  cudaFree cudaFreeHost cudaMemcpyAsync cudaStreamSynchronize)
+set_tests_properties(ninfer_qwen4_durable_metadata_test ninfer_qwen4_durable_transfer_test
+  PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
+
+add_executable(ninfer_qwen4_durable_restart "${CMAKE_CURRENT_LIST_DIR}/test_durable_restart.cpp")
+ninfer_test_includes(ninfer_qwen4_durable_restart)
+target_link_libraries(ninfer_qwen4_durable_restart PRIVATE ninfer_model_execution ninfer_core)
+foreach(backend IN ITEMS none mtp dflash2)
+  add_test(NAME ninfer_qwen4_durable_restart_${backend}
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/run_durable_restart.py"
+      $<TARGET_FILE:ninfer_qwen4_durable_restart> ${backend})
+  set_tests_properties(ninfer_qwen4_durable_restart_${backend} PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
+endforeach()
+
 add_executable(ninfer_qwen4_packed_prefill_test "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.cpp")
 ninfer_test_includes(ninfer_qwen4_packed_prefill_test)
 target_link_libraries(ninfer_qwen4_packed_prefill_test PRIVATE ninfer_model_execution)

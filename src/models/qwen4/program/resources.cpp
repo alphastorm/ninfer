@@ -19,7 +19,7 @@ ExecutionPlan checked_plan(const execution::Parameters& p, ExecutionPlan plan) {
 Resources::Resources(const execution::Parameters& p, ExecutionPlan input, DeviceContext& device,
                      const StartupObserver& observer)
     : plan(checked_plan(p, std::move(input))), device_(device), buffers_(plan.persistent.buffers),
-      context_(device.device(), plan.capacity.device_bytes),
+      backing_(std::make_shared<RankContextBacking>(device.device(), plan.capacity.device_bytes)),
       persistent_(device.device(), plan.persistent.bytes),
       workspace_(device.device(), plan.workspace.bytes), ingress_(plan.pinned_io_bytes),
       egress_(plan.pinned_output_bytes), sampling_(plan.pinned_sampling_bytes),
@@ -28,7 +28,7 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     if (plan.host_context_bytes) {
         StartupPhaseScope phase(observer, StartupPhase::HostContextPin, StartupProgressUnit::Bytes,
                                 plan.host_context_bytes);
-        host_context_ = PinnedHostBuffer(plan.host_context_bytes);
+        backing_->host = PinnedHostBuffer(plan.host_context_bytes);
         phase.complete(plan.host_context_bytes, plan.host_context_bytes);
     }
     if (plan.workspace.vision) vision.emplace(device, *plan.workspace.vision);
@@ -36,13 +36,13 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     std::memset(ingress_.data(), 0, ingress_.size());
     copy_bytes_async(plan.persistent.buffers.host_region.bind(backing), ingress_.span(),
                      device.execution_view());
-    states = std::make_unique<StateViews>(context_.span(), plan.persistent.state);
-    main   = std::make_unique<QsaCache>(context_.span(), backing, plan.persistent.main);
+    states = std::make_unique<StateViews>(context_backing(), plan.persistent.state);
+    main   = std::make_unique<QsaCache>(context_backing(), backing, plan.persistent.main);
     if (plan.persistent.mtp)
-        mtp = std::make_unique<QsaCache>(context_.span(), backing, *plan.persistent.mtp);
+        mtp = std::make_unique<QsaCache>(context_backing(), backing, *plan.persistent.mtp);
     std::vector<context::ContextTableStorage> pools;
     for (std::uint32_t i = 0; i < pool_count(); ++i) pools.push_back({i, &pool(i).tables()});
-    context = std::make_unique<context::ContextStorage>(context_.span(), host_context_.span(),
+    context = std::make_unique<context::ContextStorage>(context_backing(), backing_->host.span(),
                                                         pools, p.profile->local.rank);
     const auto mapping_elements = plan.pinned_context_bytes() / 2 / sizeof(std::int64_t);
     compute_actions             = std::make_unique<context::ContextMigration>(
@@ -92,10 +92,17 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
 }
 
 Resources::~Resources() {
+    durable_rank_.reset(); // revoke new borrows; an accepted scope owns its own backing and stream
     try {
         synchronize();
     } catch (const std::logic_error&) { std::terminate(); } catch (...) {
     }
+}
+
+std::weak_ptr<DurableRank> Resources::bind_durable_rank() {
+    if (durable_rank_) throw std::logic_error("checkpoint transfer already bound");
+    durable_rank_ = make_durable_rank(device_, backing_);
+    return durable_rank_;
 }
 
 void Resources::synchronize() const {

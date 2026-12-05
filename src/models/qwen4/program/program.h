@@ -48,5 +48,8 @@ public:
 
 private:
     std::unique_ptr<detail::RankProgramImpl> impl_;
+    friend void bind_durable_rank(SessionPlan&, RankProgram&);
 };
+
+void bind_durable_rank(SessionPlan&, RankProgram&);
 } // namespace ninfer::models::qwen4

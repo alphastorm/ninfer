@@ -1,4 +1,5 @@
 #include "models/qwen4/program/internal.h"
+#include "models/qwen4/session/durable_layout.h"
 #include "core/startup.h"
 
 #include <algorithm>
@@ -179,6 +180,20 @@ GraphPreparationSample RankProgram::prepare_execution(GraphPreparationMode mode)
 void RankProgram::release_execution() { impl_->release_graphs(); }
 
 RankProgram::~RankProgram() = default;
+
+void bind_durable_rank(SessionPlan& control, RankProgram& program) {
+    auto& resources = program.impl_->resources;
+    const auto& rank = resources.plan;
+    if (rank.profile->local.size != 1 || control.context.ranks.size() != 1 ||
+        control.shape != rank.shape)
+        throw std::logic_error("checkpoint binding does not match the local rank");
+    if (control.shape.purpose != EnginePurpose::Generation ||
+        (control.shape.speculative == SpeculativeBackend::DFlash2 && control.shape.draft_tokens != 7))
+        return; // valid engines, not supported continuation codecs
+    control.checkpoint_layout = std::make_shared<const runtime::DurableNativeLayout>(
+        durable_layout(rank.persistent, rank.shape));
+    control.checkpoint_rank = resources.bind_durable_rank();
+}
 
 SessionPlan RankProgram::session_plan() const {
     auto plan = plan_session(impl_->resources.plan);
