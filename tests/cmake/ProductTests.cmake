@@ -62,6 +62,14 @@ ninfer_add_test(ninfer_http_transport_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_transport.cpp"
   LIBRARIES ninfer_serve)
 
+foreach(harness IN ITEMS agent_protocol engine_cache_gate serve_restore_runner upstream_issue_repro)
+  add_test(NAME ninfer_${harness}_test
+    COMMAND ${Python3_EXECUTABLE} -B -m unittest discover
+      -s "${PROJECT_SOURCE_DIR}/tests" -p "test_${harness}.py"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+  set_tests_properties(ninfer_${harness}_test PROPERTIES LABELS "host" TIMEOUT 10)
+endforeach()
+
 if(TARGET ninfer-serve)
   add_test(NAME ninfer_serve_shutdown_real_test
     COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_serve_shutdown_real.py"
