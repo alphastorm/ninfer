@@ -1,5 +1,7 @@
 #include "product/config/schema.h"
 
+#include "serve/stop_event.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -33,7 +35,7 @@ constexpr FieldSpec kFields[] = {
      "Per-rank Device capacity shared by KV and State; auto uses the startup budget.",
      Scope::Common, ConfigurationUnit::Bytes},
     {Field::MemoryHeadroom, "engine.memory_headroom", "--memory-headroom", "", "SIZE",
-     "Per-rank planning headroom (512MiB); startup may consume it. 0B adds no headroom.",
+     "Per-rank planning headroom (512MiB); startup may consume it.",
      Scope::Common, ConfigurationUnit::Bytes},
     {Field::PrefillChunk, "engine.prefill_chunk", "--prefill-chunk", "", "N|default",
      "Positive multiple of 128; default is resolved by the model.", Scope::Common},
@@ -48,6 +50,9 @@ constexpr FieldSpec kFields[] = {
      "Pending request capacity (16)."},
     {Field::PendingTimeout, "engine.pending_timeout", "--pending-timeout", "", "DURATION",
      "Queue timeout before execution (30s).", Scope::Generation, ConfigurationUnit::Milliseconds},
+    {Field::GpuKeepWarm, "engine.gpu_keep_warm", "--gpu-keep-warm-ms", "", "N",
+     "Idle GPU warming window after work in milliseconds; 0 disables it.", Scope::Serve,
+     ConfigurationUnit::Milliseconds},
     {Field::PrefixReuse, "context_cache.prefix_reuse", "--prefix-reuse", "--no-prefix-reuse", "",
      "Cross-request history reuse; also accepts =default."},
     {Field::CheckpointInterval, "context_cache.checkpoint_interval", "--checkpoint-interval", "",
@@ -101,16 +106,57 @@ constexpr FieldSpec kFields[] = {
     {Field::ServerPort, "server.port", "--port", "", "N", "Listen port (8080).", Scope::Serve},
     {Field::ApiKey, "server.api_key", "--api-key", "", "KEY",
      "Authentication key; empty disables authentication.", Scope::Serve},
+    {Field::ApiKeyFile, "server.api_key_file", "--api-key-file", "", "FILE",
+     "Read the authentication key from a one-line file; alternative to --api-key.", Scope::Serve},
     {Field::ModelId, "server.model_id", "--model-id", "", "ID",
      "Public model alias; empty uses the artifact name.", Scope::Serve},
     {Field::Cors, "server.cors", "--cors", "--no-cors", "", "Permissive CORS headers.",
      Scope::Serve},
     {Field::MaxRequestSize, "server.max_request_size", "--max-request-size", "", "SIZE",
      "HTTP body limit before JSON parsing (384MiB).", Scope::Serve, ConfigurationUnit::Bytes},
+    {Field::BinarySha256, "server.binary_sha256", "--binary-sha256", "", "SHA",
+     "Launcher-measured executable SHA-256 (64 lowercase hex digits).", Scope::Serve},
+    {Field::ArtifactSha256, "server.artifact_sha256", "--artifact-sha256", "", "SHA",
+     "Launcher-measured artifact SHA-256 (64 lowercase hex digits).", Scope::Serve},
+    {Field::ConfigSha256, "server.config_sha256", "--config-sha256", "", "SHA",
+     "Launcher-measured deployment configuration SHA-256 (64 lowercase hex digits).", Scope::Serve},
+    {Field::DeploymentProfile, "server.deployment_profile", "--deployment-profile", "", "NAME",
+     "Public deployment profile label (1 to 64 ASCII letters, digits, dots, underscores or hyphens).",
+     Scope::Serve},
+    {Field::StopEvent, "server.stop_event", "--stop-event", "", "NAME",
+     "Windows manager event name; accepted but not used on Linux (use SIGTERM).", Scope::Serve},
     {Field::ResponseRecords, "server.responses.max_records", "--response-store-max-records", "",
      "N", "Responses store record limit (1024).", Scope::Serve},
     {Field::ResponseSize, "server.responses.max_size", "--response-store-max-size", "", "SIZE",
      "Responses store capacity (256MiB).", Scope::Serve, ConfigurationUnit::Bytes},
+    {Field::CheckpointDirectory, "server.checkpoints.directory", "--session-checkpoint-dir", "",
+     "DIR", "Durable session checkpoint store directory.", Scope::Serve, ConfigurationUnit::None,
+     true},
+    {Field::CheckpointQuota, "server.checkpoints.quota", "--session-checkpoint-quota-mib", "", "N",
+     "Positive disk quota in MiB.", Scope::Serve, ConfigurationUnit::Bytes, true},
+    {Field::CheckpointStagingCapacity, "server.checkpoints.staging_capacity",
+     "--session-checkpoint-staging-mib", "", "N", "Positive staging capacity in MiB.", Scope::Serve,
+     ConfigurationUnit::Bytes, true},
+    {Field::CheckpointWriteBufferCapacity, "server.checkpoints.write_buffer_capacity",
+     "--session-checkpoint-write-buffer-mib", "", "N", "Positive write buffer capacity in MiB.",
+     Scope::Serve, ConfigurationUnit::Bytes, true},
+    {Field::CheckpointMinTokens, "server.checkpoints.min_tokens", "--session-checkpoint-min-tokens",
+     "", "N", "Minimum frontier length for an automatic checkpoint of a new session.",
+     Scope::Serve, ConfigurationUnit::None, true},
+    {Field::CheckpointAutosave, "server.checkpoints.autosave", "--session-checkpoint-autosave",
+     "--no-session-checkpoint-autosave", "", "Save completed session turns automatically.",
+     Scope::Serve, ConfigurationUnit::None, true},
+    {Field::CheckpointRequireOriginAuth, "server.checkpoints.require_origin_auth",
+     "--session-checkpoint-require-origin-auth", "--no-session-checkpoint-require-origin-auth", "",
+     "Require authenticated origin metadata on checkpoints.", Scope::Serve,
+     ConfigurationUnit::None, true},
+    {Field::CheckpointPressureSave, "server.checkpoints.pressure_save",
+     "--session-checkpoint-pressure-save", "--no-session-checkpoint-pressure-save", "",
+     "Save checkpointable sessions before eviction under pressure.", Scope::Serve,
+     ConfigurationUnit::None, true},
+    {Field::ShutdownReport, "server.shutdown_report", "--shutdown-report", "", "FILE",
+     "Write the final durable-save receipt on shutdown.", Scope::Serve, ConfigurationUnit::None,
+     true},
     {Field::LogLevel, "logging.level", "--log-level", "", "LEVEL",
      "trace/debug/info/warning/error/critical/off.", Scope::Common},
     {Field::StatsInterval, "logging.stats_interval", "--stats-interval", "", "DURATION",
@@ -149,6 +195,8 @@ static_assert(std::size(kFields) == static_cast<std::size_t>(Field::Count));
 
 constexpr auto kU32Max = std::numeric_limits<std::uint32_t>::max();
 constexpr auto kU64Max = std::numeric_limits<std::uint64_t>::max();
+constexpr auto kMiB    = 1ULL << 20;
+constexpr std::string_view kLowerHex = "0123456789abcdef";
 
 [[noreturn]] void invalid(std::string_view message) {
     throw std::invalid_argument(std::string(message));
@@ -326,6 +374,9 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::Thinking:
     case Field::PreserveThinking:
     case Field::Cors:
+    case Field::CheckpointAutosave:
+    case Field::CheckpointRequireOriginAuth:
+    case Field::CheckpointPressureSave:
     case Field::RawOutput:
     case Field::PrintTokenIds:
         if (const auto* boolean = std::get_if<bool>(&value)) return *boolean;
@@ -340,6 +391,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::ThinkingBudget:
         return integer(value, command_line, 1, kU32Max);
     case Field::DraftTokens:
+    case Field::CheckpointMinTokens:
         return integer(value, command_line, 0, kU32Max);
     case Field::MaxConcurrency:
         return integer(value, command_line, 1, kU32Max);
@@ -372,9 +424,17 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::MaxRequestSize:
     case Field::ResponseSize:
         return quantity(value, true, true);
+    case Field::CheckpointQuota:
+    case Field::CheckpointStagingCapacity:
+    case Field::CheckpointWriteBufferCapacity:
+        if (command_line) return integer(value, true, 1, kU64Max / kMiB) * kMiB;
+        return quantity(value, true, true);
     case Field::PendingTimeout:
         return std::uint64_t{parse_duration_ms(value, true)};
     case Field::StatsInterval:
+        return std::uint64_t{parse_duration_ms(value, false)};
+    case Field::GpuKeepWarm:
+        if (command_line) return integer(value, true, 0, kU32Max);
         return std::uint64_t{parse_duration_ms(value, false)};
     case Field::Temperature:
         return real(value, command_line, 0, 2);
@@ -413,7 +473,36 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::Messages:
     case Field::GrammarFile:
     case Field::JsonSchemaFile:
+    case Field::CheckpointDirectory:
+    case Field::ShutdownReport:
         return text(value, true);
+    case Field::ApiKeyFile: {
+        auto path = text(value, true);
+        if (path.find('\0') != path.npos) invalid("expected a path without NUL bytes");
+        return path;
+    }
+    case Field::BinarySha256:
+    case Field::ArtifactSha256:
+    case Field::ConfigSha256: {
+        auto digest = text(value);
+        if (digest.size() != 64 || digest.find_first_not_of(kLowerHex) != digest.npos)
+            invalid("expected a 64-character lowercase SHA-256");
+        return digest;
+    }
+    case Field::DeploymentProfile: {
+        auto name = text(value, true);
+        if (name.size() > 64 ||
+            name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                   "0123456789._-") != name.npos)
+            invalid("expected a deployment profile matching [A-Za-z0-9._-]{1,64}");
+        return name;
+    }
+    case Field::StopEvent: {
+        auto name = text(value, true);
+        if (!serve::is_managed_stop_event_name(name))
+            invalid("expected (Global|Local)\\NInfer-Serve-Stop-<32 lowercase hex>");
+        return name;
+    }
     case Field::ChatTemplate:
     case Field::CostPresets:
     case Field::ApiKey:

@@ -8,6 +8,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -51,9 +52,9 @@ struct Files {
         fs::remove_all(root, error);
     }
 
-    fs::path write(std::string_view source) const {
-        const auto path = root / "test.toml";
-        std::ofstream file(path);
+    fs::path write(std::string_view source, std::string_view name = "test.toml") const {
+        const auto path = root / name;
+        std::ofstream file(path, std::ios::binary);
         file << source;
         if (!file) throw std::runtime_error("cannot write configuration fixture");
         return path;
@@ -244,6 +245,14 @@ cli.prompt = 'hello'
                     file.launch.engine.context_capacity.explicit_bytes == (2ULL << 30),
                 "file headroom was lost with explicit Context capacity");
         for (const auto* capacity : {"auto", "2GiB"}) {
+            if (entry == EntryPoint::Serve) {
+                require(rejection([&] {
+                            parse_shared({"ninfer-serve", "--config", path.string(),
+                                          "--memory-headroom", "0B", "--context-capacity", capacity});
+                        }).find("at least 256MiB") != std::string::npos,
+                        "server headroom floor was bypassed by the context capacity policy");
+                continue;
+            }
             const auto overridden =
                 parse_shared({"ninfer", "--config", path.string(), "--memory-headroom", "0B",
                               "--context-capacity", capacity});
@@ -266,6 +275,166 @@ cli.prompt = 'hello'
     for (const auto* value : {"-1", "auto", "1.1B", "18446744073709551616B"}) {
         rejection([&] { serve({"ninfer-serve", "model.ninfer", "--memory-headroom", value}); });
     }
+}
+
+void test_serve_api_key_file(const Files& files) {
+    using namespace ninfer::product;
+    const auto key = files.write("private-value\r\n", "credential-file");
+    const auto key_path = key.string();
+    const auto cfg = files.write("model.path = 'model.ninfer'\n"
+                                 "server.api_key_file = 'credential-file'\n");
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"ninfer-serve", "--config", cfg.string()},
+             {"ninfer-serve", "model.ninfer", "--api-key-file", key_path},
+             {"ninfer-serve", "model.ninfer", "--api-key-file=" + key_path}}) {
+        const auto options = serve(args);
+        require(options.api_key == "private-value", "CRLF key file did not reach authentication");
+        const auto view = configuration_view(options);
+        const auto rendered = format_configuration(view);
+        require(rendered.find("private-value") == std::string::npos &&
+                    rendered.find("credential-file") == std::string::npos &&
+                    rendered.find("configured") != std::string::npos &&
+                    std::none_of(view.argv.begin(), view.argv.end(), [&](const auto& argument) {
+                        return argument.find(key_path) != std::string::npos;
+                    }),
+                "key file credential or path leaked into startup provenance");
+    }
+
+    fs::remove(key);
+    require(serve({"ninfer-serve", "--config", cfg.string(), "--api-key", "explicit"}).api_key ==
+                "explicit",
+            "CLI key did not replace a lower-layer key file before file I/O");
+    require(rejection([&] { serve({"ninfer-serve", "--config", cfg.string()}); })
+                    .find("not readable") != std::string::npos,
+            "missing key file did not refuse startup");
+    const auto inline_cfg =
+        files.write("model.path = 'model.ninfer'\nserver.api_key = 'lower-layer'\n");
+    files.write("private-value", "credential-file");
+    require(serve({"ninfer-serve", "--config", inline_cfg.string(), "--api-key-file", key_path})
+                    .api_key == "private-value",
+            "CLI key file did not replace a lower-layer inline key");
+    for (const auto& message : {
+             rejection([&] {
+                 serve({"ninfer-serve", "model.ninfer", "--api-key-file", key_path,
+                        "--api-key", "inline"});
+             }),
+             rejection([&] {
+                 serve({"ninfer-serve", "model.ninfer", "--api-key-file", key_path,
+                        "--api-key-file", key_path});
+             }),
+             rejection([&] {
+                 const auto both = files.write("model.path = 'model.ninfer'\n"
+                                               "server.api_key_file = 'credential-file'\n"
+                                               "server.api_key = 'inline'\n");
+                 serve({"ninfer-serve", "--config", both.string()});
+             })}) {
+        require(message.find("specify only one") != std::string::npos,
+                "one configuration layer accepted competing authentication sources");
+    }
+    for (const auto& content : {std::string{}, std::string("one\ntwo\n"), std::string("key\0", 4),
+                                std::string(4097, 'x')}) {
+        files.write(content, "credential-file");
+        require(rejection([&] {
+                    serve({"ninfer-serve", "model.ninfer", "--api-key-file", key_path});
+                }).find("server.api_key_file") != std::string::npos,
+                "invalid key file failed without identifying the source");
+    }
+}
+
+void test_serve_product_launch(const Files& files) {
+    const auto config = files.write(R"(
+model.path = 'model.ninfer'
+model.vision = true
+engine.context_capacity = 'auto'
+engine.max_context = 131072
+engine.max_concurrency = 2
+engine.pending_timeout = '180s'
+engine.gpu_keep_warm = '60s'
+context_cache.host_capacity = '20867.734375MiB'
+speculative.backend = 'dflash2'
+speculative.draft_tokens = 7
+speculative.proposal_head = 'optimized'
+generation.preserve_thinking = true
+server.deployment_profile = 'qwen4-5090'
+server.stop_event = 'Global\NInfer-Serve-Stop-0123456789abcdef0123456789abcdef'
+)");
+    const std::string binary(64, 'a');
+    const std::string artifact(64, 'b');
+    const std::string configuration(64, 'c');
+    const auto start = [&](std::vector<std::string> flags) {
+        std::vector<std::string> args{"ninfer-serve", "--config", config.string()};
+        args.insert(args.end(), flags.begin(), flags.end());
+        return serve(std::move(args));
+    };
+    const auto options = start({"--host", "0.0.0.0", "--port", "18888", "--model-id", "q4-ninfer",
+                                "--binary-sha256", binary, "--artifact-sha256", artifact,
+                                "--config-sha256", configuration, "--gpu-keep-warm-ms", "30000"});
+    const auto& e = options.launch.engine;
+    require(e.context_capacity.mode == ninfer::ContextCapacityMode::Automatic &&
+                e.max_context == 131072 && e.max_concurrency == 2 && e.pending_timeout_ms == 180000 &&
+                e.gpu_keep_warm_ms == 30000 && e.context_cache.host_capacity_bytes == 21881405440ULL &&
+                e.enable_vision && e.speculative.backend == ninfer::SpeculativeBackend::DFlash2 &&
+                e.speculative.draft_tokens == 7 &&
+                e.speculative.proposal_head == ninfer::ProposalHead::Optimized &&
+                options.launch.generation.preserve_thinking == true,
+            "Qwen4 profile did not resolve to the requested engine settings");
+    require(options.host == "0.0.0.0" && options.port == 18888 &&
+                options.model_id_override == "q4-ninfer" && options.deployment_profile == "qwen4-5090" &&
+                options.binary_sha256 == binary && options.artifact_sha256 == artifact &&
+                options.config_sha256 == configuration && options.stop_event.starts_with("Global\\"),
+            "Qwen4 profile lost listener, lifecycle or deployment identity settings");
+    require(start({}).launch.engine.gpu_keep_warm_ms == 60000 &&
+                start({"--gpu-keep-warm-ms", "0"}).launch.engine.gpu_keep_warm_ms == 0,
+            "file keep-warm duration or explicit CLI disable was lost");
+    for (const auto& [flag, value, reason] :
+         {std::tuple{"--binary-sha256", std::string(64, 'A'), "lowercase SHA-256"},
+          std::tuple{"--artifact-sha256", std::string(63, 'a'), "lowercase SHA-256"},
+          std::tuple{"--config-sha256", std::string(64, 'g'), "lowercase SHA-256"},
+          std::tuple{"--deployment-profile", std::string("bad/name"), "deployment profile"},
+          std::tuple{"--stop-event", std::string("Local\\NInfer-Serve-Stop-00"), "32 lowercase hex"},
+          std::tuple{"--gpu-keep-warm-ms", std::string("4294967296"), "expected an integer"}}) {
+        require(rejection([&] { start({flag, value}); }).find(reason) != std::string::npos,
+                "invalid product value did not receive a field-level diagnostic");
+    }
+}
+
+void test_serve_durability_refused(const Files& files) {
+    struct Setting {
+        const char* flag;
+        const char* cli_value;
+        const char* key;
+        const char* toml_value;
+    };
+    constexpr Setting phase_b[] = {
+        {"--session-checkpoint-dir", "state", "server.checkpoints.directory", "'state'"},
+        {"--session-checkpoint-quota-mib", "24576", "server.checkpoints.quota", "'24GiB'"},
+        {"--session-checkpoint-staging-mib", "256", "server.checkpoints.staging_capacity", "268435456"},
+        {"--session-checkpoint-write-buffer-mib", "6144", "server.checkpoints.write_buffer_capacity",
+         "'6GiB'"},
+        {"--session-checkpoint-min-tokens", "0", "server.checkpoints.min_tokens", "0"},
+        {"--session-checkpoint-autosave=false", nullptr, "server.checkpoints.autosave", "false"},
+        {"--session-checkpoint-require-origin-auth", nullptr,
+         "server.checkpoints.require_origin_auth", "true"},
+        {"--no-session-checkpoint-pressure-save", nullptr, "server.checkpoints.pressure_save", "false"},
+        {"--shutdown-report", "stop.json", "server.shutdown_report", "'stop.json'"},
+    };
+    const auto expect_refusal = [](const std::vector<std::string>& args, std::string_view key) {
+        const auto error = rejection([&] { serve(args); });
+        require(error.find(key) != std::string::npos &&
+                    error.find("not available in this build") != std::string::npos,
+                "durability setting was not recognized and refused before startup");
+    };
+    for (const auto& setting : phase_b) {
+        std::vector<std::string> args{"ninfer-serve", setting.flag};
+        if (setting.cli_value) args.emplace_back(setting.cli_value);
+        expect_refusal(args, setting.key);
+        const auto config = files.write(std::string(setting.key) + " = " + setting.toml_value);
+        expect_refusal({"ninfer-serve", "--config", config.string()}, setting.key);
+    }
+    require(rejection([] {
+                serve({"ninfer-serve", "--session-checkpoint-quota-mib", "0"});
+            }).find("expected an integer") != std::string::npos,
+            "phase B gate hid an invalid quota rather than validating its type and range");
 }
 
 void test_file_merge(const Files& files) {
@@ -557,6 +726,9 @@ int main() {
         test_ple_placement(files);
         test_speculative_length_policy(files);
         test_memory_headroom(files);
+        test_serve_api_key_file(files);
+        test_serve_product_launch(files);
+        test_serve_durability_refused(files);
         test_file_merge(files);
         test_file_errors_and_example(files);
         test_deployment(files);
