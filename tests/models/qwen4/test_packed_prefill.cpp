@@ -184,10 +184,11 @@ public:
         } else {
             work_ = std::move(work);
             result_.rows.clear();
+            const bool decode = std::get<q4::ForwardWork>(work_.operation).sample == q4::SampleKind::NextToken;
             for (const auto& row : q4::work_rows(work_)) {
                 auto& output     = result_.rows.emplace_back();
                 output.processed = row.ids.size();
-                if (row.sample) output.tokens = {static_cast<TokenId>(10 + result_.rows.size())};
+                if (decode || row.sample) output.tokens = {static_cast<TokenId>(10 + result_.rows.size())};
             }
             events_.emplace_back(rt::ResultReady<q4::ExecutionTypes>{
                 ticket, result_, {q4::ExecutionTypes::describe_work(work_), {}, {}}});

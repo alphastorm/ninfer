@@ -6,7 +6,7 @@ set(checkpoint_host_sources
   common/context/directory/pages.cpp common/context/directory/history.cpp common/context/prefix.cpp
   common/context/durable_codec.cpp common/context/durable_identity.cpp common/context/durable_stream.cpp
   common/context/durable_export.cpp common/context/durable_import.cpp common/context/request_ledger.cpp
-  common/context/work.cpp common/frontend/digest.cpp common/frontend/resources.cpp
+  common/context/work.cpp common/frontend/digest.cpp common/frontend/resources.cpp common/frontend/output_session.cpp
   common/batch.cpp common/bindings.cpp common/weights.cpp common/token_input.cpp common/moe/weights.cpp
   common/dflash/config.cpp common/dflash/weights.cpp common/vision/resources.cpp common/vision/window.cpp
   common/qwen/vision/control.cpp common/qwen/vision/parameters.cpp common/qwen/frontend/resources.cpp
@@ -22,6 +22,6 @@ add_library(ninfer_qwen4_checkpoint_host STATIC ${checkpoint_host_sources})
 ninfer_internal_includes(ninfer_qwen4_checkpoint_host)
 target_compile_options(ninfer_qwen4_checkpoint_host PRIVATE -ffunction-sections -fdata-sections)
 target_link_libraries(ninfer_qwen4_checkpoint_host PUBLIC ninfer_core ninfer_artifact ninfer_text
-  ninfer_runtime_support ninfer_sha256 ninfer::json)
+  ninfer_runtime_support ninfer_sha256 ninfer_grammar ninfer::json)
 target_link_libraries(ninfer_qwen4_packed_prefill_test PRIVATE ninfer_qwen4_checkpoint_host)
 target_link_options(ninfer_qwen4_packed_prefill_test PRIVATE "LINKER:--gc-sections")

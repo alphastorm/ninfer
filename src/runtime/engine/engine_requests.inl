@@ -270,7 +270,7 @@ void EngineCore<Instance>::publish_generation_start(const std::shared_ptr<Reques
 template <class Instance>
 void EngineCore<Instance>::release_reserved_capacity() noexcept {
     std::lock_guard lock(queue_mutex_);
-    if (outstanding_ != 0) { --outstanding_; }
+    submissions_.release();
 }
 
 template <class Instance>
@@ -358,6 +358,11 @@ bool EngineCore<Instance>::prepare_completion(const std::shared_ptr<Request>& re
         finish_source_wait(request, Clock::now());
     }
     resources_.release_source(*instance_.session, request->id);
+    if (auto gate = std::move(request->checkpoint_gate)) {
+        std::lock_guard lock(gate->mutex);
+        --gate->active;
+        gate->advance();
+    }
     if (request->continuation_owner) {
         resources_.abandon(*instance_.session, request->continuation_owner);
         request->continuation_owner = 0;
@@ -605,6 +610,9 @@ bool EngineCore<Instance>::settle_terminal_requests(HostPhaseMeasurement& bounda
         }
         resources_.finish(*instance_.session, request->continuation_owner, *request->base_plan,
                           request->publication_order);
+        if (finished.checkpoint && reason != FinishReason::Cancelled && !request->cancelled.load())
+            resources_.finished_candidate(request->continuation_owner, request->checkpoint_gate,
+                                          std::move(request->checkpoint_tag));
         request->continuation_owner = 0;
         request->speculative_stats  = std::move(finished.speculative);
         request->terminal_reason.reset();
@@ -620,17 +628,7 @@ bool EngineCore<Instance>::settle_terminal_requests(HostPhaseMeasurement& bounda
 template <class Instance>
 void EngineCore<Instance>::cancel_active_requests(
     std::span<const std::uint64_t> cancelled_at_boundary, HostPhaseMeasurement& boundary) {
-    if (instance_.session->has_context_operation()) { return; }
-    for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-        const auto request = slots_[lane];
-        if (request == nullptr || cancelled_at_boundary[lane] != request->id) { continue; }
-        if (request->capture_pending ||
-            (request->sequence && instance_.session->execution_pending(*request->sequence))) {
-            continue;
-        }
-        if (!request->sequence || !request->lane || request->lane->value != lane) {
-            throw std::logic_error("active cancellation has no sequence binding");
-        }
+    Scheduling::cancel_active(slots_, cancelled_at_boundary, *instance_.session, [&](const auto& request) {
         (void)request->output.preview_terminal(FinishReason::Cancelled);
         auto aborted = instance_.session->abort(*request->sequence);
         if (aborted.status != ConsumeStatus::Consumed) {
@@ -641,7 +639,7 @@ void EngineCore<Instance>::cancel_active_requests(
         append_output(request, request->output.commit_preview());
         complete_success(request, FinishReason::Cancelled);
         boundary = begin_host_phase();
-    }
+    });
 }
 
 template <class Instance>

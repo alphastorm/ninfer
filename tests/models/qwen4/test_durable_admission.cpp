@@ -1,12 +1,18 @@
 #include "test_durable_files.h"
 #include "models/common/qwen/frontend/test_access.h"
+#include "models/qwen4/runtime_types.h"
 #include "models/qwen4/session/session.h"
 #include "models/qwen4/session/durable_layout.h"
 #include "models/qwen4/session/durable_transfer.h"
+#include "runtime/engine/context_cache/resource_manager.h"
+#include "runtime/engine/engine_core.h"
+#include "runtime/engine/scheduler.h"
+#include "text/tokenizer.h"
 
 #include <future>
 #include <latch>
 #include <numeric>
+#include <semaphore>
 
 namespace {
 using namespace ninfer;
@@ -56,7 +62,8 @@ struct Rank : q4::DurableRank {
     std::unique_ptr<q4::DurableTransfer> borrow(std::size_t) override { return std::make_unique<Transfer>(*this); }
 };
 
-q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& rank) {
+q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& rank, unsigned states,
+                     unsigned host_bytes = arena) {
     auto layout = std::make_shared<DurableNativeLayout>();
     layout->continuation_codec = "qwen4-checkpoint-set/1";
     layout->state_bytes = state_bytes;
@@ -68,11 +75,22 @@ q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& 
                  {"index_key",0,"bf16",1,1,4,256,2,32,16}}}};
     codec::finalize_layout(*layout);
     q4::SessionPlan result{spec.shape, spec.batches};
-    result.context = {.ranks={{0,arena,arena}}, .state={32,{{0,{{0,state_bytes,16}}}}},
+    result.context = {.ranks={{0,arena,host_bytes}}, .state={states,{{0,{{0,state_bytes,16}}}}},
                       .pools={{0,64,32,6,2,{{0,{page_bytes,16}}}}}, .metadata_budget_bytes=8<<20};
     result.checkpoint_layout=std::move(layout);
     result.checkpoint_rank=rank;
     return result;
+}
+
+models::qwen::PreparedPrompt prepared(std::vector<TokenId> ids, bool reusable = true) {
+    models::qwen::PreparedPromptData p;
+    const auto n = ids.size();
+    p.token_ids = std::move(ids);
+    p.token_types.resize(n);
+    p.positions.resize(3*n);
+    for (unsigned axis=0;axis<3;++axis) std::iota(p.positions.begin()+axis*n,p.positions.begin()+(axis+1)*n,0);
+    p.identity.reusable = reusable;
+    return models::qwen::FrontendTestAccess::from_data(std::move(p));
 }
 
 template<class Event> Event next(q4::Session& session) {
@@ -87,19 +105,15 @@ struct Fixture {
     q4::Session s;
     fs::path root;
     Fixture(const char* root, std::shared_ptr<const q4::ModelDefinition> model, const q4::WorkContract& spec,
-            runtime::Executor<q4::ExecutionTypes>& executor)
-        : options(plan(spec,rank)), s(q4::prepare_session(std::move(model),options),executor), root(root) {}
-    q4::RequestBasePlan prompt(unsigned count, TokenId token) {
-        models::qwen::PreparedPromptData p;
-        p.token_ids.assign(count,token);
-        p.token_types.resize(count);
-        p.positions.resize(3*count);
-        for (unsigned axis=0;axis<3;++axis) std::iota(p.positions.begin()+axis*count,p.positions.begin()+(axis+1)*count,0);
-        return s.plan_request(models::qwen::FrontendTestAccess::from_data(std::move(p)),
-                              {.requested_output_tokens=1,.allow_prefix_reuse=true});
+            runtime::Executor<q4::ExecutionTypes>& executor, unsigned states = 32, unsigned host_bytes = arena)
+        : options(plan(spec,rank,states,host_bytes)), s(q4::prepare_session(std::move(model),options),executor), root(root) {}
+    q4::RequestBasePlan prompt(unsigned count, TokenId token, unsigned output = 1) {
+        return s.plan_request(prepared(std::vector<TokenId>(count,token)),
+                              {.requested_output_tokens=output,.allow_prefix_reuse=true});
     }
-    q4::SequenceHandle bind(unsigned n, TokenId token, unsigned lane, std::optional<q4::CheckpointHandle> from={}) {
-        auto base=prompt(n,token);
+    q4::SequenceHandle bind(unsigned n, TokenId token, unsigned lane, std::optional<q4::CheckpointHandle> from={},
+                            unsigned output = 1) {
+        auto base=prompt(n,token,output);
         auto source=s.inspect_source(base,from);
         require(source && s.start_binding(base,{lane},*source,nullptr,Kind::Prefill,n),"could not bind");
         return *next<q4::ContextProgress>(s).sequence;
@@ -144,6 +158,103 @@ struct Fixture {
     }
 };
 
+// Raw-token input and output only; admission, scheduling, recovery and the codec all
+// run on the production EngineCore and Qwen4 Session. No device arithmetic is needed.
+struct RawFrontend {
+    std::shared_ptr<const text::Tokenizer> tokenizer;
+    auto tokenize_text(std::string_view text) const { return tokenizer->encode(text); }
+    auto prepare_tokens(std::vector<TokenId> ids, bool reusable) const { return prepared(std::move(ids), reusable); }
+    auto make_output_session(const auto&, const StopPolicy& stop, const OutputOptions& output,
+                             const auto&, const auto&, const auto&) const {
+        return models::frontend::OutputSession({.tokenizer = tokenizer, .stop = stop, .presentation = output}, {}, {});
+    }
+};
+struct ObservedSession : q4::Session {
+    using Session::Session;
+    mutable std::binary_semaphore* awaiting = nullptr; // accessed on the worker only
+    auto plan_reclaim(std::span<const q4::CheckpointHandle> allowed,
+                      std::span<const q4::CheckpointHandle> excluded, const ContextDemand& demand) const {
+        auto plan = Session::plan_reclaim(allowed, excluded, demand);
+        if (awaiting && plan.releases.empty() && plan.demotions.empty())
+            std::exchange(awaiting, nullptr)->release();
+        return plan;
+    }
+};
+struct ObservedModel : q4::RuntimeTypes { using Session = ObservedSession; };
+
+void leased_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const q4::WorkContract& spec,
+                     runtime::Executor<q4::ExecutionTypes>& executor, bool growing) {
+    using namespace std::chrono_literals;
+    auto rank = std::make_shared<Rank>();
+    // Too little Host space for a backup of the six-page endpoint. Partial lossless
+    // demotion remains possible once the writer gives back its Device lease.
+    auto options = plan(spec, rank, 32, 4 * page_bytes);
+    ObservedSession s(q4::prepare_session(model, options), executor);
+    struct Instance {
+        using ModelContract = ObservedModel;
+        RawFrontend frontend;
+        runtime::Executor<q4::ExecutionTypes>* executor;
+        ObservedSession* session;
+    } instance{{model->resources().text.tokenizer}, &executor, &s};
+    EngineOptions engine_options;
+    engine_options.max_context = spec.shape.max_context;
+    engine_options.max_concurrency = spec.shape.max_concurrency;
+    engine_options.context_cache.enabled = true;
+    runtime::EngineCore<Instance> core(instance, engine_options, {});
+    using Core = decltype(core);
+    const auto submit = [&](unsigned count, TokenId id, unsigned output, bool named = false) {
+        auto prompt = prepared(std::vector<TokenId>(count, id), named);
+        const auto summary = prompt.summary();
+        runtime::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = output;
+        request.execution.allow_prefix_reuse = named;
+        request.output.raw = true;
+        return core.submit(std::move(prompt), summary, 0, request, OutputConsumerMode::Aggregate, {}, {},
+                           named ? std::string(64, 'a') : "", named ? "endpoint" : "");
+    };
+    const std::vector<TokenId> single{11};
+    require(submit(350, 19, 1, true).wait(nullptr, {}).generated_token_ids == single,
+            "named endpoint did not finish");
+    std::binary_semaphore attempted{0};
+    Core::CheckpointLease<q4::CheckpointExport> lease(core);
+    require(core.checkpoint_call(Core::CheckpointCall::Prepare, [&] {
+        auto gate = core.sessions_.get(std::string(64, 'a'));
+        std::lock_guard publication(gate->publication);
+        core.resolve_checkpoint_response(gate->digest, "endpoint", true);
+        require(gate->tag == "endpoint", "finished checkpoint did not become the stored endpoint");
+        std::vector<q4::CheckpointHandle> handles;
+        for (const auto& point : s.recovery_points()) handles.push_back(point.handle);
+        require(!s.can_place_host(s.checkpoint_export_host_requirements(handles)), "save did not require Device staging");
+        lease.native.emplace(s.prepare_checkpoint_export(handles, limits, Memory::Device));
+        lease.acquired();
+        s.awaiting = &attempted;
+    }), "could not lease the named endpoint");
+
+    Rank::Barrier barrier;
+    rank->barrier = &barrier;
+    Writer out;
+    auto writer = std::async(std::launch::async, [&] { return lease.native->write(out); });
+    barrier.accepted.wait();
+    Core::Submission blocked;
+    try {
+        blocked = growing ? submit(192, 40, 2) : submit(350, 40, 1);
+        require(attempted.try_acquire_for(3s), "did not exhaust native reclaim while writer held the arena");
+        if (!growing)
+            require(submit(2, 55, 1).wait(nullptr, {}).generated_token_ids == single,
+                    "smaller independent root did not finish during writer hold");
+        require(core.checkpoint_call(Core::CheckpointCall::Control, [] {}), "lease-dependent shortage killed worker");
+    } catch (...) {
+        barrier.resume.count_down();
+        writer.wait();
+        throw;
+    }
+    barrier.resume.count_down();
+    require(writer.get().frontier_tokens == 350, "pending work damaged the leased endpoint");
+    lease.retire();
+    require(blocked.wait(nullptr, {}).generated_token_ids == std::vector<TokenId>(growing ? 2 : 1, 11),
+            "waiting request did not run correctly after lease retirement");
+}
+
 void shared_tail_permit(Fixture& f, Memory route) {
     auto point=f.seed(19);
     if (route == Memory::Host) {
@@ -177,6 +288,90 @@ void shared_tail_permit(Fixture& f, Memory route) {
     require(after.inventory==before.inventory,"saved prefix changed during sibling prefill");
 }
 
+void cancel_capture_retry(Fixture& f) {
+    auto victim = f.seed(19);
+    const std::array members{f.bind(5, 31, 0), f.bind(3, 32, 1, {}, 4)};
+    const std::array grants{runtime::PrefillGrant{2}, runtime::PrefillGrant{3}};
+    f.grant(members[0], 2);
+    f.grant(members[1], 3);
+    const auto capture = f.s.prepare_capture(members[1]);
+    require(capture && !capture->reserved, "piggyback unexpectedly has spare State");
+    f.s.skip_capture(members[1]);
+    require(bool(f.s.start_prefill(members, grants)), "piggyback did not enter the packed batch");
+    auto progress = next<q4::PrefillProgress>(f.s);
+    const std::array decisions{runtime::CommitDecision{}, runtime::CommitDecision{.accepted_tokens = 1}};
+    const auto committed = f.s.commit(std::move(progress.pending.value()), decisions);
+    require(!committed.rows[1].capture_ready && f.s.retry_capture(members[1]),
+            "missing native retry at the skipped prompt frontier");
+    (void)next<runtime::ExecutionComplete>(f.s);
+    auto retry = f.s.prepare_capture(members[1]);
+    require(retry && !retry->reserved, "retry no longer needs victim permission");
+
+    struct Pending final : runtime::PressureCheckpointHandler {
+        std::latch consulted{1};
+        void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override {
+            consulted.count_down(); // default outcome remains Pending
+        }
+        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+    };
+    auto handler = std::make_shared<Pending>();
+    runtime::CheckpointPressure pressure([](auto&, const auto&) { return false; }, [] {});
+    pressure.handler(handler);
+    runtime::ResourceManager<q4::RuntimeTypes> cache(true, {});
+    cache.pressure = &pressure;
+    auto original = f.prompt(3, 19);
+    auto root = cache.candidates(f.s, original).back();
+    const auto owner = cache.adopt(f.s, root, original, 1, false);
+    cache.publish(f.s, owner, victim);
+    cache.finish(f.s, owner, original, 1);
+    auto gate = std::make_shared<runtime::CheckpointGate>(std::string(64, 'a'));
+    cache.finished_candidate(owner, gate, "saved");
+    cache.resolve_candidate(gate->digest, "saved", true);
+    runtime::CheckpointPressure::Selection selection(&pressure, 2, runtime::CheckpointPressure::Purpose::Capture);
+    auto reserved_victim = cache.try_destructive({&victim, 1}, [&] {
+        return f.s.prepare_capture(members[1], {&victim, 1}, runtime::CaptureStorage::Device)->reserved;
+    });
+    require(!reserved_victim, "unsettled capture was licensed");
+    handler->consulted.wait();
+    struct Row {
+        using SequenceHandle = q4::SequenceHandle;
+        std::uint64_t id;
+        std::optional<SequenceHandle> sequence;
+        std::optional<runtime::LaneId> lane;
+        bool capture_pending;
+    };
+    std::array<std::shared_ptr<Row>, 2> slots{{{}, std::make_shared<Row>(
+        Row{2, members[1], runtime::LaneId{1}, true})}};
+    const std::array<std::uint64_t, 2> cancelled{0, 2};
+    runtime::Scheduler<Row>::cancel_active(slots, cancelled, f.s, [&](const auto& row) {
+        require(!row->capture_pending && f.s.abort(*row->sequence).status == runtime::ConsumeStatus::Consumed,
+                "unstarted retry was not dropped before abort");
+        slots[1].reset();
+    });
+    require(!slots[1] && f.s.valid_checkpoint(victim), "Pending pressure blocked terminal cancellation");
+    auto replacement = f.bind(2, 33, 1, {}, 4);
+    require(f.s.abort(members[0]).status == runtime::ConsumeStatus::Consumed, "primary did not release State");
+    f.grant(replacement, 2);
+    const auto reserved = f.s.prepare_capture(replacement);
+    require(reserved && reserved->reserved && f.s.start_prefill(replacement),
+            "replacement row could not use the released State");
+    auto start = next<q4::PrefillProgress>(f.s);
+    if (start.pending) {
+        const runtime::CommitDecision keep{.accepted_tokens = 1};
+        (void)f.s.commit(std::move(*start.pending), {&keep, 1});
+    }
+    while (f.s.execution_pending(replacement)) (void)f.s.poll();
+    require(f.s.start_capture(replacement) == runtime::ContextStart::Started, "capture was not submitted");
+    slots[1] = std::make_shared<Row>(Row{3, replacement, runtime::LaneId{1}, true});
+    const std::array<std::uint64_t, 2> cancel_replacement{0, 3};
+    runtime::Scheduler<Row>::cancel_active(slots, cancel_replacement, f.s, [](const auto&) {
+        throw std::logic_error("submitted capture aborted before native retirement");
+    });
+    require(next<q4::ContextProgress>(f.s).published &&
+            f.s.abort(replacement).status == runtime::ConsumeStatus::Consumed,
+            "submitted capture did not drain on the reused lane");
+}
+
 void compaction(Fixture& f,bool importing) {
     // Eight single-page endpoints: two blocks of four State images and eight KV blocks.
     std::array<q4::CheckpointHandle,8> points;
@@ -208,6 +403,82 @@ void compaction(Fixture& f,bool importing) {
     auto progress=next<q4::ContextProgress>(f.s);
     if (!progress.complete) progress=next<q4::ContextProgress>(f.s);
     require(progress.published && progress.sequence.has_value(),"relocated binding did not publish");
+}
+
+void release_then_compact(Fixture& f) {
+    std::array<q4::CheckpointHandle,8> points;
+    for (unsigned i = 0; i < points.size(); ++i) points[i] = f.seed(31+i);
+    for (auto i : {1,3,5,6}) require(f.s.release_checkpoint(points[i]), "could not fragment Device arena");
+    // Only endpoint 2 is offered to the policy. Removing it leaves the geometry of
+    // the direct-compaction case; committing that tentative loss cannot yet admit.
+    runtime::ResourceManager<q4::RuntimeTypes> cache(true, {});
+    auto original = f.prompt(3, 33);
+    auto root = cache.candidates(f.s, original).back();
+    auto owner = cache.adopt(f.s, root, original, 1, false);
+    cache.publish(f.s, owner, points[2]);
+    cache.finish(f.s, owner, original, 1);
+    auto big = f.prompt(384, 70);
+    auto source = f.s.inspect_source(big, {});
+    auto start = [&] { return f.s.start_binding(big, {0}, *source, nullptr, Kind::Prefill, 384); };
+    auto need = start().assessment;
+    require(need.status == ctx::ContextAvailability::NeedsReclaim, "fixture did not require a release");
+    {
+        auto lease = f.lease(points[0]);
+        Writer writer;
+        f.during_io([&] { lease.write(writer); }, [&] {
+            auto plan = f.s.plan_releases({&points[2], 1}, {}, need.demand);
+            auto selected = plan.inventory->select();
+            auto probe = selected.probe({&points[2], 1});
+            require(f.s.assess(need.demand, selected.released()).waiting(), "tentative release did not require relocation");
+            require(cache.reclaim(f.s, need) == runtime::ReclaimProgress::Deferred && f.s.valid_checkpoint(points[2]),
+                    "projected relocation became a dead end or consumed its tentative victim");
+        });
+    }
+    require(cache.reclaim(f.s, need) == runtime::ReclaimProgress::Changed && !f.s.valid_checkpoint(points[2]) &&
+            start(), "retirement did not unlock release and compaction");
+    auto progress = next<q4::ContextProgress>(f.s);
+    if (!progress.complete) progress = next<q4::ContextProgress>(f.s);
+    require(progress.published && progress.sequence, "relocated root failed to publish");
+    f.grant(*progress.sequence, 384);
+    require(f.s.checkpoint_metadata(f.finish(*progress.sequence)).frontier == 384, "relocated root did not finish");
+}
+
+void superseded_writer_forks(Fixture& f) {
+    runtime::ResourceManager<q4::RuntimeTypes> cache(true, runtime::generic_context_machine_cost_model());
+    auto gate = std::make_shared<runtime::CheckpointGate>(std::string(64, 'a'));
+    const auto publish = [&](TokenId id, unsigned order, const char* tag) {
+        auto seq = f.bind(64, id, 0);
+        f.grant(seq, 64);
+        auto point = f.finish(seq);
+        auto base = f.prompt(64, id);
+        auto root = cache.candidates(f.s, base).back();
+        auto owner = cache.adopt(f.s, root, base, order, false);
+        cache.publish(f.s, owner, point);
+        cache.finish(f.s, owner, base, order);
+        cache.finished_candidate(owner, gate, tag);
+        cache.resolve_candidate(gate->digest, tag, true);
+        return point;
+    };
+    auto old = publish(19, 1, "old");
+    {
+        auto lease = f.lease(old);
+        Writer writer;
+        f.during_io([&] { lease.write(writer); }, [&] {
+            auto current = publish(37, 2, "new");
+            auto base = f.prompt(65, 19);
+            auto choice = cache.candidates(f.s, base).front();
+            require(choice.source.checkpoint == old, "old prefix was not selected");
+            require(bool(f.s.start_binding(base, {0}, choice.source, nullptr, Kind::Prefill, 65)),
+                    "old prefix could not fork during writer hold");
+            auto p = next<q4::ContextProgress>(f.s);
+            auto owner = cache.adopt(f.s, choice, base, 3, false, p.private_points, p.retired_checkpoints);
+            require(f.s.abort(*p.sequence).status == runtime::ConsumeStatus::Consumed, "fork cancellation failed");
+            cache.abandon(f.s, owner);
+            require(f.s.valid_checkpoint(old) && cache.export_points(*gate) == std::vector{current},
+                    "cancelled fork consumed the writer or its replacement");
+        });
+    }
+    require(cache.erase(f.s, old), "superseded source was not reclaimable after writer retirement");
 }
 
 void address_pin(const ctx::ContextDirectorySpec& spec) {
@@ -283,6 +554,15 @@ void import_cancel(Fixture& f,bool common) {
 
 void durable_admission(std::string_view name,const char* root,std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec,runtime::Executor<q4::ExecutionTypes>& executor) {
+    if (name == "leased_root" || name == "leased_growth") {
+        leased_endpoint(std::move(model), spec, executor, name == "leased_growth");
+        return;
+    }
+    if (name == "release_then_compact") {
+        Fixture f(root, std::move(model), spec, executor, 32, 0);
+        release_then_compact(f);
+        return;
+    }
     if(name=="shared_tail_permit") {
         for (auto route : {Memory::Device, Memory::Host}) {
             Fixture f(root,model,spec,executor);
@@ -290,8 +570,14 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
         }
         return;
     }
+    if (name == "cancel_capture_retry") {
+        Fixture f(root, std::move(model), spec, executor, 3);
+        cancel_capture_retry(f);
+        return;
+    }
     Fixture f(root,std::move(model),spec,executor);
     if(name=="export_compaction" || name=="import_compaction") compaction(f,name=="import_compaction");
+    else if(name=="superseded_writer_forks") superseded_writer_forks(f);
     else if(name=="import_cancel" || name=="codec_cancel") import_cancel(f,name=="codec_cancel");
     else if(name=="address_pin") {
         auto geometry=f.options.context;

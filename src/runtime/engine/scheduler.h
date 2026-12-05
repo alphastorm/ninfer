@@ -23,6 +23,25 @@ public:
     using RequestPtr     = std::shared_ptr<Request>;
     using SequenceHandle = typename Request::SequenceHandle;
 
+    template<class Slots, class Session, class Cancel>
+    static void cancel_active(const Slots& slots, std::span<const std::uint64_t> cancelled,
+                              Session& session, Cancel cancel) {
+        // Submitted capture and compute retain their lane until native retirement.
+        if (session.has_context_operation()) return;
+        for (std::uint32_t lane = 0; lane < slots.size(); ++lane) {
+            const auto request = slots[lane];
+            if (!request || cancelled[lane] != request->id) continue;
+            if (!request->sequence || !request->lane || request->lane->value != lane)
+                throw std::logic_error("active cancellation has no sequence binding");
+            if (session.execution_pending(*request->sequence)) continue;
+            if (request->capture_pending) {
+                session.skip_capture(*request->sequence);
+                request->capture_pending = false;
+            }
+            cancel(request);
+        }
+    }
+
     struct RoundMembership {
         std::vector<std::uint32_t> lanes;
         std::vector<SequenceHandle> sequences;
@@ -417,6 +436,17 @@ public:
 
     void finished(std::uint64_t request) noexcept {
         finished(std::span<const std::uint64_t>(&request, 1));
+    }
+
+    [[nodiscard]] bool owner_has_progress() const noexcept { return pressure_ && served_; }
+
+    // Release the outgoing turn's unused reservations before checking whether one fresh
+    // binding fits. Without a real service handoff, keep the grant owed to the old owner.
+    template<class Release, class Admit>
+    void handoff(bool paused, bool recovering, Release release, Admit admit) {
+        if (!advance_service(paused, recovering)) return;
+        release();
+        if (progress_owner()) admit();
     }
 
     // IDs are sorted; survivors retain service order.

@@ -9,6 +9,8 @@
 
 namespace ninfer {
 
+namespace runtime { class CheckpointEngineAccess; }
+
 class PreparedPrompt {
 public:
     PreparedPrompt() noexcept;
@@ -30,6 +32,7 @@ private:
     std::unique_ptr<Impl> impl_;
 
     friend class Engine;
+    friend class runtime::CheckpointEngineAccess;
 };
 
 class GenerationHandle {
@@ -63,6 +66,7 @@ private:
     std::unique_ptr<Impl> impl_;
 
     friend class Engine;
+    friend class runtime::CheckpointEngineAccess;
 };
 
 struct MeasurementOptions {
@@ -136,6 +140,7 @@ public:
 private:
     class Impl;
     std::shared_ptr<Impl> impl_;
+    friend class runtime::CheckpointEngineAccess;
 };
 
 } // namespace ninfer

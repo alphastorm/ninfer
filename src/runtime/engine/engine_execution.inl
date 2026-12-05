@@ -565,7 +565,12 @@ template <class Instance>
     bool progressed = false;
     for (;;) {
         ExecutionCallScope call(*this, CoordinatorCall::Poll);
-        auto event = instance_.session->poll();
+        const bool held = checkpoint_boundary();
+        auto event = [&] {
+            if constexpr (requires { instance_.session->poll(!held); })
+                return instance_.session->poll(!held);
+            else return instance_.session->poll();
+        }();
         call.finish();
         if (!event) break;
         progressed = true;
@@ -649,6 +654,7 @@ template <class Instance>
         }
     }
     if (context_was_pending && !instance_.session->has_context_operation()) {
+        ++durable_progress_;
         request_admission_check();
         progressed = true;
     }
@@ -727,11 +733,13 @@ void EngineCore<Instance>::fail_all(std::exception_ptr error) noexcept {
         pending.swap(pending_);
         measurement = std::move(measurement_);
     }
+    submission_stop_.request_stop();
     finish_completion_exposure();
     scheduler_ = Scheduling{};
     const std::shared_ptr<Request> materializing_request =
         materializing_ ? materializing_->request : nullptr;
     // Native retires all transfer readers before any external checkpoint owner is destroyed.
+    durable_borrows_.cancel();
     instance_.session->fail_all_cleanup();
     if (compute_ && compute_->kind == UnitKind::Control) discard_control_preview(*compute_);
     for (const auto* flight : {&compute_, &retiring_})
@@ -776,6 +784,7 @@ void EngineCore<Instance>::fail_all(std::exception_ptr error) noexcept {
     pending_completions_.clear();
     if (measurement) measurement->completion.set_exception(error);
     queue_cv_.notify_all();
+    drain_checkpoint_commands();
 }
 
 } // namespace ninfer::runtime

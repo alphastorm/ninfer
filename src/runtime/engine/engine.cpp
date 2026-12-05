@@ -8,6 +8,8 @@
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/startup.h"
+#include "models/common/context/durable_codec.h"
+#include "product/speculative_options.h"
 
 #include <algorithm>
 #include <limits>
@@ -70,6 +72,8 @@ public:
     PromptPreparationStats prepare;
     SamplingPreset sampling;
     std::shared_ptr<const void> domain;
+    std::string checkpoint_session, checkpoint_tag;
+    bool allow_durable_publication = false;
 private:
     std::unique_ptr<Payload> value;
 };
@@ -124,7 +128,7 @@ public:
     template <class Submission>
     Impl(std::shared_ptr<void> keep_alive, Submission submission,
          ResolvedSamplingParameters sampling)
-        : request_id_(submission.request_id()),
+        : request_id_(submission.request_id()), publication_order_(submission.publication_order()),
           state_(std::make_unique<Model<Submission>>(std::move(keep_alive), std::move(submission))),
           sampling_(sampling) {}
 
@@ -141,9 +145,11 @@ public:
     }
 
     [[nodiscard]] std::uint64_t request_id() const noexcept { return request_id_; }
+    [[nodiscard]] std::uint64_t publication_order() const noexcept { return publication_order_; }
 
 private:
     std::uint64_t request_id_ = 0;
+    std::uint64_t publication_order_ = 0;
     std::unique_ptr<Concept> state_;
     ResolvedSamplingParameters sampling_;
 };
@@ -226,6 +232,15 @@ public:
 
     ~Impl() noexcept { core.emplace<std::monostate>(); }
 
+    using DurableCore = runtime::EngineCore<Qwen4>;
+    DurableCore& durable_core() const {
+        const auto* generation = std::get_if<std::unique_ptr<DurableCore>>(&core);
+        if (!generation || !std::get<std::unique_ptr<Qwen4>>(active)->session->checkpoint_layout())
+            throw models::context::durable::Error(runtime::DurableReason::UnsupportedCodec,
+                                                  "no local Qwen4 checkpoint adapter");
+        return **generation;
+    }
+
     EngineSnapshot measure(runtime::MeasurementCommand command) {
         auto result = std::visit(
             [&](auto& value) -> EngineSnapshot {
@@ -292,12 +307,22 @@ Engine& Engine::operator=(Engine&&) noexcept = default;
 PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime);
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    std::string checkpoint_session;
+    if (impl_->options.context_cache.enabled && input.context_cache.reuse_scope) {
+        std::string_view scope(*input.context_cache.reuse_scope);
+        if (scope.starts_with("http:") && runtime::session_digest(scope.substr(5)))
+            checkpoint_session = scope.substr(5);
+    }
+    const bool update = !checkpoint_session.empty() && input.context_cache.update_session_index &&
+                        input.context_cache.session_key == input.context_cache.reuse_scope;
     auto prepared = std::visit(
         [&](const auto& instance) {
             auto value = instance->frontend.prepare(std::move(input), control);
             return std::make_unique<PreparedPrompt::Impl>(instance->frontend, std::move(value));
         },
         impl_->active);
+    prepared->checkpoint_session = std::move(checkpoint_session);
+    prepared->allow_durable_publication = update;
     if (prepared->summary.prompt_tokens > impl_->options.max_context)
         throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
     return PreparedPrompt(std::move(prepared));
@@ -415,6 +440,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;
 
             [[nodiscard]] std::uint64_t request_id() const noexcept { return 0; }
+            [[nodiscard]] std::uint64_t publication_order() const noexcept { return 0; }
 
             void wait_for_admission(const CancellationView& cancellation) {
                 try {
@@ -464,7 +490,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                 auto submission = core->submit(
                     prompt.impl_->take<typename CoreState::element_type::PreparedPrompt>(),
                     prompt_summary, prepare_seconds, std::move(resolved_options), consumer_mode,
-                    std::move(observation), pending_deadline);
+                    std::move(observation), pending_deadline, std::move(prompt.impl_->checkpoint_session),
+                    std::move(prompt.impl_->checkpoint_tag));
                 return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
                     impl_, std::move(submission), resolved_sampling));
             }
@@ -552,3 +579,5 @@ EngineSnapshot Engine::end_measurement() {
 }
 
 } // namespace ninfer
+
+#include "runtime/engine/engine_checkpoint.inl"
