@@ -52,6 +52,46 @@ void check_speculation(const GenerationResult& result, std::size_t tokens) {
             "DFlash2 did not verify a proposal");
 }
 
+void replay_greedy(const std::filesystem::path& path, bool speculative) {
+    EngineOptions options;
+    options.artifact_path                     = path;
+    options.max_context                       = 8192;
+    options.prefill_chunk                     = 128;
+    options.max_concurrency                   = 2;
+    options.ple_placement                     = PlePlacement::Host;
+    options.kv_cache                          = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
+    options.context_capacity                  = ContextCapacityPolicy::explicit_capacity(2ULL << 30);
+    options.context_cache.host_capacity_bytes = 1ULL << 30;
+    if (speculative)
+        options.speculative = {SpeculativeBackend::DFlash2, 7, ProposalHead::Full,
+                               SpeculativeLengthPolicy::Adaptive};
+    Engine engine(options);
+    PromptInput input;
+    input.options.enable_thinking   = false;
+    input.context_cache.session_key = "greedy-replay";
+    input.context_cache.markers.push_back({1, PromptCacheMarkerKind::PrivateLongAnchor});
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "List three prime numbers."}}});
+    for (bool followup : {false, true}) {
+        if (followup) {
+            input.messages.push_back({.role = ChatRole::Assistant, .parts = {{.text = "2, 3, 5."}}});
+            input.messages.push_back({.role = ChatRole::User, .parts = {{.text = " Then list the next two."}}});
+        }
+        auto request                    = greedy(16, true);
+        request.execution.sampling.seed = 42;
+        request.output.raw              = true;
+        const auto result = engine.generate(engine.prepare(input), std::move(request));
+        require(result.generated_token_ids.size() == 16, "incomplete greedy replay");
+        require((result.stats.reused_prompt_tokens > 0) == followup, "unexpected prefix reuse");
+        if (speculative)
+            check_speculation(result, 16);
+        else
+            require(!result.stats.speculative.enabled, "unexpected speculative replay");
+        std::cout << "ids:";
+        for (const auto id : result.generated_token_ids) std::cout << ' ' << id;
+        std::cout << '\n';
+    }
+}
+
 double measure(Engine& engine, std::string_view name, std::string_view workload,
                PreparedPrompt prompt) {
     constexpr unsigned tokens = 96;
@@ -210,10 +250,13 @@ int main(int argc, char** argv) {
         const std::array<std::string_view, 4> modes{"full", "optimized", "eager", "adaptive"};
         if (argc == 1) {
             for (auto mode : modes) run(path, mode);
+        } else if (argc == 2 && (std::string_view(argv[1]) == "replay-none" ||
+                                std::string_view(argv[1]) == "replay-adaptive")) {
+            replay_greedy(path, std::string_view(argv[1]) == "replay-adaptive");
         } else if (argc == 2 && std::ranges::find(modes, argv[1]) != modes.end()) {
             run(path, argv[1]);
         } else {
-            throw std::invalid_argument("expected full, optimized, eager or adaptive");
+            throw std::invalid_argument("expected full, optimized, eager, adaptive, replay-none or replay-adaptive");
         }
         return 0;
     } catch (const std::exception& error) {

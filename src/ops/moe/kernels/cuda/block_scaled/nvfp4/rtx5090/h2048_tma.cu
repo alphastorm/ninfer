@@ -11,7 +11,7 @@ constexpr int H = Shape::hidden, I = Shape::intermediate, K = Shape::top_k;
 template <bool Gate, int Columns, int Features, int Stages, int RowWarps, int TokenWarps,
           bool Persistent = false, int Step = 128, bool Coalesced = false>
 using TmaShape = contraction::Shape<H, I, K, ExpertProduct, true, Gate, Columns, Features, Stages,
-                                    RowWarps, TokenWarps, Persistent, Step, Coalesced>;
+                                    RowWarps, TokenWarps, Persistent, Step, Coalesced, !Gate>;
 
 } // namespace
 

@@ -131,8 +131,11 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
             s.packed_routes      = reinterpret_cast<int*>(input_scales + assignments * (H / 16));
         }
     }
-    if (tokens > kSmallBatch)
-        e.routed_sum = static_cast<float*>(arena.alloc(DType::FP32, {H, tokens}).data);
+    if (tokens > kSmallBatch) {
+        // Grouped A4 writes one plane per route slot; the sum replaces plane zero.
+        const int planes = allow_a4(profile) ? K : 1;
+        e.routed_sum = static_cast<float*>(arena.alloc(DType::FP32, {H, tokens, planes}).data);
+    }
     return s;
 }
 
