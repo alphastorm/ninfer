@@ -464,6 +464,110 @@ struct Oracle final : ReclaimableSessionOracle {
     }
 };
 
+void rejected_proof_releases_quota_before_retry() {
+    struct Store final : ReclaimableSessionOracle, PressureCheckpointHandler {
+        struct Reader final : Proof {
+            explicit Reader(const Store& s) : store(s) { ++store.pins; }
+            ~Reader() override { --store.pins; }
+            const Store& store;
+        };
+        std::shared_ptr<Evidence> generation = std::make_shared<Evidence>();
+        mutable std::atomic<unsigned> pins{0};
+        std::binary_semaphore retried{0};
+        bool replaced = false;
+        std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view digest,
+                                                                 std::string_view) const noexcept override {
+            auto p = std::make_unique<Reader>(*this);
+            p->digest = digest;
+            p->evidence = generation;
+            return p;
+        }
+        void save_before_eviction(std::span<PressureCheckpointVictim> victims) noexcept override {
+            for (auto& v : victims) v.outcome = PressureCheckpointOutcome::Settled;
+        }
+        void invalidate_saved(std::string_view digest, std::string_view) noexcept override {
+            // Run the replacement synchronously: this quota cannot hold two generations.
+            replaced = digest == "b" && !pins.load();
+            generation->current = replaced;
+            retried.release();
+        }
+    };
+    auto store = std::make_shared<Store>();
+    std::binary_semaphore ready{0};
+    CheckpointPressure pressure([&](auto& proof, const auto&) {
+        return static_cast<Proof&>(proof).digest == "a" || store->generation->current.load();
+    }, [&] { ready.release(); });
+    pressure.handler(store);
+    pressure.oracle(store);
+    CheckpointPressure::Selection selecting(&pressure, 1, CheckpointPressure::Purpose::Execution);
+    const std::vector<CheckpointVictim> names{{"a","one"}, {"b","two"}};
+    require(!pressure.permit(names).granted && ready.try_acquire_for(2s), "initial generation not verified");
+    store->generation->current = false; // invalidate the second guard on an already Ready plan
+    require(!pressure.permit(names).granted && store->retried.try_acquire_for(2s) && store->replaced,
+            "quota retry ran with readers from the rejected plan");
+    pressure.notified();
+    for (;;) {
+        auto permission = pressure.permit(names);
+        if (permission.granted) {
+            require(permission.guards.size() == 2, "replacement authorized unguarded release");
+            break;
+        }
+        require(ready.try_acquire_for(2s), "healthy replacement did not authorize the whole plan");
+    }
+}
+
+void bounded_pressure_loss() {
+    struct Handler final : PressureCheckpointHandler {
+        std::atomic<bool> abandoned{false};
+        std::counting_semaphore<> barriers{0};
+        void save_before_eviction(std::span<PressureCheckpointVictim> victims) noexcept override {
+            for (auto& v : victims) {
+                if (v.session_sha256 != "owner") { barriers.release(); continue; }
+                v.outcome = abandoned ? PressureCheckpointOutcome::Abandoned : PressureCheckpointOutcome::Settled;
+                v.reason = DurableReason::IoUnavailable;
+            }
+        }
+        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+    };
+    auto handler = std::make_shared<Handler>();
+    CheckpointPressure pressure([](auto&, const auto&) { return false; }, [] {});
+    pressure.handler(handler);
+    Fixture f(0);
+    f.cache.pressure = &pressure;
+    auto gate = std::make_shared<CheckpointGate>("owner");
+    auto publish = [&] {
+        auto h = f.program.add({42}, {}, Role::Continuation);
+        f.cache.finished_candidate(f.publish(h), gate, "one");
+        f.cache.resolve_candidate("owner", "one", true);
+        return h;
+    };
+    CheckpointPressure::Selection selecting(&pressure, 1, CheckpointPressure::Purpose::Admission);
+    auto reclaim = [&] { return f.cache.reclaim(f.program, f.program.pressure(1)); };
+    auto barrier = [&](const char* id) {
+        // The single verifier cannot reach this distinct job until it has installed
+        // the previous result. No timed absence or racing consultation is evidence.
+        (void)pressure.permit({{id, "marker"}});
+        require(handler->barriers.try_acquire_for(2s), "pressure verifier did not reach barrier");
+    };
+    auto h = publish();
+    require(reclaim() == ReclaimProgress::Deferred, "missing initial pressure consultation");
+    barrier("first");
+    require(reclaim() == ReclaimProgress::Deferred && f.program.valid_checkpoint(h),
+            "transient storage error licensed native eviction");
+    handler->abandoned = true; // the provider has recorded exhaustion for this turn
+    pressure.notified();
+    require(reclaim() == ReclaimProgress::Deferred, "reused stale pre-abandonment result");
+    barrier("second");
+    require(reclaim() == ReclaimProgress::Changed && !f.program.valid_checkpoint(h),
+            "bounded pressure abandonment stranded the native victim");
+    handler->abandoned = false;
+    auto replacement = publish();
+    require(reclaim() == ReclaimProgress::Deferred, "abandonment remained latched for another decision");
+    barrier("third");
+    require(reclaim() == ReclaimProgress::Deferred && f.program.valid_checkpoint(replacement),
+            "new consultation inherited prior loss permission");
+}
+
 struct SpaceProgram : Program {
     struct PoolView { std::array<ninfer::ContextPoolUsage,1> pools; };
     PoolView physical_usage() const {
@@ -619,6 +723,8 @@ int main(int argc, char** argv) {
             else if (name == "busy_borrow_yields_to_compute") busy_borrow_yields_to_compute();
             else if (name == "cancelled_pressure_releases_generation") cancelled_pressure_releases_generation();
             else if (name == "publication_deadline_releases_credit") publication_deadline_releases_credit();
+            else if (name == "bounded_pressure_loss") bounded_pressure_loss();
+            else if (name == "rejected_proof_releases_quota_before_retry") rejected_proof_releases_quota_before_retry();
             else throw std::invalid_argument("unknown checkpoint case");
         } else {
             held_prepare_and_drain(); replace_while_retiring(); spare_admission(); stored_lineage_and_restore();

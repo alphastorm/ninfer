@@ -24,7 +24,8 @@ ninfer_add_test(ninfer_durable_engine_test BOUNDED_HOST
           "${PROJECT_SOURCE_DIR}/src/models/common/context/request_ledger.cpp"
   LIBRARIES ninfer_runtime_support)
 foreach(case IN ITEMS stopped_boundary_refuses_commit busy_borrow_yields_to_compute
-                      cancelled_pressure_releases_generation publication_deadline_releases_credit)
+                      cancelled_pressure_releases_generation publication_deadline_releases_credit
+                      bounded_pressure_loss rejected_proof_releases_quota_before_retry)
   set(test ninfer_durable_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_durable_engine_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 15)

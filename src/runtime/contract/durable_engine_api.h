@@ -80,7 +80,9 @@ struct DurablePrepareResult {
     std::unique_ptr<DurableEngineImport> prepared;
 };
 
-enum class PressureCheckpointOutcome : std::uint8_t { Pending, Settled };
+// Abandoned is a terminal pressure-only loss after the provider recorded exhaustion
+// of its retry budget/window and rechecked the same publication. It is never coverage.
+enum class PressureCheckpointOutcome : std::uint8_t { Pending, Settled, Abandoned };
 struct PressureCheckpointVictim {
     std::string_view session_sha256;
     std::string_view checkpoint_tag;

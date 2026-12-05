@@ -798,6 +798,7 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                 const auto reclaimed = reclaim(assessment, restoring, excluded, &*decision.reclaim);
                 if (reclaimed == ReclaimProgress::Transferring) return true;
                 if (reclaimed == ReclaimProgress::Deferred) {
+                    wait_for_checkpoint_retirement();
                     if (!waiting_choice) { waiting_choice = choice; }
                     deferred = true;
                     ++decision.current;
@@ -827,10 +828,11 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                     }
                 }
                 if (!reservation) {
-                    // Resident progress can release/unlock capacity. A root chunk's
-                    // smaller initial allocation is not a reason to discard this source.
+                    // A checkpoint borrow can hide the only useful physical closure,
+                    // even with no resident rows. Retirement starts a new admission scan.
                     if (reservation.capacity_possible &&
-                        (!resident_empty() || (!restoring && !paused_.empty()))) {
+                        (!resident_empty() || (!restoring && !paused_.empty()) ||
+                         wait_for_checkpoint_retirement())) {
                         if (!waiting_choice) { waiting_choice = choice; }
                         deferred = true;
                         ++decision.current;
@@ -1013,8 +1015,14 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
         const auto reclaimed = reclaim(result.assessment, false, {}, &decision->reclaim);
         if (reclaimed == ReclaimProgress::Transferring) return ResidentReservation::Pending;
         if (reclaimed == ReclaimProgress::Deferred)
-            return non_owner ? ResidentReservation::Unavailable : ResidentReservation::Pending;
+            return wait_for_checkpoint_retirement() || non_owner ? ResidentReservation::Unavailable
+                                                                 : ResidentReservation::Pending;
         if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry) continue;
+        // Reclaim has tried the eligible closures. Before turning a legal growth
+        // deficit into preemption or a fatal isolated grant, let the borrow retire;
+        // other runnable units and fresh candidates can still use spare capacity.
+        if (!result.assessment.impossible() && wait_for_checkpoint_retirement())
+            return ResidentReservation::Unavailable;
         // Only the turn owner may preempt residents or revoke paused snapshots under pressure.
         if (non_owner) {
             decision.reset();

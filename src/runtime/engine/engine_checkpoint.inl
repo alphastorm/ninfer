@@ -136,9 +136,8 @@ void CheckpointEngineAccess::settle_response(Engine& engine, std::string_view di
                 std::lock_guard lock(core.queue_mutex_);
                 for (const auto& r : core.pending_) abandon(r);
             }
-            core.resources_.resolve_candidate(digest, std::move(candidate), stored);
+            core.resolve_checkpoint_response(digest, std::move(candidate), stored);
             settled = true;
-            core.checkpoint_wake();
         })) {
             // Only the HTTP caller may wait for a same-session pointer replacement.
             // Drop the latch before enqueuing the next command.

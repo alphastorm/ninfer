@@ -341,6 +341,11 @@ public:
     }
 
     CheckpointSessions sessions_;
+    // Worker-side settlement; the caller holds this session's publication latch.
+    void resolve_checkpoint_response(std::string_view digest, std::string tag, bool stored) {
+        resources_.resolve_candidate(digest, std::move(tag), stored);
+        checkpoint_wake();
+    }
     DurableReason checkpoint_refusal() {
         std::lock_guard lock(queue_mutex_);
         return stopping_ || failed_ ? DurableReason::Cancelled : DurableReason::TransactionBusy;
@@ -374,6 +379,11 @@ public:
 
 private:
     friend class CheckpointEngineAccess;
+    bool wait_for_checkpoint_retirement() noexcept {
+        if (durable_borrows_.empty()) return false;
+        resources_.waiting_for_checkpoint = true;
+        return true;
+    }
     bool checkpoint_boundary() {
         // A queued but not started maintenance task is not an admitted producer.
         return checkpoint_mailbox_.boundary(queue_mutex_, [&] { return stopping_ || failed_; }, [&] {

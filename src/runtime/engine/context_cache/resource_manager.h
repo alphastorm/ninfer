@@ -497,13 +497,20 @@ public:
         }
         std::vector<Handle> retired;
         if (choice.take_over && selected && owner) {
-            const auto frontier = session.checkpoint_metadata(*selected).frontier;
+            const auto source = session.checkpoint_metadata(*selected);
+            // A newer publication can supersede the RAM name before the old writer
+            // returns. A fork may run now, but its cancellation must not release the
+            // borrowed owner's last native handle (including an uncarried point).
             for (const auto& point : owner->points) {
-                if (point.handle == *selected || !session.valid_checkpoint(point.handle)) {
-                    continue;
+                if (!session.valid_checkpoint(point.handle)) continue;
+                const auto summary =
+                    point.handle == *selected ? source : session.checkpoint_metadata(point.handle);
+                if (summary.leased) {
+                    choice.take_over = false;
+                    retired.clear();
+                    break;
                 }
-                const auto summary = session.checkpoint_metadata(point.handle);
-                if (summary.frontier > frontier && !summary.leased &&
+                if (summary.frontier > source.frontier &&
                     consumable(point.handle, owner->token, request, revocation)) {
                     retired.push_back(point.handle);
                 }
@@ -1359,7 +1366,9 @@ public:
                                                                           : nullptr};
         ReclaimSelection<ResourceManager> selection(*this, session, current, cursor, evaluation,
                                                     *plans.inventory, plans.releases, admissions);
-        while (!session.assess(current.demand, selection.released()).feasible()) {
+        for (;;) {
+            const auto projected = session.assess(current.demand, selection.released());
+            if (projected.feasible()) break;
             const auto next_release = selection.best();
             if (!actions.empty() &&
                 (!next_release || !less_rank(next_release->rank, actions.front().rank))) {
@@ -1439,7 +1448,8 @@ public:
                 return started == ContextStart::Deferred ? ReclaimProgress::Deferred
                                                          : ReclaimProgress::Retry;
             }
-            if (!next_release) return ReclaimProgress::Blocked;
+            if (!next_release)
+                return projected.waiting() ? ReclaimProgress::Deferred : ReclaimProgress::Blocked;
             selection.commit(*next_release);
         }
         auto permission = permit(selection.handles());
