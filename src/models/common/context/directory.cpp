@@ -134,15 +134,18 @@ MetadataDemand metadata_demand(const ContextDemand& demand, std::size_t pools) {
 }
 
 std::uint32_t page_parts(const HistoryDemand& demand, const PageDirectory& pages) {
+    const auto memory = std::any_of(demand.records.begin(), demand.records.end(), [](const auto& record) {
+        return record.count && record.memory == ContextMemory::Device;
+    }) ? ContextMemory::Device : ContextMemory::Host;
     std::size_t count = 0;
     for (const auto& part : pages.layout().parts)
         count += std::any_of(demand.records.begin(), demand.records.end(), [&](const auto& record) {
-            return record.memory == ContextMemory::Device && record.count &&
+            return record.memory == memory && record.count &&
                    (record.ranks.empty() || std::find(record.ranks.begin(), record.ranks.end(),
                                                       part.rank) != record.ranks.end());
         });
     if (demand.logical_pages && !count)
-        throw std::invalid_argument("logical KV demand has no Device parts");
+        throw std::invalid_argument("logical KV demand has no physical parts");
     return static_cast<std::uint32_t>(count);
 }
 

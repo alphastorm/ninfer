@@ -510,7 +510,8 @@ const PageDirectory::Part& PageDirectory::part(const Page& page, std::uint32_t r
     return *found;
 }
 
-PageId PageDirectory::create(RecordReservation& reservation, std::span<const std::uint32_t> ranks) {
+PageId PageDirectory::create(RecordReservation& reservation, std::span<const std::uint32_t> ranks,
+                             ContextMemory memory) {
     if (next_generation_ == UINT32_MAX)
         throw std::overflow_error("Logical KV page generation exhausted");
     if (ranks.empty()) ranks = reservation.ranks();
@@ -538,12 +539,15 @@ PageId PageDirectory::create(RecordReservation& reservation, std::span<const std
                 const auto specification = std::find_if(
                     layout().parts.begin(), layout().parts.end(),
                     [rank](const RecordPartSpec& candidate) { return candidate.rank == rank; });
-                if (record.domain().memory != ContextMemory::Device ||
+                if (record.domain().memory != memory ||
                     record.binding().bytes != specification->record.bytes)
                     throw std::invalid_argument(
                         "KV materialization received a different record layout");
                 domains_->classify(record, layout_id_);
-                page.parts.push_back({rank, allocation_pages_->emplace(record, handle)});
+                Part local{.rank = rank};
+                (memory == ContextMemory::Host ? local.host : local.device) =
+                    allocation_pages_->emplace(record, handle);
+                page.parts.push_back(local);
             } catch (...) {
                 if (record.valid()) reservation.restore(std::move(record));
                 throw;
@@ -551,7 +555,7 @@ PageId PageDirectory::create(RecordReservation& reservation, std::span<const std
         }
     } catch (...) {
         for (auto& local : page.parts)
-            reservation.restore(allocation_pages_->extract(local.device));
+            reservation.restore(allocation_pages_->extract(local.device ? local.device : local.host));
         page.parts.clear();
         reservation.restore_metadata(*this, index);
         throw;
@@ -564,6 +568,23 @@ PageId PageDirectory::create(RecordReservation& reservation, std::span<const std
     page.references = 1;
     if (++page.content_epoch == 0) ++page.content_epoch;
     return handle;
+}
+
+PageId PageDirectory::reserve_host_initialization(RecordReservation& reserved, std::uint32_t columns) {
+    if (!columns || columns > kPagedKVPageSize)
+        throw std::invalid_argument("invalid Host page coverage");
+    auto id = create(reserved, {}, ContextMemory::Host);
+    require(id).committed_columns = columns;
+    return id;
+}
+
+void PageDirectory::complete_host_initialization(PageId id) {
+    auto& page = require(id);
+    for (const auto& part : page.parts)
+        if (!part.host || part.device || part.host->columns || part.host->readers)
+            throw std::logic_error("not an unpublished Host page");
+    for (auto& part : page.parts) part.host->columns = page.committed_columns;
+    refresh_usage(page);
 }
 
 void PageDirectory::materialize(RecordReservation& reservation, std::span<PageId> destinations,

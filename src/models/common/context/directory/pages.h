@@ -215,6 +215,10 @@ public:
                                                             std::uint32_t committed_columns,
                                                             std::span<const std::uint32_t> ranks);
     void publish_transfer_destination(PageId) noexcept;
+    // Caller owns one reference. Logical coverage permits building private histories, but
+    // the physical replica covers no columns until the verified fill is complete.
+    [[nodiscard]] PageId reserve_host_initialization(RecordReservation&, std::uint32_t columns);
+    void complete_host_initialization(PageId);
     void abort_transfer_destination(PageId, RecordReservation&) noexcept;
 
     [[nodiscard]] bool valid(PageId) const noexcept;
@@ -368,7 +372,8 @@ private:
     [[nodiscard]] const Page& require(PageId) const;
     [[nodiscard]] static Part& part(Page&, std::uint32_t rank);
     [[nodiscard]] static const Part& part(const Page&, std::uint32_t rank);
-    [[nodiscard]] PageId create(RecordReservation&, std::span<const std::uint32_t> ranks);
+    [[nodiscard]] PageId create(RecordReservation&, std::span<const std::uint32_t> ranks,
+                                ContextMemory = ContextMemory::Device);
     void release_descriptor(PageId, RecordReservation* reservation = nullptr) noexcept;
     void retire_unowned(PageId) noexcept;
     static void refresh_usage(Page&) noexcept;

@@ -57,6 +57,11 @@ add_library(ninfer_model_control STATIC
   common/context/directory/state.cpp
   common/context/directory/pages.cpp
   common/context/directory/history.cpp
+  common/context/durable_codec.cpp
+  common/context/durable_identity.cpp
+  common/context/durable_stream.cpp
+  common/context/durable_export.cpp
+  common/context/durable_import.cpp
   common/context/prefix.cpp
   common/context/request_ledger.cpp
   common/context/work.cpp
@@ -68,7 +73,7 @@ add_library(ninfer_model_control STATIC
 ninfer_internal_includes(ninfer_model_control)
 target_link_libraries(ninfer_model_control
   PUBLIC ninfer_model_loading ninfer_runtime_support
-  PRIVATE ninfer_media_decode ninfer_jinja ninfer_grammar ninfer_xgrammar)
+  PRIVATE ninfer_media_decode ninfer_jinja ninfer_grammar ninfer_xgrammar ninfer_sha256 ninfer::json)
 target_include_directories(ninfer_model_control PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp)
 target_include_directories(ninfer_model_control SYSTEM PRIVATE
