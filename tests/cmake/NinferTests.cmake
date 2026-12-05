@@ -4,8 +4,10 @@ add_custom_target(ninfer_host_tests)
 
 # Opt in only tests that exercise a contract without a GPU and whose build does
 # not require compiling all GPU operators. Keep build and CTest selection paired.
-function(ninfer_bounded_host_test name executable)
-  add_dependencies(ninfer_host_tests ${executable})
+function(ninfer_bounded_host_test name)
+  if(ARGN)
+    add_dependencies(ninfer_host_tests ${ARGN})
+  endif()
   set_property(TEST ${name} APPEND PROPERTY LABELS host-bounded)
 endfunction()
 

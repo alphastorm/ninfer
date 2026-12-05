@@ -1,0 +1,250 @@
+name: Publish NInfer runtime image
+run-name: Publish NInfer runtime image / ${{ inputs.release_tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Exact NInfer source commit bound by the release binaries
+        required: true
+        type: string
+      release_tag:
+        description: Existing GitHub prerelease containing the binary archive
+        required: true
+        type: string
+      runtime_release_tag:
+        description: Exact new GitHub prerelease tag for the image receipt
+        required: true
+        type: string
+      binary_asset:
+        description: Exact binary archive asset name
+        required: true
+        type: string
+      binary_sha256:
+        description: Expected binary archive SHA-256
+        required: true
+        type: string
+      base_image:
+        description: Immutable image_reference from a publish-runtime-base.yml prerelease receipt
+        required: true
+        type: string
+      runtime_base_receipt_release:
+        description: Published runtime-base-<sha8>-<yyyymmdd> prerelease containing ninfer-runtime-base.json
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: ninfer-runtime-image-${{ inputs.runtime_release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify binary release and publish runtime image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      RUNTIME_RELEASE_TAG: ${{ inputs.runtime_release_tag }}
+      # The product supplies exact tags; enforce only a version and a safe suffix.
+      COMPONENT_TAG_PATTERN: '^(v[0-9]+\.[0-9]+\.[0-9]+)-[A-Za-z0-9][A-Za-z0-9._-]*$'
+      BINARY_ASSET: ${{ inputs.binary_asset }}
+      BINARY_SHA256: ${{ inputs.binary_sha256 }}
+      IMAGE_REPOSITORY: ghcr.io/alphastorm/ninfer-runtime
+      BASE_IMAGE: ${{ inputs.base_image }}
+      RUNTIME_BASE_RECEIPT_RELEASE: ${{ inputs.runtime_base_receipt_release }}
+    steps:
+      - name: Check out complete public source history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up isolated Docker Buildx builder
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Validate immutable publication inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == "alphastorm/ninfer" ]]
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
+          [[ "$BINARY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$BASE_IMAGE" =~ ^ghcr\.io/alphastorm/ninfer@sha256:[0-9a-f]{64}$ ]]
+          [[ "$RUNTIME_BASE_RECEIPT_RELEASE" =~ ^runtime-base-[0-9a-f]{8}-[0-9]{8}$ ]]
+          printf 'BASE_IMAGE_DIGEST=%s\n' "${BASE_IMAGE##*@}" >> "$GITHUB_ENV"
+          [[ "$RELEASE_TAG" =~ $COMPONENT_TAG_PATTERN ]]
+          release_version="${BASH_REMATCH[1]}"
+          [[ "$RUNTIME_RELEASE_TAG" =~ $COMPONENT_TAG_PATTERN ]]
+          [[ "${BASH_REMATCH[1]}" == "$release_version" ]]
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          git check-ref-format "refs/tags/$RUNTIME_RELEASE_TAG"
+          [[ "$RUNTIME_RELEASE_TAG" != "$RELEASE_TAG" ]]
+          [[ "$BINARY_ASSET" =~ ^ninfer-[A-Za-z0-9][A-Za-z0-9._-]*-linux-x86_64-cuda13\.1\.tar\.gz$ ]]
+          if git show-ref --verify --quiet "refs/tags/$RUNTIME_RELEASE_TAG"; then
+            echo "runtime receipt tag already exists" >&2
+            exit 1
+          fi
+          git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          tag_commit="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          [[ "$tag_commit" == "$SOURCE_COMMIT" ]]
+          [[ "$(gh release view "$RELEASE_TAG" --json tagName --jq .tagName)" == "$RELEASE_TAG" ]]
+          [[ "$(gh release view "$RELEASE_TAG" --json isPrerelease --jq .isPrerelease)" == "true" ]]
+          [[ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" == "false" ]]
+          printf 'RELEASE_VERSION=%s\n' "$release_version" >> "$GITHUB_ENV"
+
+      - name: Bind runtime base to its published receipt and source history
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_json="$(gh release view "$RUNTIME_BASE_RECEIPT_RELEASE" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isPrerelease,isDraft,targetCommitish,assets)"
+          [[ "$(jq -r .tagName <<<"$release_json")" == "$RUNTIME_BASE_RECEIPT_RELEASE" ]]
+          [[ "$(jq -r .isPrerelease <<<"$release_json")" == "true" ]]
+          [[ "$(jq -r .isDraft <<<"$release_json")" == "false" ]]
+          root="$RUNNER_TEMP/ninfer-runtime-base-receipt"
+          mkdir -p "$root"
+          gh release download "$RUNTIME_BASE_RECEIPT_RELEASE" --repo "$GITHUB_REPOSITORY" \
+            --pattern ninfer-runtime-base.json --dir "$root"
+          receipt="$root/ninfer-runtime-base.json"
+          jq -e --arg base_image "$BASE_IMAGE" --arg release "$RUNTIME_BASE_RECEIPT_RELEASE" '
+            .artifact_type == "ninfer_runtime_base_publication_receipt"
+            and .schema_version == 1
+            and .runtime_base_release_tag == $release
+            and .image_reference == $base_image
+            and .platform == "linux/amd64"
+            and .build_target == "runtime-base"
+          ' "$receipt" >/dev/null
+          base_source_commit="$(jq -er '.source_commit | select(test("^[0-9a-f]{40}$"))' "$receipt")"
+          [[ "$RUNTIME_BASE_RECEIPT_RELEASE" == "runtime-base-${base_source_commit:0:8}-"* ]]
+          [[ "$(jq -r .targetCommitish <<<"$release_json")" == "$base_source_commit" ]]
+          git merge-base --is-ancestor "$base_source_commit" HEAD
+          receipt_sha256="$(sha256sum "$receipt" | cut -d' ' -f1)"
+          [[ "$(jq -er '.assets[] | select(.name == "ninfer-runtime-base.json") | .digest' <<<"$release_json")" == "sha256:$receipt_sha256" ]]
+          printf 'RUNTIME_BASE_SOURCE_COMMIT=%s\n' "$base_source_commit" >> "$GITHUB_ENV"
+          printf 'RUNTIME_BASE_RECEIPT_SHA256=%s\n' "$receipt_sha256" >> "$GITHUB_ENV"
+
+      - name: Download and verify binary release
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/ninfer-runtime"
+          mkdir -p "$root/download" "$root/context"
+          gh release download "$RELEASE_TAG" --pattern "$BINARY_ASSET" --dir "$root/download"
+          archive="$root/download/$BINARY_ASSET"
+          printf '%s  %s\n' "$BINARY_SHA256" "$archive" | sha256sum -c -
+          python3 tools/release/runtime_archive.py "$archive" "$root/context" \
+            --source-commit "$SOURCE_COMMIT" --release-version "$RELEASE_VERSION"
+          printf 'PAYLOAD_ROOT=%s\n' "${BINARY_ASSET%.tar.gz}" >> "$GITHUB_ENV"
+          printf 'RUNTIME_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+
+      - name: Build and push untagged digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNTIME_ROOT/context/Dockerfile" <<EOF
+          FROM $BASE_IMAGE
+          COPY $PAYLOAD_ROOT/bin/ /usr/local/bin/
+          COPY $PAYLOAD_ROOT/lib/ /usr/local/lib/
+          RUN ldconfig
+          WORKDIR /workspace
+          EXPOSE 8080
+          STOPSIGNAL SIGTERM
+          CMD ["ninfer-serve", "--help"]
+          EOF
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/alphastorm/ninfer" \
+            --label "org.opencontainers.image.revision=$SOURCE_COMMIT" \
+            --label "org.opencontainers.image.version=$RELEASE_TAG" \
+            --label "org.opencontainers.image.base.digest=$BASE_IMAGE_DIGEST" \
+            --provenance=mode=max \
+            --sbom=true \
+            --metadata-file "$RUNTIME_ROOT/build-metadata.json" \
+            --output "type=image,name=$IMAGE_REPOSITORY,push-by-digest=true,name-canonical=true,push=true" \
+            "$RUNTIME_ROOT/context"
+          digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNTIME_ROOT/build-metadata.json")"
+          docker buildx imagetools inspect "$IMAGE_REPOSITORY@$digest" >/dev/null
+          printf 'IMAGE_DIGEST=%s\n' "$digest" >> "$GITHUB_ENV"
+
+      - name: Create secret-free digest receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNTIME_ROOT/ninfer-runtime-image-$RELEASE_TAG.json"
+          jq -n \
+            --arg source_commit "$SOURCE_COMMIT" \
+            --arg release_tag "$RELEASE_TAG" \
+            --arg runtime_release_tag "$RUNTIME_RELEASE_TAG" \
+            --arg binary_asset "$BINARY_ASSET" \
+            --arg binary_sha256 "$BINARY_SHA256" \
+            --arg base_image "$BASE_IMAGE" \
+            --arg base_image_digest "$BASE_IMAGE_DIGEST" \
+            --arg runtime_base_receipt_release "$RUNTIME_BASE_RECEIPT_RELEASE" \
+            --arg runtime_base_source_commit "$RUNTIME_BASE_SOURCE_COMMIT" \
+            --arg runtime_base_receipt_sha256 "$RUNTIME_BASE_RECEIPT_SHA256" \
+            --arg image_reference "$IMAGE_REPOSITORY@$IMAGE_DIGEST" \
+            --arg image_digest "$IMAGE_DIGEST" \
+            --arg workflow_url "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{
+              artifact_type: "ninfer_runtime_image_publication_receipt",
+              schema_version: 4,
+              source_commit: $source_commit,
+              release_tag: $release_tag,
+              runtime_release_tag: $runtime_release_tag,
+              binary_asset: $binary_asset,
+              binary_sha256: $binary_sha256,
+              base_image: $base_image,
+              base_image_digest: $base_image_digest,
+              runtime_base_receipt_release: $runtime_base_receipt_release,
+              runtime_base_source_commit: $runtime_base_source_commit,
+              runtime_base_receipt_sha256: $runtime_base_receipt_sha256,
+              image_reference: $image_reference,
+              image_digest: $image_digest,
+              workflow_url: $workflow_url,
+              secret_free: true
+            }' > "$receipt"
+
+      - name: Upload publication receipt
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: ninfer-runtime-image-${{ inputs.release_tag }}
+          path: ${{ runner.temp }}/ninfer-runtime/ninfer-runtime-image-${{ inputs.release_tag }}.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish immutable runtime attestation prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNTIME_ROOT/ninfer-runtime-image-$RELEASE_TAG.json"
+          gh release create "$RUNTIME_RELEASE_TAG" "$receipt" \
+            --target "$SOURCE_COMMIT" \
+            --draft \
+            --prerelease \
+            --title "NInfer $RELEASE_VERSION RTX 5090 runtime" \
+            --notes "Digest-addressed linux/amd64 CUDA 13.1 runtime image built from $RELEASE_TAG. No mutable consumer tag is published; use image_reference from the receipt."
+          release_json="$(gh release view "$RUNTIME_RELEASE_TAG" --json isDraft,isPrerelease,targetCommitish,assets)"
+          [[ "$(jq -r .isDraft <<<"$release_json")" == "true" ]]
+          [[ "$(jq -r .isPrerelease <<<"$release_json")" == "true" ]]
+          [[ "$(jq -r .targetCommitish <<<"$release_json")" == "$SOURCE_COMMIT" ]]
+          receipt_sha256="$(sha256sum "$receipt" | cut -d' ' -f1)"
+          asset_digest="$(jq -er --arg name "$(basename "$receipt")" '.assets[] | select(.name == $name) | .digest' <<<"$release_json")"
+          [[ "$asset_digest" == "sha256:$receipt_sha256" ]]
+          {
+            echo '## NInfer runtime image'
+            echo
+            echo "- Source: \`$SOURCE_COMMIT\`"
+            echo "- Image: \`$IMAGE_REPOSITORY@$IMAGE_DIGEST\`"
+            echo "- Binary release: \`$RELEASE_TAG\`"
+            echo "- Runtime base receipt: \`$RUNTIME_BASE_RECEIPT_RELEASE\` (source \`$RUNTIME_BASE_SOURCE_COMMIT\`)"
+            echo "- Runtime release: \`$RUNTIME_RELEASE_TAG\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          gh release edit "$RUNTIME_RELEASE_TAG" --draft=false --prerelease --latest=false
