@@ -355,18 +355,19 @@ void pinned_pressure_requires_exact_generation() {
     Authority owner;
     owner.live.emplace(session, snapshot());
     PressureObserver observer;
+    std::counting_semaphore<> refused{0};
     auto service = std::make_shared<sv::SessionCheckpointService>(
-        store, observer.bind(owner), sv::SessionCheckpointServiceOptions{.principal_scope = principal}, [](const Json&) {});
+        store, observer.bind(owner), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
+        [&](const Json& value) { if (value.at("reason") == "quota") refused.release(); });
     PressureEndpoint endpoint(service);
     check(endpoint.pending(), "pending save authorized native release");
-    observer.await(*service, rt::PressureCheckpointOutcome::Settled, Reason::Quota);
+    check(refused.try_acquire_for(std::chrono::seconds(2)), "restore pin did not obstruct quota");
     endpoint.pressure.notified();
     check(endpoint.pending(), "quota authorized native release");
     endpoint.verify(observer);
     check(endpoint.pending(), "unrelated restore pin licensed loss of the only native endpoint");
 
     other_reader.reset();
-    service->response_stored(session, "resp-a", 65);
     observer.await_saved(*service);
     check(save(store, snapshot(session, "resp-b")).committed(), "replace cached coverage with a different tag");
     endpoint.pressure.notified();
@@ -378,6 +379,43 @@ void pinned_pressure_requires_exact_generation() {
     check(endpoint.pending(), "matching generation was not checked off-worker");
     endpoint.verify(observer);
     endpoint.expect_release();
+}
+
+void explicit_save_supersedes_pressure_refusal() {
+    Temp temp;
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    PressureObserver observer;
+    auto b = observer.bind(owner);
+    b.export_session = [original = std::move(b.export_session)](auto session, auto tag, auto& writer,
+                                                                const auto& limits, auto intent) {
+        if (intent == rt::DurableSaveIntent::Automatic) return rt::DurableExportResult{.reason = Reason::Quota};
+        return original(session, tag, writer, limits, intent);
+    };
+    std::function<void()> after_publish;
+    b.publish_export = [&, original = std::move(b.publish_export)](auto session, auto tag, auto epoch, const auto& replace) {
+        const auto result = original(session, tag, epoch, replace);
+        if (result.state == State::Exported) after_publish();
+        return result;
+    };
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        store, std::move(b), sv::SessionCheckpointServiceOptions{.principal_scope = principal}, [](const Json&) {});
+    PressureEndpoint endpoint(service);
+    observer.await(*service, rt::PressureCheckpointOutcome::Settled, Reason::Quota);
+    check(endpoint.pending(), "missing initial pressure consultation");
+    endpoint.verify(observer);
+    check(endpoint.reclaim() == rt::ReclaimProgress::Protected && !endpoint.native.cache.waiting_for_checkpoint &&
+          endpoint.native.program.valid_checkpoint(endpoint.point), "terminal refusal parked or evicted the resident");
+    after_publish = [&] {
+        // The pointer is durable, but save() has not updated the cached refusal yet.
+        endpoint.pressure.notified();
+        check(endpoint.pending(), "unverified explicit save licensed release");
+        endpoint.verify(observer);
+        endpoint.expect_release();
+    };
+    check(service->save(session).at("committed") == true, "explicit publication failed to settle the victim");
+    observer.await_saved(*service);
 }
 
 void receipted_pressure_and_stop(bool stop) {
@@ -650,6 +688,7 @@ int main(int argc, char** argv) {
         if (argc == 2) {
             const std::string_view name = argv[1];
             if (name == "pinned_quota") pinned_pressure_requires_exact_generation();
+            else if (name == "explicit_coverage") explicit_save_supersedes_pressure_refusal();
             else if (name == "abandoned") receipted_pressure_and_stop(false);
             else if (name == "stop") receipted_pressure_and_stop(true);
             else if (name == "busy_promotion") exhausted_automatic_save_recovers_under_pressure();

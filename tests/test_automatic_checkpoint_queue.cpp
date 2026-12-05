@@ -17,7 +17,7 @@ class Scenario {
 public:
     using Save = std::function<AutomaticCheckpointResult(std::string_view, unsigned)>;
     explicit Scenario(Save save, bool block_loss = false)
-        : block_loss_(block_loss), queue(
+        : block_loss_(block_loss), queue(signal_,
             [&, save = std::move(save)](auto session, auto tag) {
                 unsigned ordinal;
                 {
@@ -89,6 +89,7 @@ private:
     std::vector<PressureAbandonment> losses_;
     unsigned fences_ = 0, wakeups = 0;
     bool block_loss_;
+    CheckpointQueueSignal signal_;
 
 public:
     AutomaticCheckpointQueue queue;
@@ -98,26 +99,32 @@ void retry_sources() {
     Scenario scenario([](auto key, unsigned attempt) {
         if (attempt > 1) return AutomaticCheckpointResult{"tag", Reason::None};
         if (key == "disk") return AutomaticCheckpointResult{"tag", Reason::IoUnavailable};
-        if (key == "engine") return AutomaticCheckpointResult{"tag", Reason::Capacity};
+        if (key == "quota") return AutomaticCheckpointResult{"tag", Reason::Quota};
+        if (key.starts_with("capacity")) return AutomaticCheckpointResult{"tag", Reason::Capacity};
         return AutomaticCheckpointResult{"tag", Reason::TransactionBusy, true};
     });
     (void)scenario.ask("disk");
-    (void)scenario.ask("engine");
+    (void)scenario.ask("quota");
+    (void)scenario.ask("capacity-disk");
     (void)scenario.ask("http");
     scenario.fence();
     for (unsigned i = 0; i != 3; ++i) scenario.queue.progress_changed();
     scenario.fence();
-    check(scenario.calls("disk") == 1 && scenario.calls("engine") == 1 && scenario.calls("http") == 1,
+    check(scenario.calls("disk") == 1 && scenario.calls("quota") == 1 &&
+          scenario.calls("capacity-disk") == 1 && scenario.calls("http") == 1,
           "wake without progress rearmed a refusal");
     ++scenario.storage;
     scenario.advance(0);
     scenario.fence();
-    check(scenario.calls("disk") == 2 && scenario.calls("engine") == 1 && scenario.calls("http") == 1,
-          "successful disk progress rearmed a non-I/O cause");
+    check(scenario.calls("disk") == 2 && scenario.ask("quota").reason == Reason::None &&
+          scenario.ask("quota").outcome == Outcome::Settled && scenario.calls("capacity-disk") == 2 &&
+          scenario.calls("http") == 1, "storage progress did not rearm the storage refusals");
+    (void)scenario.ask("capacity-engine");
+    scenario.fence();
     ++scenario.engine;
     scenario.advance(0);
     scenario.fence();
-    check(scenario.calls("engine") == 2 && scenario.calls("http") == 1,
+    check(scenario.calls("capacity-engine") == 2 && scenario.calls("http") == 1,
           "admission progress rearmed an HTTP publication wait");
     scenario.advance(20'000);
     scenario.fence();

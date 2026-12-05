@@ -586,8 +586,8 @@ void bounded_pressure_loss() {
     auto h = publish();
     require(reclaim() == ReclaimProgress::Deferred, "missing initial pressure consultation");
     barrier("first");
-    require(reclaim() == ReclaimProgress::Deferred && f.program.valid_checkpoint(h),
-            "transient storage error licensed native eviction");
+    require(reclaim() == ReclaimProgress::Protected && f.program.valid_checkpoint(h),
+            "settled refusal without a save producer deferred forever or licensed native eviction");
     handler->abandoned = true; // the provider has recorded exhaustion for this turn
     pressure.notified();
     require(reclaim() == ReclaimProgress::Deferred, "reused stale pre-abandonment result");
@@ -598,7 +598,7 @@ void bounded_pressure_loss() {
     auto replacement = publish();
     require(reclaim() == ReclaimProgress::Deferred, "abandonment remained latched for another decision");
     barrier("third");
-    require(reclaim() == ReclaimProgress::Deferred && f.program.valid_checkpoint(replacement),
+    require(reclaim() == ReclaimProgress::Protected && f.program.valid_checkpoint(replacement),
             "new consultation inherited prior loss permission");
 }
 

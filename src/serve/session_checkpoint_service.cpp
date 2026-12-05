@@ -91,6 +91,7 @@ SessionCheckpointService::SessionCheckpointService(SessionCheckpointStore store,
     : store_(std::move(store)), bindings_(require_bindings(std::move(bindings))), options_(std::move(options)),
       emit_(std::move(emit)),
       automatic_(
+          store_.queue_signal(),
           [this](auto session, auto tag) { return automatic_save(session, tag); },
           [this] { return CheckpointSaveProgress{bindings_.engine_progress(), publication_.load(), storage_.load()}; },
           [this] { bindings_.notify_engine(); },
@@ -263,7 +264,10 @@ Json SessionCheckpointService::save_receipt(const Save& outcome) const {
 Json SessionCheckpointService::save(std::string_view session) {
     auto saved = automatic_.stopping() ? Save{.result = {.reason = Reason::Cancelled}}
                                        : save_session(session, {}, Intent::Explicit, false);
-    if (saved.result.committed()) storage_changed();
+    if (saved.result.committed()) {
+        automatic_.published(session, saved.tag);
+        storage_changed();
+    }
     auto value = save_receipt(saved);
     receipt(value);
     return value;
@@ -396,7 +400,8 @@ AutomaticCheckpointResult SessionCheckpointService::automatic_save(
         : saved.result.reason;
     if (saved.tag.empty() && expected) saved.tag = *expected;
     return {std::move(saved.tag), reason, false,
-            reason == Reason::Capacity && saved.result.reclaim.host_shortage == runtime::DurableHostShortage::Busy};
+            reason == Reason::Capacity && saved.result.reclaim.host_shortage == runtime::DurableHostShortage::Busy,
+            saved.result.pinned_quota};
 }
 
 void SessionCheckpointService::save_before_eviction(std::span<runtime::PressureCheckpointVictim> victims) noexcept {

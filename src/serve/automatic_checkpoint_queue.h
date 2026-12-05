@@ -39,6 +39,7 @@ struct AutomaticCheckpointResult {
     runtime::DurableReason reason = runtime::DurableReason::IoUnavailable;
     bool awaiting_publication = false;
     bool pinned_capacity = false;
+    bool pinned_quota = false;
 };
 
 // One bounded asynchronous coordinator. The worker consults only in-memory answers;
@@ -53,7 +54,7 @@ public:
     using Progress = std::function<CheckpointSaveProgress()>;
     using Abandoned = std::function<void(const PressureAbandonment&)>;
 
-    AutomaticCheckpointQueue(Save, Progress, std::function<void()> notify_engine, Abandoned,
+    AutomaticCheckpointQueue(CheckpointQueueSignal&, Save, Progress, std::function<void()> notify_engine, Abandoned,
                              Now now = Clock::now);
     ~AutomaticCheckpointQueue() override;
     [[nodiscard]] bool stopping() const noexcept { return stopping_.load(); }
@@ -61,13 +62,14 @@ public:
     void completed_turn(std::string_view session, std::string_view tag, bool worthwhile) noexcept;
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;
     void invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
+    void published(std::string_view session, std::string_view tag) noexcept;
     // Wake only. Callers publish the actual progress counter before invoking this method.
     void progress_changed() noexcept;
     void request_stop() noexcept;
     void drain() noexcept;
 
 private:
-    enum class Phase { Ready, Running, Deferred, Exhausted, RecordLoss, Settled };
+    enum class Phase { Ready, Running, Deferred, PinBlocked, Exhausted, RecordLoss, Settled };
     struct Entry {
         std::string tag;
         std::uint64_t revision = 0;
@@ -81,6 +83,7 @@ private:
         bool abandoned = false;
         CheckpointProgressSource progress = CheckpointProgressSource::None;
         CheckpointSaveProgress observed;
+        std::uint64_t observed_releases = 0;
         Clock::time_point refused_at{};
         Clock::time_point pressed_at{};
         std::optional<Clock::time_point> window_from;
@@ -100,8 +103,7 @@ private:
     std::function<void()> notify_engine_;
     Abandoned abandoned_;
     Now now_;
-    std::mutex mutex_;
-    std::condition_variable changed_;
+    CheckpointQueueSignal& signal_;
     std::unordered_map<std::string, Entry, DigestHash, std::equal_to<>> entries_;
     std::uint64_t next_revision_ = 1;
     std::uint64_t abandoned_total_ = 0;

@@ -215,8 +215,12 @@ Proposed method boundaries and worker scheduling are in [the design](QWEN4-DESIG
    turn. Keep pins during release; a missing oracle, replay-only reader, oracle error, obsolete
    proof or `covers()` alone grants no unrelated reclaim. Import requires byte proof for every
    unrelated named victim; it cannot invoke the pressure-abandon exception to fit itself.
-   `Pending` defers; `Settled(non-None)` is the *pressure-only* terminal/absent/abandoned loss,
-   not a restorable checkpoint. Never consume one saved answer while a peer is pending.
+   `Pending` defers. Neither it nor `Settled(non-None)` grants release. On a settled refusal,
+   independently verified exact current coverage can still justify lossless release; without
+   it, protect the endpoint rather than waiting for a save that is no longer pending.
+   Only a receipted `Abandoned(non-None)` authorizes pressure-only loss. Every handler must
+   implement the nonblocking `allows_pressure_loss()` check: the worker checks it at
+   consumption before using any abandonment. The whole closure must settle before any release.
 7. **Bounded space recovery.** Check limits before touching residency. Reserve all Host
    destinations before copying. Try lossless replicas, then only on explicit/final save allow
    proven, inactive, revocable unrelated owners, then ordinarily revocable cache against the
@@ -230,7 +234,8 @@ Proposed method boundaries and worker scheduling are in [the design](QWEN4-DESIG
    outer pressure plan. On exhausted Host deficit/fragmentation, use one immutable Device-staged
    export through the bounded pinned window; return identical index/payloads. Busy pins defer,
    they are not an eviction grant.
-8. Final save freezes the session list, drains the asynchronous coordinator, saves synchronously
+8. Final save latches no-loss **before** enumerating the session list, revoking even unused
+   ready loss grants. It freezes that list, drains the asynchronous coordinator, saves synchronously
    and retries only capacity refusals once **if the first pass actually published a save**.
    Account each session by its final result, including exceptions; an unsaved turn fails Stop
    closed. A refusal may not move `current` or erase a DELETE survivor merely to meet quota.
@@ -355,15 +360,19 @@ retire. Fail usage scans closed; never estimate a missing candidate size as zero
 | `origin_key_unavailable`, `io_unavailable`, `durability_unsupported`, `cancelled` | Preserve generation; propagate the typed cause, never turn transient read failure into corruption. |
 
 Bounded automatic/pressure retries: six retry rearms per completed turn, retry after matching
-actual progress or 1 s from refusal, not every notification. Engine/admission progress for
-`capacity`, Engine/HTTP publication for races/transaction busy, successful storage progress for
-`io_unavailable`. Filesystem `capacity` uses admission progress or fallback, *not* notification
-of external disk reclamation. New completed turn resets budget. Pressure busy (`transaction_busy`
-or `capacity` behind a leased image) has no budget/window, attempts ≥100 ms apart; still-publishing
+actual progress or 1 s from refusal, not every notification. Engine/admission or successful
+storage changes can rearm `capacity`; Engine/HTTP publication rearms races/transaction busy,
+successful storage changes rearm `io_unavailable` and cached `quota`. A quota wait behind
+generation pins has no timer or loss budget: retry on an observed pin release or storage
+change. An explicit native save settles the matching tag, still subject to exact proof.
+External disk reclamation alone has no notification. A new completed turn resets budget.
+Pressure busy (`transaction_busy` or `capacity` behind a leased image) has no budget/window,
+attempts ≥100 ms apart; still-publishing
 HTTP waits only for publication progress. Either resets the persistent window, not spent budget.
 Other retryable pressure refusals use six rearms or 10 s of consecutive persistent refusal.
-Automatic alone has no window; exhaustion waits for the next completed turn. Promote only a
-tagged automatic entry, retaining spent budget; untagged first run remains pending. At the
+Automatic alone has no window; exhaustion waits for a new turn, promotion, or (for capacity)
+a successful storage change. Promotion of a tagged automatic entry retains spent *persistent*
+rearms, not automatic busy rearms; an untagged first run remains pending. At the
 64-entry bound prune settled entries without outstanding work before refusing new work.
 Never synchronously invoke a save on the Engine worker. A completion wakeup cannot count as
 observed progress or arm its own retry.
