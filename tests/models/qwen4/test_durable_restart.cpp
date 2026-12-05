@@ -5,6 +5,7 @@
 #include "runtime/executor/local_executor.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <thread>
 #include <unistd.h>
@@ -16,6 +17,7 @@ namespace q4 = models::qwen4;
 namespace qwen = models::qwen;
 namespace ctx = models::context;
 using Clock = std::chrono::steady_clock;
+constexpr std::uint32_t dflash2_window = 7;
 
 void pump(q4::Session& s, auto&& pending) {
     const auto deadline = Clock::now() + std::chrono::minutes(3);
@@ -92,6 +94,7 @@ Generation generate(q4::Session& s, qwen::PreparedPrompt prompt,
         }
     }
     while (!cut && g.tokens.size() < target) {
+        // Fixed speculation with an explicit remaining budget bypasses the timing model.
         const runtime::RoundBudget budget{target - static_cast<unsigned>(g.tokens.size())};
         reserve(q4::ExecutionUnitKind::Decode, budget.generated_tokens_remaining);
         require(s.start_decode({&seq, 1}, {&budget, 1}).has_value(), "decode submission failed");
@@ -173,6 +176,8 @@ int main(int argc, char** argv) try {
     const auto* path = std::getenv("NINFER_QWEN4_TEST_ARTIFACT");
     if (!path) return 77;
     std::string mode(argv[1]), backend(argv[3]);
+    const bool exporting = mode == "export";
+    const bool importing = mode == "import";
     const fs::path root(argv[2]);
     auto device = std::make_unique<DeviceContext>();
     EngineOptions o;
@@ -187,7 +192,7 @@ int main(int argc, char** argv) try {
     const auto selected_backend = mode == "different-backend" ? (backend == "none" ? "mtp" : "none") : backend;
     o.speculative = {selected_backend == "none" ? SpeculativeBackend::None :
                      selected_backend == "mtp" ? SpeculativeBackend::Mtp : SpeculativeBackend::DFlash2,
-                     selected_backend == "none" ? 0U : selected_backend == "mtp" ? 1U : 7U,
+                     selected_backend == "none" ? 0U : selected_backend == "mtp" ? 1U : dflash2_window,
                      ProposalHead::Full, SpeculativeLengthPolicy::Fixed};
     artifact::Reader reader(path);
     q4::Startup startup(reader, reader, o, device->device());
@@ -214,7 +219,7 @@ int main(int argc, char** argv) try {
     for (const auto& name : cases) {
         const auto dir = root / name;
         std::vector<q4::CheckpointHandle> points;
-        if (mode == "export") {
+        if (exporting) {
             auto original = seed(frontend, name, root, ring);
             if (name == "tool")
                 require(qwen::PreparedPromptAccess::view(original).identity.rewrite_checkpoint.has_value(),
@@ -270,8 +275,10 @@ int main(int argc, char** argv) try {
                        !earlier.pages.empty() && earlier.pages.front() == h.pages.front();
             }), "gate did not capture the shared page and partial QSA block");
         }
-        if (mode == "import") {
-            require(load(dir / "reference.json").at("pid") != ::getpid(), "restore reused export PID");
+        Json reference;
+        if (importing) {
+            reference = load(dir / "reference.json");
+            require(reference.at("pid") != ::getpid(), "restore reused export PID");
             s.validate_checkpoint_import(set, in, limits);
             empty(s);
             if (name == "text") {
@@ -298,11 +305,11 @@ int main(int argc, char** argv) try {
             for (std::size_t i = 0; i < points.size(); ++i)
                 require(s.checkpoint_prefix(points[i]) == staged_prefixes[i],
                         "published exact prefix differs from staged adoption");
-            Writer out;
+            RoundTripWriter out(dir);
             auto lease = s.prepare_checkpoint_export(points, limits, ctx::ContextMemory::Host);
             (void)lease.write(out);
-            require(out.inventory == load(dir / "inventory.json"),
-                    "Host restart changed canonical fields, pages, coverage, identity or metadata");
+            out.require_equal();
+            require(reference.at("samples").size() == points.size(), "continuation point count changed");
         }
         Json samples = Json::array();
         for (std::size_t i = 0; i < points.size(); ++i) {
@@ -310,13 +317,18 @@ int main(int argc, char** argv) try {
             auto g = generate(s, follow(seed(frontend, name, root, ring), set.identities.at(p.identity)),
                               points[i], 5, false, false);
             require(g.reused == p.main_frontier, "continuation replayed instead of binding point");
-            std::string bytes;
-            for (auto t : g.tokens) bytes += startup.definition()->resources().text.tokenizer->decode_token_bytes(t);
-            samples.push_back({g.reused, g.tokens, crypto::sha256_hex(crypto::sha256(std::as_bytes(std::span(bytes))))});
             clean(s, g.points);
+            std::string bytes;
+            for (auto t : g.tokens)
+                bytes += startup.definition()->resources().text.tokenizer->decode_token_bytes(t);
+            Json sample = {g.reused, std::move(g.tokens),
+                           crypto::sha256_hex(crypto::sha256(std::as_bytes(std::span(bytes))))};
+            if (exporting) samples.push_back(std::move(sample));
+            else if (sample != reference.at("samples").at(i))
+                throw std::runtime_error(name + " point " + std::to_string(i) +
+                                         ": restored next IDs or bytes differ from live");
         }
-        if (mode == "export") save(dir / "reference.json", {{"pid", ::getpid()}, {"samples", samples}});
-        else require(samples == load(dir / "reference.json").at("samples"), "next IDs/bytes diverged");
+        if (exporting) save(dir / "reference.json", {{"pid", ::getpid()}, {"samples", std::move(samples)}});
         clean(s, points);
         empty(s);
     }
