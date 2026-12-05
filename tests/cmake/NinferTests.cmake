@@ -1,5 +1,16 @@
 # Test declarations are included from tests/CMakeLists.txt so executable paths and
 # CTest working directories stay under <build-dir>/tests.
+add_custom_target(ninfer_host_tests)
+
+# Opt in only tests that exercise a contract without a GPU and whose build does
+# not require compiling all GPU operators. Keep build and CTest selection paired.
+function(ninfer_bounded_host_test name)
+  if(ARGN)
+    add_dependencies(ninfer_host_tests ${ARGN})
+  endif()
+  set_property(TEST ${name} APPEND PROPERTY LABELS host-bounded)
+endfunction()
+
 function(ninfer_test_includes target)
   ninfer_internal_includes(${target})
   target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/tests)
@@ -15,7 +26,7 @@ function(ninfer_test_interpose target)
 endfunction()
 
 function(ninfer_add_test name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "NEEDS_SOURCE_DIR" "" "SOURCES;LIBRARIES")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "NEEDS_SOURCE_DIR;BOUNDED_HOST" "" "SOURCES;LIBRARIES")
   add_executable(${name} ${arg_SOURCES})
   ninfer_test_includes(${name})
   target_link_libraries(${name} PRIVATE ${arg_LIBRARIES})
@@ -25,6 +36,9 @@ function(ninfer_add_test name)
       NINFER_PYTHON_EXECUTABLE="${Python3_EXECUTABLE}")
   endif()
   add_test(NAME ${name} COMMAND ${name})
+  if(arg_BOUNDED_HOST)
+    ninfer_bounded_host_test(${name} ${name})
+  endif()
 endfunction()
 
 # Apply these to the translation unit containing the oracle, including shared

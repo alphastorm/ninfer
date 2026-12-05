@@ -1,17 +1,17 @@
-ninfer_add_test(ninfer_media_decode_test
+ninfer_add_test(ninfer_media_decode_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_decode.cpp"
   LIBRARIES ninfer_media_decode)
 
-ninfer_add_test(ninfer_prompt_input_test
+ninfer_add_test(ninfer_prompt_input_test BOUNDED_HOST
   NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prompt_input.cpp"
   LIBRARIES ninfer_product_prompt_input)
 
-ninfer_add_test(ninfer_pretty_logging_test
+ninfer_add_test(ninfer_pretty_logging_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_pretty_logging.cpp"
   LIBRARIES ninfer_product_logging)
 
-ninfer_add_test(ninfer_perplexity_evaluation_test
+ninfer_add_test(ninfer_perplexity_evaluation_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_perplexity_evaluation.cpp"
           ${PROJECT_SOURCE_DIR}/apps/perplexity/evaluation.cpp
           ${PROJECT_SOURCE_DIR}/apps/perplexity/options.cpp
@@ -21,7 +21,7 @@ ninfer_add_test(ninfer_perplexity_evaluation_test
 target_include_directories(ninfer_perplexity_evaluation_test PRIVATE
   ${PROJECT_SOURCE_DIR}/apps/perplexity)
 
-ninfer_add_test(ninfer_cli_options_test
+ninfer_add_test(ninfer_cli_options_test BOUNDED_HOST
   NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_cli_options.cpp"
   LIBRARIES ninfer_product_config)

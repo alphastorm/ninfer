@@ -7,9 +7,10 @@ ninfer_add_test(ninfer_sha256_test
 add_executable(ninfer_public_api_test "${CMAKE_CURRENT_LIST_DIR}/../test_public_api.cpp")
 target_include_directories(ninfer_public_api_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME ninfer_public_api_test COMMAND ninfer_public_api_test)
+ninfer_bounded_host_test(ninfer_public_api_test ninfer_public_api_test)
 
 foreach(part IN ITEMS system task_pool)
-  ninfer_add_test(ninfer_cpu_${part}_test
+  ninfer_add_test(ninfer_cpu_${part}_test BOUNDED_HOST
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/../cpu/test_${part}.cpp"
     LIBRARIES ninfer_cpu)
   set_tests_properties(ninfer_cpu_${part}_test PROPERTIES TIMEOUT 30)
@@ -17,12 +18,12 @@ endforeach()
 
 if(NINFER_TARGET STREQUAL "rtx5090")
   foreach(part IN ITEMS x86 executor)
-    ninfer_add_test(ninfer_cpu_${part}_test
+    ninfer_add_test(ninfer_cpu_${part}_test BOUNDED_HOST
       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../cpu/test_${part}.cpp"
       LIBRARIES ninfer_cpu_executor)
     set_tests_properties(ninfer_cpu_${part}_test PROPERTIES TIMEOUT 30)
   endforeach()
-  ninfer_add_test(ninfer_cpu_tensor_test
+  ninfer_add_test(ninfer_cpu_tensor_test BOUNDED_HOST
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/../cpu/test_tensor.cpp"
     LIBRARIES ninfer_core ninfer_cpu_executor)
 endif()
@@ -50,13 +51,13 @@ set_tests_properties(ninfer_device_sync_empty_test PROPERTIES
 ninfer_add_test(ninfer_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decode_graph.cu"
   LIBRARIES ninfer_core)
 
-ninfer_add_test(ninfer_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
+ninfer_add_test(ninfer_tensor_test       BOUNDED_HOST SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
   LIBRARIES ninfer_core)
 
-ninfer_add_test(ninfer_memory_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_memory.cpp"
+ninfer_add_test(ninfer_memory_test BOUNDED_HOST SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_memory.cpp"
   LIBRARIES ninfer_core)
 
-ninfer_add_test(ninfer_nf4_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_nf4.cpp"
+ninfer_add_test(ninfer_nf4_test BOUNDED_HOST SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_nf4.cpp"
   LIBRARIES ninfer_core)
 add_test(NAME ninfer_nf4_exact_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_nf4_exact.py"
@@ -70,14 +71,14 @@ set_tests_properties(ninfer_read_queue_test PROPERTIES TIMEOUT 30)
 ninfer_add_test(ninfer_arena_test        SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena.cpp"
   LIBRARIES ninfer_core)
 
-ninfer_add_test(ninfer_context_pool_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_context_pool.cpp"
+ninfer_add_test(ninfer_context_pool_test BOUNDED_HOST SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_context_pool.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_state_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_state_store.cpp"
   LIBRARIES ninfer_core)
 
-ninfer_add_test(ninfer_replay_records_test
+ninfer_add_test(ninfer_replay_records_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_replay_records.cpp"
   LIBRARIES ninfer_core)
 
@@ -88,7 +89,7 @@ set_tests_properties(
   ninfer_state_store_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
-ninfer_add_test(ninfer_weight_bank_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_weight_bank.cpp"
+ninfer_add_test(ninfer_weight_bank_test BOUNDED_HOST SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_weight_bank.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_expert_cache_test
