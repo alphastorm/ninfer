@@ -179,7 +179,8 @@ Session::inspect_source(const RequestBasePlan& base, std::optional<CheckpointHan
 detail::BindingPlan
 detail::SessionImpl::plan_binding(const RequestBasePlan& base, runtime::LaneId lane,
                                   const SourceCandidate& candidate, const ResumeState* resume,
-                                  ExecutionUnitKind resume_kind, std::uint32_t tokens) const {
+                                  ExecutionUnitKind resume_kind, std::uint32_t tokens,
+                                  const ReclaimProjection* view) const {
     if (candidate.placement.value != 0)
         throw std::invalid_argument("Qwen4 has one context placement");
     if (lane.value >= shape.max_concurrency || sequences[lane.value])
@@ -198,10 +199,24 @@ detail::SessionImpl::plan_binding(const RequestBasePlan& base, runtime::LaneId l
     const auto frontier    = checkpoint ? checkpoint->frontier() : 0;
     const auto image       = checkpoint ? checkpoint->snapshot.continuation().image : Image{};
     const auto& states     = directory.states();
+    // Reclaim excludes the source (and therefore its State and KV replicas).
+    // Other snapshots sharing them can still retire before the bind is retried.
+    std::array<std::vector<const context::HistoryPrefix*>, 2> retired_prefixes;
+    const auto remove_prefixes = [&](const Snapshot& snapshot) {
+        for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool)
+            retired_prefixes[pool].push_back(&snapshot.prefix(pool));
+    };
+    std::uint32_t retired_image_owners = 0;
+    if (view && checkpoint)
+        for (const auto point : view->retired_checkpoints()) {
+            const auto& snapshot = checkpoints.at(point).snapshot;
+            remove_prefixes(snapshot);
+            retired_image_owners += snapshot.continuation().image == image;
+        }
     const bool resident    = checkpoint && states.device_resident(image);
     const bool consume     = checkpoint && (own || candidate.consume_source) &&
                          checkpoints[source->index].pins == 0 &&
-                         states.can_recover_exclusively(image);
+                         states.can_recover_exclusively(image, retired_image_owners);
     const bool split = checkpoint && !consume && resident && states.host_resident(image) &&
                        !states.source_pins(image);
     const auto target = resume ? resume->frontier() : frontier;
@@ -217,9 +232,8 @@ detail::SessionImpl::plan_binding(const RequestBasePlan& base, runtime::LaneId l
     if ((!resume || resume_kind == ExecutionUnitKind::Prefill) && base.plan_->vision)
         peak = vision::Window{}.limit({}, base.plan_->vision->units, target, peak,
                                       this->plan.vision_max_features);
-    std::array<std::vector<const context::HistoryPrefix*>, 2> retired_prefixes;
     for (const auto point : candidate.retired_points) {
-        if ((source && point == *source) ||
+        if ((view && !view->valid_checkpoint(point)) || (source && point == *source) ||
             std::find(plan.retired.begin(), plan.retired.end(), point) != plan.retired.end())
             continue;
         if (!checkpoints.erasable(point)) {
@@ -227,12 +241,9 @@ detail::SessionImpl::plan_binding(const RequestBasePlan& base, runtime::LaneId l
             return plan;
         }
         plan.retired.push_back(point);
-        for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool)
-            retired_prefixes[pool].push_back(&checkpoints.at(point).snapshot.prefix(pool));
+        if (checkpoint) remove_prefixes(checkpoints.at(point).snapshot);
     }
-    if (consume)
-        for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool)
-            retired_prefixes[pool].push_back(&checkpoint->snapshot.prefix(pool));
+    if (consume) remove_prefixes(checkpoint->snapshot);
     auto& action          = plan.action;
     action.lane           = lane.value;
     action.frontier       = frontier;
@@ -257,7 +268,8 @@ detail::SessionImpl::plan_binding(const RequestBasePlan& base, runtime::LaneId l
             pool, directory.pool(pool).histories().binding_demand(
                       prefix, prefix ? prefix->frontier() : 0, end, retired_prefixes[pool]));
     }
-    plan.evaluation.assessment = directory.assess(plan.demand, footprint(plan.retired, true));
+    plan.evaluation.assessment = view ? view->assess_retiring(plan.demand, plan.retired)
+                                      : directory.assess(plan.demand, footprint(plan.retired, true));
     plan.evaluation.capacity_possible = !plan.evaluation.assessment.impossible();
     return plan;
 }

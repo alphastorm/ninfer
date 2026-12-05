@@ -689,6 +689,24 @@ bool ReclaimProjection::valid_checkpoint(CheckpointHandle h) const {
     return session_.valid_checkpoint(h) && std::ranges::find(state_->retired, h) == state_->retired.end();
 }
 
+std::span<const CheckpointHandle> ReclaimProjection::retired_checkpoints() const {
+    return state_->retired;
+}
+
+BindingEvaluation ReclaimProjection::assess_binding(const RequestBasePlan& base, runtime::LaneId lane,
+    const SourceCandidate& source, const ResumeState* resume, ExecutionUnitKind kind, std::uint32_t tokens) const {
+    return session_.impl_->plan_binding(base, lane, source, resume, kind, tokens, this).evaluation;
+}
+
+ContextAssessment ReclaimProjection::assess_retiring(const ContextDemand& demand,
+                                                      std::span<const CheckpointHandle> points) const {
+    if (points.empty()) return assess(demand);
+    auto plan = plan_releases(points, {}, demand);
+    auto selection = plan.inventory->select();
+    auto probe = selection.probe(points);
+    return assess(demand, selection.released());
+}
+
 ContextAssessment ReclaimProjection::assess(const ContextDemand& demand, const ContextReleaseSet& delta) const {
     auto released = state_->logical;
     released.merge(delta);

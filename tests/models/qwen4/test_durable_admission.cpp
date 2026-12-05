@@ -165,11 +165,119 @@ struct Fixture {
     }
 };
 
+using Cache = runtime::ResourceManager<q4::RuntimeTypes>;
+enum class BindOutcome { Bound, Deferred, Refused };
+
+// Advance only through actual native reclaim and start_binding. Retry alone is not placement.
+BindOutcome bind_after_reclaim(Fixture& f, Cache& cache, Cache::ReclaimCursor& cursor,
+                               const q4::RequestBasePlan& base, std::optional<q4::CheckpointHandle> from,
+                               unsigned& moves) {
+    const auto excluded = from ? std::span(&*from, 1) : std::span<q4::CheckpointHandle>{};
+    const auto n = base.summary().prompt_tokens;
+    for (unsigned step = 0; step < 20; ++step) {
+        const auto source = f.s.inspect_source(base, from).value();
+        auto placed = f.s.start_binding(base, {0}, source, nullptr, Kind::Prefill, n);
+        if (placed) {
+            auto progress = next<q4::ContextProgress>(f.s);
+            while (!progress.complete) progress = next<q4::ContextProgress>(f.s);
+            require(progress.published && progress.sequence, "native bind did not publish");
+            return BindOutcome::Bound;
+        }
+        const auto revision = f.s.residency_revision();
+        const auto catalog = f.s.checkpoint_catalog_revision();
+        auto result = cache.reclaim(f.s, placed.assessment, excluded, cursor, 1, [&](const auto& view) {
+            return view.assess_binding(base, {0}, source, nullptr, Kind::Prefill, n).assessment;
+        });
+        if (result == runtime::ReclaimProgress::Transferring) ++moves;
+        if (result == runtime::ReclaimProgress::Transferring || result == runtime::ReclaimProgress::Changed ||
+            result == runtime::ReclaimProgress::Retry) {
+            while (f.s.has_context_operation()) (void)f.s.poll();
+            continue;
+        }
+        require(revision == f.s.residency_revision() && catalog == f.s.checkpoint_catalog_revision(),
+                "settlement quote changed native ownership");
+        return result == runtime::ReclaimProgress::Deferred ? BindOutcome::Deferred : BindOutcome::Refused;
+    }
+    throw std::runtime_error("reclaim did not terminate on bounded native geometry");
+}
+
+// A Host State victim shares its last Device page with an unrelated stored shallow
+// prefix. Only a State slot can move; the selected prefix (or a root) must really bind.
+void shared_tail_geometry(const char* root, std::shared_ptr<const q4::ModelDefinition> model,
+    const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor,
+    unsigned frontier, unsigned request_tokens, bool reuse) {
+    const unsigned pages = (frontier + 63) / 64;
+    bool deferred = false, possible = false;
+    for (bool stored : {false, true}) {
+        Fixture f(root, model, spec, executor, 32, page_bytes, false, (5 + pages) * page_bytes);
+        Cache cache(true, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
+        auto lineage = std::make_shared<runtime::CheckpointGate>("lineage");
+        unsigned order = 0;
+        auto publish = [&](auto h, unsigned n, TokenId token, auto gate, const char* tag, bool store) {
+            auto base = f.prompt(n, token);
+            auto owner = cache.adopt(f.s, cache.candidates(f.s, base).back(), base, ++order, false);
+            cache.publish(f.s, owner, h);
+            cache.finish(f.s, owner, base, order);
+            cache.finished_candidate(owner, gate, tag);
+            if (store) cache.resolve_candidate(gate->digest, tag, true);
+        };
+        auto host_state = [&](auto h) {
+            q4::ContextDemand state;
+            state.add_state({.count = 1});
+            auto moves = f.s.plan_reclaim({&h, 1}, {}, state).demotions;
+            require(moves.size() == 1 && moves.front().host_bytes == state_bytes &&
+                    f.s.start_demote(moves.front()) == runtime::ContextStart::Started,
+                    "could not seed Host-only State");
+            while (f.s.has_context_operation()) (void)f.s.poll();
+        };
+        auto extend = [&](unsigned n, TokenId token, std::optional<q4::CheckpointHandle> source = {}) {
+            auto seq = f.bind(n, token, 0, source);
+            f.grant(seq, n - (source ? f.s.checkpoint_metadata(*source).frontier : 0));
+            return f.finish(seq);
+        };
+        for (unsigned i = 0; i < 3; ++i) host_state(f.seed(30 + i));
+        auto shallow = extend(frontier, 71);
+        auto deep = extend(frontier + 1, 71, shallow);
+        host_state(deep); // fourth and last Host State destination
+        publish(shallow, frontier, 71, std::make_shared<runtime::CheckpointGate>("shallow"), "keep", true);
+        publish(deep, frontier + 1, 71, lineage, "old", true);
+
+        // This family occupies the three other Device State slots. Its KV is shared
+        // with a holder outside reclaim; neither settlement can free that page.
+        auto sibling = f.seed(73);
+        auto mover = extend(4, 73, sibling);
+        auto successor = extend(5, 73, mover);
+        publish(mover, 4, 73, std::make_shared<runtime::CheckpointGate>("mover"), "keep", true);
+        publish(successor, 5, 73, lineage, "new", false);
+
+        std::vector<TokenId> ids(request_tokens, 71);
+        ids[frontier] = 72; // the deeper checkpoint is not a matching source
+        auto base = f.s.plan_request(prepared(std::move(ids)),
+            {.requested_output_tokens = 1, .allow_prefix_reuse = true});
+        auto from = reuse ? std::optional(shallow) : std::nullopt;
+        auto cursor = cache.begin_reclaim(f.s);
+        unsigned moves = 0;
+        auto quote = bind_after_reclaim(f, cache, cursor, base, from, moves);
+        require(quote != BindOutcome::Bound && !moves && f.s.valid_checkpoint(deep),
+                "quote spent a protected Host victim");
+        if (stored) require(deferred == (quote == BindOutcome::Deferred), "nondeterministic tail quote");
+        deferred = quote == BindOutcome::Deferred;
+        cache.resolve_candidate(lineage->digest, "new", stored);
+        auto bound = bind_after_reclaim(f, cache, cursor, base, from, moves) == BindOutcome::Bound;
+        possible |= bound;
+        require(f.s.valid_checkpoint(shallow), "root fallback consumed the stored shallow holder");
+        const bool tail_fits = stored && reuse && request_tokens <= 64 * pages;
+        require(bound == tail_fits, "unexpected real placement with a shared tail");
+        if (bound) require(moves == 1 && !f.s.valid_checkpoint(deep) && !f.s.checkpoint_state_on_device(mover),
+                           "bind bypassed the state-only move and Host retirement");
+    }
+    require(deferred == possible, "shared-tail quote disagreed with real settlement and bind");
+}
+
 // Compare a complete settlement quote with independently executed native bindings.
 // Different classes occupy whole blocks; an old Host page also owns a State slot.
 void native_settlement_geometries(const char* root, std::shared_ptr<const q4::ModelDefinition> model,
     const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
-    using Progress = runtime::ReclaimProgress;
     unsigned waited = 0, refused = 0, moves = 0;
     for (unsigned host_pages : {1U, 2U, 3U})
         for (unsigned device_blocks : {8U, 9U})
@@ -215,36 +323,14 @@ void native_settlement_geometries(const char* root, std::shared_ptr<const q4::Mo
                               "keep", true, true);
                     const auto n = 64 * bind_pages - 1;
                     auto base = f.prompt(n, 40);
-                    auto source = f.s.inspect_source(base, {}).value();
-                    auto bind = [&] { return f.s.start_binding(base, {0}, source, nullptr, Kind::Prefill, n); };
                     auto cursor = cache.begin_reclaim(f.s);
-                    auto advance = [&](bool settled) {
-                        for (unsigned step = 0; step < 20; ++step) {
-                            auto placed = bind();
-                            if (placed) {
-                                (void)next<q4::ContextProgress>(f.s);
-                                return Progress::Retry;
-                            }
-                            const auto revision = f.s.residency_revision();
-                            const auto catalog = f.s.checkpoint_catalog_revision();
-                            auto result = cache.reclaim(f.s, placed.assessment, {}, cursor);
-                            if (result == Progress::Changed || result == Progress::Transferring) {
-                                if (settled && result == Progress::Transferring) ++moves;
-                                while (f.s.has_context_operation()) (void)f.s.poll();
-                                continue;
-                            }
-                            require(revision == f.s.residency_revision() && catalog == f.s.checkpoint_catalog_revision(),
-                                    "refusal quote changed native ownership");
-                            return result;
-                        }
-                        throw std::runtime_error("reclaim did not terminate on bounded native geometry");
-                    };
-                    const auto result = advance(false);
-                    if (result == Progress::Retry) break; // No settlement needed.
-                    if (stored) require(deferred == (result == Progress::Deferred), "nondeterministic quote");
-                    deferred = result == Progress::Deferred;
+                    unsigned before_settlement = 0;
+                    const auto result = bind_after_reclaim(f, cache, cursor, base, {}, before_settlement);
+                    if (result == BindOutcome::Bound) break; // No settlement needed.
+                    if (stored) require(deferred == (result == BindOutcome::Deferred), "nondeterministic quote");
+                    deferred = result == BindOutcome::Deferred;
                     cache.resolve_candidate(lineage->digest, "new", stored);
-                    possible |= advance(true) == Progress::Retry;
+                    possible |= bind_after_reclaim(f, cache, cursor, base, {}, moves) == BindOutcome::Bound;
                     if (stored) {
                         require(deferred == possible, "native quote and real settlement/bind disagree");
                         deferred ? ++waited : ++refused;
@@ -252,6 +338,11 @@ void native_settlement_geometries(const char* root, std::shared_ptr<const q4::Mo
                 }
             }
     require(waited && refused && moves, "native geometries missed a refusal, wait or real transfer");
+
+    for (unsigned frontier : {3U, 63U, 67U})
+        for (unsigned peak : {frontier + 1, ((frontier + 63) / 64) * 64 + 1})
+            for (bool reuse : {false, true})
+                shared_tail_geometry(root, model, spec, executor, frontier, peak, reuse);
 
     // Fork a full native page. Reporting the deeper point's release *after* a
     // Host eviction must include that page even though neither holder owned it alone.
@@ -935,6 +1026,10 @@ void import_cancel(Fixture& f,bool common) {
 
 void durable_admission(std::string_view name,const char* root,std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec,runtime::Executor<q4::ExecutionTypes>& executor) {
+    if (name == "shared_tail_settlement") {
+        shared_tail_geometry(root, std::move(model), spec, executor, 3, 4, true);
+        return;
+    }
     if (name == "native_settlement_geometries") {
         native_settlement_geometries(root, std::move(model), spec, executor);
         return;

@@ -395,7 +395,8 @@ void EngineCore<Instance>::resolve_context_progress(
 template <class Instance>
 ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessment, bool allow_pause,
                                               std::span<const Checkpoint> excluded,
-                                              typename ResourceManagement::ReclaimCursor* cursor) {
+                                              typename ResourceManagement::ReclaimCursor* cursor,
+                                              const typename ResourceManagement::BindingReplan& replan) {
     if (assessment.ready()) return ReclaimProgress::Retry;
     if (assessment.waiting()) return ReclaimProgress::Deferred;
     if (assessment.impossible()) return ReclaimProgress::Blocked;
@@ -409,7 +410,7 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
         if (slot && slot->sequence) ++active_lanes;
     const auto progress =
         cursor ? resources_.reclaim(*instance_.session, assessment, excluded, *cursor,
-                                    std::max<std::uint32_t>(1, active_lanes))
+                                    std::max<std::uint32_t>(1, active_lanes), replan)
                : resources_.reclaim(*instance_.session, assessment, excluded,
                                     std::max<std::uint32_t>(1, active_lanes));
     if (progress != ReclaimProgress::Blocked && progress != ReclaimProgress::Protected) {
@@ -863,8 +864,8 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                 retain_admission_source(request, choice, restoring);
             }
             auto binding_started = Clock::now();
-            const auto bind      = [&](const auto& source) {
-                return instance_.session->start_binding(
+            const auto binding = [&](const auto& source, auto&& plan) {
+                return plan(
                     *request->base_plan, LaneId{*lane}, source,
                     restoring ? &*request->suspended : nullptr,
                     request->resume_phase == EngineRequestState::Prefill ? UnitKind::Prefill
@@ -876,7 +877,8 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                               request->output.pending_control_tokens().size())
                              : 1U);
             };
-            auto reservation = bind(choice.source);
+            const auto start = [&](auto&&... args) { return instance_.session->start_binding(args...); };
+            auto reservation = binding(choice.source, start);
             if (!reservation && !reservation.source_valid) {
                 if (!restoring) {
                     request->admission.fallback_reason =
@@ -903,7 +905,12 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                 if (!decision.reclaim)
                     decision.reclaim.emplace(
                         resources_.begin_reclaim(*instance_.session, std::nullopt, rights));
-                const auto reclaimed = reclaim(assessment, restoring, excluded, &*decision.reclaim);
+                const auto replan = [&](const auto& view) {
+                    return binding(choice.source, [&](auto&&... args) {
+                        return view.assess_binding(args...).assessment;
+                    });
+                };
+                const auto reclaimed = reclaim(assessment, restoring, excluded, &*decision.reclaim, replan);
                 if (reclaimed == ReclaimProgress::Transferring) return true;
                 if (reclaimed == ReclaimProgress::Deferred) {
                     wait_for_checkpoint_retirement();
@@ -925,7 +932,7 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                         (transferable.source.consume_source != choice.source.consume_source ||
                          transferable.source.retired_points != choice.source.retired_points)) {
                         const auto transfer_started = Clock::now();
-                        auto attempt                = bind(transferable.source);
+                        auto attempt                = binding(transferable.source, start);
                         if (attempt.source_valid) {
                             reservation.capacity_possible |= attempt.capacity_possible;
                         }

@@ -13,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <list>
 #include <map>
@@ -1660,9 +1661,14 @@ public:
         return reclaim(session, assessment, excluded, cursor, active_lanes);
     }
 
+    // Borrowed for this synchronous decision only. Execution-unit demands are fixed;
+    // a binding must instead be priced from the ownership left by each move.
+    using BindingReplan = std::function<ContextAssessment(const typename Evaluation::View&)>;
+
     [[nodiscard]] ReclaimProgress reclaim(Session& session, const ContextAssessment& assessment,
                                           std::span<const Handle> excluded, ReclaimCursor& cursor,
-                                          std::uint32_t active_lanes = 1) {
+                                          std::uint32_t active_lanes = 1,
+                                          const BindingReplan& replan = {}) {
         if (session.has_context_operation()) return ReclaimProgress::Transferring;
         if (assessment.waiting()) return ReclaimProgress::Deferred;
         const auto current = session.assess(assessment.demand);
@@ -2208,7 +2214,7 @@ public:
                     // Direct retirement is quoted only for a complete placement. Each
                     // other step dropped a Device or redundant Host replica in this view.
                     if (*progress == ReclaimProgress::Deferred) break;
-                    need = view.assess(current.demand);
+                    need = replan ? replan(view) : view.assess(current.demand);
                 }
             } else {
                 // Without a durable move adapter the only quotable settlement is

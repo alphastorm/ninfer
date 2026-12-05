@@ -738,7 +738,8 @@ private:
 
     ReclaimProgress reclaim(const ContextAssessment& assessment, bool allow_pause,
                             std::span<const Checkpoint> excluded               = {},
-                            typename ResourceManagement::ReclaimCursor* cursor = nullptr);
+                            typename ResourceManagement::ReclaimCursor* cursor = nullptr,
+                            const typename ResourceManagement::BindingReplan& replan = {});
 
     bool pause_reclaim_victim(const ContextAssessment&,
                               typename ResourceManagement::ReclaimCursor* = nullptr);

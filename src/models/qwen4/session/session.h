@@ -517,6 +517,8 @@ public:
     explicit ReclaimProjection(const Session&);
     ~ReclaimProjection();
     bool valid_checkpoint(CheckpointHandle) const;
+    BindingEvaluation assess_binding(const RequestBasePlan&, runtime::LaneId, const SourceCandidate&,
+                                     const ResumeState*, ExecutionUnitKind, std::uint32_t) const;
     ContextAssessment assess(const ContextDemand&, const ContextReleaseSet& = {}) const;
     ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
         std::span<const CheckpointHandle>, const ContextDemand&) const;
@@ -540,6 +542,8 @@ public:
     std::size_t release_redundant_host(std::span<const CheckpointHandle>);
 private:
     struct State;
+    std::span<const CheckpointHandle> retired_checkpoints() const;
+    ContextAssessment assess_retiring(const ContextDemand&, std::span<const CheckpointHandle>) const;
     friend class Session;
     friend class detail::SessionImpl;
     const Session& session_;
