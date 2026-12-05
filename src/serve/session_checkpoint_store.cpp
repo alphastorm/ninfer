@@ -845,6 +845,8 @@ public:
           stats_(stats), tag_(std::move(tag)) {}
     std::shared_ptr<const runtime::ContinuationCheckpointReader> reader() const noexcept override { return reader_; }
     const runtime::DurableCheckpointStats& expected_stats() const noexcept override { return stats_; }
+    const runtime::DurableLimits& limits() const noexcept override { return owner_->options.limits; }
+    const runtime::RuntimeFingerprintV2& fingerprint() const noexcept override { return owner_->identity.runtime(); }
 
     bool attest() noexcept override {
         attested_.store(false);
