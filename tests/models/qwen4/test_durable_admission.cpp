@@ -63,7 +63,7 @@ struct Rank : q4::DurableRank {
 };
 
 q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& rank, unsigned states,
-                     unsigned host_bytes = arena, bool draft = false) {
+                     unsigned host_bytes = arena, bool draft = false, unsigned device_bytes = arena) {
     auto layout = std::make_shared<DurableNativeLayout>();
     layout->continuation_codec = "qwen4-checkpoint-set/1";
     layout->state_bytes = state_bytes;
@@ -80,7 +80,7 @@ q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& 
                  {"index_key",0,"bf16",1,1,4,256,2,32,16}}}};
     codec::finalize_layout(*layout);
     q4::SessionPlan result{spec.shape, spec.batches};
-    result.context = {.ranks={{0,arena,host_bytes}}, .state={states,{{0,{{0,state_bytes,16}}}}},
+    result.context = {.ranks={{0,device_bytes,host_bytes}}, .state={states,{{0,{{0,state_bytes,16}}}}},
                       .pools={{0,64,32,6,2,{{0,{page_bytes,16}}}}}, .metadata_budget_bytes=8<<20};
     result.checkpoint_layout=std::move(layout);
     result.checkpoint_rank=rank;
@@ -112,10 +112,8 @@ struct Fixture {
     Fixture(const char* root, std::shared_ptr<const q4::ModelDefinition> model, const q4::WorkContract& spec,
             runtime::Executor<q4::ExecutionTypes>& executor, unsigned states = 32, unsigned host_bytes = arena,
             bool draft = false, unsigned device_bytes = arena)
-        : options(plan(spec,rank,states,host_bytes,draft)), s(q4::prepare_session(std::move(model), [&] {
-              options.context.ranks.front().device_bytes = device_bytes;
-              return options;
-          }()),executor), root(root) {}
+        : options(plan(spec,rank,states,host_bytes,draft,device_bytes)),
+          s(q4::prepare_session(std::move(model),options),executor), root(root) {}
     q4::RequestBasePlan prompt(unsigned count, TokenId token, unsigned output = 1) {
         return s.plan_request(prepared(std::vector<TokenId>(count,token)),
                               {.requested_output_tokens=output,.allow_prefix_reuse=true});
@@ -254,6 +252,41 @@ void native_settlement_geometries(const char* root, std::shared_ptr<const q4::Mo
                 }
             }
     require(waited && refused && moves, "native geometries missed a refusal, wait or real transfer");
+
+    // Fork a full native page. Reporting the deeper point's release *after* a
+    // Host eviction must include that page even though neither holder owned it alone.
+    Fixture f(root, model, spec, executor);
+    auto shallow_seq = f.bind(64, 71, 0);
+    f.grant(shallow_seq, 64);
+    auto shallow = f.finish(shallow_seq);
+    auto deep_seq = f.bind(65, 71, 0, shallow);
+    f.grant(deep_seq, 1);
+    auto deep = f.finish(deep_seq);
+    auto independent = f.seed(73);
+    auto state_move = [&](q4::CheckpointHandle h) {
+        q4::ContextDemand state;
+        state.add_state({.count = 1});
+        return f.s.plan_reclaim({&h, 1}, {}, state).demotions.at(0);
+    };
+    require(f.s.start_demote(state_move(shallow)) == runtime::ContextStart::Started, "could not seed Host victim");
+    while (f.s.has_context_operation()) (void)f.s.poll();
+    const auto release = [&](auto& view, q4::CheckpointHandle h) {
+        auto plan = view.plan_releases({&h, 1}, {}, {});
+        auto selected = plan.inventory->select();
+        auto probe = selected.probe({&h, 1});
+        return selected.released();
+    };
+    auto view = f.s.project_reclaim();
+    auto first = release(f.s, shallow);
+    auto before = release(f.s, deep);
+    auto move = state_move(independent);
+    view.project_demotion(move, {&shallow, 1}, first);
+    auto after = release(view, deep);
+    require(after.pages.size() == before.pages.size() + 1 && release(f.s, deep) == before &&
+            f.s.start_demote(move, {&shallow, 1}) == runtime::ContextStart::Started,
+            "projected Host eviction missed a shared Device page or changed the live inventory");
+    while (f.s.has_context_operation()) (void)f.s.poll();
+    require(release(f.s, deep) == after, "shared release differed after real Host eviction");
 }
 
 // Raw-token input and output only; admission, scheduling, recovery and the codec all

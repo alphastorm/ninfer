@@ -27,7 +27,7 @@ maintenance_work(const ContextAssessment& assessment) {
 
 inline std::vector<runtime::ContextTransferRequirement>
 demotion_work(const ContextDirectory& directory, const ContextReleaseSet& released,
-              bool restore = false) {
+              bool restore = false, const RecordReleaseLookup& dropped_host = {}) {
     if (released.records.empty()) return {};
     ContextReleaseSet unique;
     unique.records.reserve(released.records.size());
@@ -62,7 +62,9 @@ demotion_work(const ContextDirectory& directory, const ContextReleaseSet& releas
         const auto rank = record.domain.rank;
         if (const auto page = directory.page_for_allocation(record.allocation)) {
             const auto& pages = directory.pool(page->pool_id).pages();
-            if (restore || !pages.host_covers(*page, rank, pages.committed_columns(*page)))
+            const auto host = !dropped_host.empty() ? pages.record(*page, ContextMemory::Host, rank) : std::nullopt;
+            if (restore || !pages.host_covers(*page, rank, pages.committed_columns(*page)) ||
+                (host && dropped_host.contains(*host)))
                 add(rank, {runtime::KvPoolId{static_cast<std::uint16_t>(page->pool_id)}},
                     pages.physical(*page, rank).bytes, false);
             continue;
@@ -71,7 +73,8 @@ demotion_work(const ContextDirectory& directory, const ContextReleaseSet& releas
             const auto allocations = directory.states().allocations(*image);
             if (!restore &&
                 std::any_of(allocations.begin(), allocations.end(), [&](const auto& copy) {
-                    return copy.domain.rank == rank && copy.domain.memory == ContextMemory::Host;
+                    return copy.domain.rank == rank && copy.domain.memory == ContextMemory::Host &&
+                           !dropped_host.contains(copy);
                 }))
                 continue;
             add(rank, {}, directory.states().device_binding(*image, rank).bytes, true);

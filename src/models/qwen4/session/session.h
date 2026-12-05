@@ -505,6 +505,8 @@ private:
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_decode_round(std::span<const SequenceHandle>, speculative::DecodeRoundRequest,
                        std::span<const std::uint8_t> constrained);
+    std::vector<RecoveryPoint> recovery_points_in(const ContextReleaseSet&,
+        std::span<const CheckpointHandle>, const ReclaimProjection*) const;
     std::shared_ptr<detail::SessionImpl> impl_;
     friend class ReclaimProjection;
 };
@@ -528,7 +530,7 @@ public:
     bool can_place_host(const Session::HostRequirement&, const ContextReleaseSet& = {}) const;
     Session::HostRequirement demotion_host_requirements(const ContextDemotion&) const;
     bool host_replica(context::StateId) const;
-    bool host_replica(context::PageId) const;
+    bool host_replica(context::PageId, std::uint32_t position) const;
     std::vector<Session::RecoveryPoint> recovery_points(const ContextReleaseSet& = {},
                                                         std::span<const CheckpointHandle> = {}) const;
     std::vector<runtime::ContextTransferRequirement> demotion_work(
@@ -536,8 +538,9 @@ public:
     void project_demotion(const ContextDemotion&, std::span<const CheckpointHandle>,
                           const ContextReleaseSet&);
     std::size_t release_redundant_host(std::span<const CheckpointHandle>);
-    struct State;
 private:
+    struct State;
+    friend class Session;
     friend class detail::SessionImpl;
     const Session& session_;
     std::unique_ptr<State> state_;

@@ -14,6 +14,7 @@ struct ReclaimProjection::State {
     explicit State(const context::RecordDomains& base) : records(base) {}
     context::RecordDomains::Projection records;
     std::vector<CheckpointHandle> retired;
+    std::array<std::vector<const context::HistoryPrefix*>, 2> retired_prefixes;
     ContextReleaseSet logical, moved, dropped_host;
     // Original Device record -> newly materialized Host record (if it needed a copy).
     std::map<std::pair<std::uint32_t, std::uint32_t>, context::RecordRelease> destinations;
@@ -273,7 +274,7 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
             }
             const auto begin      = static_cast<std::uint32_t>(candidate_records.size());
             std::size_t bytes     = 0;
-            const bool needs_copy = !(view ? view->host_replica(page) : pages.host_replica_current(page));
+            const bool needs_copy = !(view ? view->host_replica(page, item.position) : pages.host_replica_current(page));
             for (const auto& part : parts) {
                 if (const auto rec = pages.record(page, context::ContextMemory::Device, part.rank)) {
                     candidate_records.push_back(*rec);
@@ -766,30 +767,38 @@ bool ReclaimProjection::host_replica(context::StateId image) const {
     return session_.impl_->directory.states().host_resident(image) &&
            std::ranges::find(state_->dropped_host.states, image) == state_->dropped_host.states.end();
 }
-bool ReclaimProjection::host_replica(context::PageId page) const {
-    return session_.impl_->directory.pool(page.pool_id).pages().host_replica_current(page) &&
-           std::ranges::find(state_->dropped_host.pages, page) == state_->dropped_host.pages.end();
+bool ReclaimProjection::host_replica(context::PageId page, std::uint32_t position) const {
+    const auto& pool = session_.impl_->directory.pool(page.pool_id);
+    const auto& pages = pool.pages();
+    if (std::ranges::find(state_->dropped_host.pages, page) != state_->dropped_host.pages.end()) return false;
+    if (pages.host_replica_current(page)) return true;
+    const auto& retired = state_->retired_prefixes[page.pool_id];
+    if (retired.empty() || !pages.host_covers(page, 0)) return false;
+    auto columns = UINT32_MAX;
+    for (const auto& part : pages.layout().parts)
+        columns = std::min(columns, pages.host_coverage(page, part.rank));
+    return pool.histories().required_above_after(page, position, columns, retired) == 0;
 }
 Session::HostRequirement ReclaimProjection::demotion_host_requirements(const ContextDemotion& plan) const {
     Session::HostRequirement host;
     host.kv_pages.resize(session_.impl_->directory.pool_count());
     for (auto image : plan.impl->images) host.state_images += !host_replica(image);
     for (std::size_t i = 0; i < host.kv_pages.size(); ++i)
-        for (auto page : plan.impl->pages[i]) host.kv_pages[i] += !host_replica(page);
+        for (std::size_t j = 0; j < plan.impl->pages[i].size(); ++j)
+            host.kv_pages[i] += !host_replica(plan.impl->pages[i][j], plan.impl->page_versions[i][j].position);
     return host;
 }
 std::vector<Session::RecoveryPoint> ReclaimProjection::recovery_points(
     const ContextReleaseSet& additional, std::span<const CheckpointHandle> selected) const {
     auto removed = state_->moved;
     removed.merge(additional);
-    auto points = session_.recovery_points(removed, selected);
-    std::erase_if(points, [&](const auto& p) { return !valid_checkpoint(p.handle); });
-    return points;
+    return session_.recovery_points_in(removed, selected, this);
 }
 std::vector<runtime::ContextTransferRequirement> ReclaimProjection::demotion_work(
     const ContextDemotion& plan, const ContextReleaseSet& victims) const {
     const auto host = demotion_host_requirements(plan);
-    auto work = context::host_write_work(session_.impl_->directory, host);
+    auto work = context::demotion_work(session_.impl_->directory, plan.released, false,
+                                       context::RecordReleaseLookup(state_->dropped_host.records));
     auto moves = context::maintenance_work(assess(session_.host_demand(host), victims));
     work.insert(work.end(), moves.begin(), moves.end());
     return work;
@@ -799,7 +808,11 @@ void ReclaimProjection::project_demotion(const ContextDemotion& plan,
     std::span<const CheckpointHandle> victims, const ContextReleaseSet& released) {
     auto& v = *state_;
     const auto& directory = session_.impl_->directory;
+    const auto host = demotion_host_requirements(plan);
     v.retired.insert(v.retired.end(), victims.begin(), victims.end());
+    for (auto h : victims)
+        for (const auto& prefix : session_.impl_->checkpoints.at(h).snapshot.prefixes())
+            v.retired_prefixes[prefix.history().pool_id].push_back(&prefix);
     auto logical = released;
     for (auto r : logical.records) v.records.write(r.domain).release(r.allocation);
     logical.records.clear();
@@ -808,30 +821,43 @@ void ReclaimProjection::project_demotion(const ContextDemotion& plan,
     // Reserve the complete destination batch before dropping *any* Device source.
     // Use the real allocator and its record classes; the clones own no payload.
     for (const auto& rank : directory.records().ranks()) {
-        const context::ContextDomainId host{rank.rank, context::ContextMemory::Host};
+        const context::ContextDomainId domain{rank.rank, context::ContextMemory::Host};
         std::vector<RecordRequest> requests;
-        std::vector<context::RecordRelease> copies;
-        for (auto r : plan.released.records) {
-            if (r.domain.rank != rank.rank) continue;
-            const auto page = directory.page_for_allocation(r.allocation);
-            const bool current = page ? host_replica(*page)
-                                      : host_replica(*directory.states().image_for_allocation(r.allocation));
-            if (current) continue;
-            const auto cls = directory.records().pool(r.domain).resolve(r.allocation).record_class;
-            requests.push_back({cls, 1});
-            copies.push_back(r);
-        }
-        if (copies.empty()) continue;
-        auto& pool = v.records.write(host);
+        const auto& device = directory.records().pool({rank.rank, context::ContextMemory::Device});
+        const auto cls = [&](AllocationId id) { return device.resolve(id).record_class; };
+        const auto& states = directory.states();
+        if (host.state_images)
+            requests.push_back({cls(states.device_binding(plan.impl->images.front(), rank.rank).allocation),
+                                host.state_images});
+        for (std::size_t i = 0; i < host.kv_pages.size(); ++i)
+            if (host.kv_pages[i])
+                requests.push_back({cls(directory.pool(i).pages().physical(plan.impl->pages[i].front(), rank.rank).allocation),
+                                    host.kv_pages[i]});
+        if (requests.empty()) continue;
+        auto& pool = v.records.write(domain);
         auto reserved = pool.reserve(requests);
         if (!reserved.reservation) throw std::logic_error("projected demotion lost its Host destination");
         if (pool.has_maintenance()) {
             pool.begin_maintenance();
             pool.complete_maintenance();
         }
-        for (std::size_t i = 0; i < copies.size(); ++i)
-            v.destinations.emplace(State::key(copies[i]), context::RecordRelease{
-                host, reserved.reservation->materialize(requests[i].record_class)});
+        const auto copy = [&](AllocationId source) {
+            v.destinations.emplace(std::pair{source.pool_id, source.index},
+                context::RecordRelease{domain, reserved.reservation->materialize(cls(source))});
+        };
+        for (auto image : plan.impl->images)
+            if (!host_replica(image)) copy(states.device_binding(image, rank.rank).allocation);
+        for (std::size_t i = 0; i < host.kv_pages.size(); ++i) {
+            const auto& pages = directory.pool(i).pages();
+            for (std::size_t j = 0; j < plan.impl->pages[i].size(); ++j) {
+                const auto page = plan.impl->pages[i][j];
+                if (host_replica(page, plan.impl->page_versions[i][j].position)) continue;
+                copy(pages.physical(page, rank.rank).allocation);
+                if (const auto stale = pages.record(page, context::ContextMemory::Host, rank.rank);
+                    stale && pool.valid(stale->allocation))
+                    pool.release(stale->allocation);
+            }
+        }
     }
     for (auto r : plan.released.records) v.records.write(r.domain).release(r.allocation);
     v.moved.merge(plan.released);
@@ -1010,7 +1036,10 @@ std::size_t ReclaimProjection::release_redundant_host(std::span<const Checkpoint
         if (!d.states().can_drop_host_replica(image) || !host_replica(image) ||
             std::ranges::find(state.moved.states, image) != state.moved.states.end() ||
             std::ranges::find(state.logical.states, image) != state.logical.states.end()) return false;
-        for (auto r : records.records) state.records.write(r.domain).release(r.allocation);
+        for (auto r : records.records) {
+            state.records.write(r.domain).release(r.allocation);
+            state.dropped_host.records.push_back(r);
+        }
         state.dropped_host.states.push_back(image);
         return true;
     }, [&](auto page, auto r) {
@@ -1019,6 +1048,7 @@ std::size_t ReclaimProjection::release_redundant_host(std::span<const Checkpoint
             std::ranges::find(state.moved.pages, page) != state.moved.pages.end()) return false;
         state.records.write(r.domain).release(r.allocation);
         state.dropped_host.pages.push_back(page);
+        state.dropped_host.records.push_back(r);
         return true;
     });
 }
@@ -1034,21 +1064,31 @@ context::MetadataBudget& Session::recovery_budget() const {
 std::vector<Session::RecoveryPoint>
 Session::recovery_points(const ContextReleaseSet& removed_device,
                          std::span<const CheckpointHandle> selected) const {
+    return recovery_points_in(removed_device, selected, nullptr);
+}
+
+std::vector<Session::RecoveryPoint>
+Session::recovery_points_in(const ContextReleaseSet& removed_device,
+                            std::span<const CheckpointHandle> selected, const ReclaimProjection* view) const {
     const auto& p = *impl_;
     const context::RecordReleaseLookup removed(removed_device.records);
     std::vector<CheckpointHandle> handles;
     std::vector<const detail::Snapshot*> snapshots;
+    std::vector<const detail::Snapshot*> retired;
+    if (view)
+        for (auto h : view->state_->retired) retired.push_back(&p.checkpoints.at(h).snapshot);
+    const auto live = [&](CheckpointHandle h) { return view ? view->valid_checkpoint(h) : p.checkpoints.valid(h); };
     if (selected.empty()) {
         for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
             const auto handle = p.checkpoints.handle(i);
-            if (!p.checkpoints.valid(handle)) continue;
+            if (!live(handle)) continue;
             handles.push_back(handle);
             snapshots.push_back(&p.checkpoints.at(handle).snapshot);
         }
     } else {
         handles.reserve(selected.size());
         for (const auto handle : selected) {
-            if (!p.checkpoints.valid(handle)) continue;
+            if (!live(handle)) continue;
             if (selected.size() > 1 &&
                 std::find(handles.begin(), handles.end(), handle) != handles.end())
                 continue;
@@ -1081,14 +1121,14 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
         const auto& states = p.directory.states();
         if (const auto transfer = p.plan.draft_fork_transfer();
             transfer && states.device_resident(image) &&
-            (!states.host_resident(image) || states.source_pins(image)) &&
+            (!(view ? view->host_replica(image) : states.host_resident(image)) || states.source_pins(image)) &&
             std::ranges::none_of(restores[idx], [](const auto& restore) {
                 return restore.image_count &&
                        restore.direction == runtime::ContextTransferDirection::HostToDevice;
             }))
             restores[idx].push_back(*transfer);
         value.restores.push_back({value.placement, std::move(restores[idx]),
-                                  record.snapshot.replay_requirements(p.directory)});
+                                  record.snapshot.replay_requirements(p.directory, retired)});
         result.push_back(
             {handle, context::recovery_description(recovery_budget(), std::move(value))});
     }

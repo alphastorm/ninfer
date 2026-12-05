@@ -1673,18 +1673,12 @@ public:
         prune(session);
         std::vector<Handle> allowed, all_host_allowed;
         const auto referenced = referenced_handles(session);
-        bool has_cold_allowed = false;
         allowed.reserve(cursor.victims.size());
         all_host_allowed.reserve(cursor.victims.size());
         for (const auto& victim : cursor.victims) {
             if (session.valid_checkpoint(victim.handle) && referenced[victim.handle.index]) {
                 all_host_allowed.push_back(victim.handle);
-                if (!contains(excluded, victim.handle)) {
-                    allowed.push_back(victim.handle);
-                    if (!victim.priority.reused() && !waiting_ticket({&victim.handle, 1}) &&
-                        may_revoke({&victim.handle, 1}, cursor.rights))
-                        has_cold_allowed = true;
-                }
+                if (!contains(excluded, victim.handle)) allowed.push_back(victim.handle);
             }
         }
 
@@ -1692,22 +1686,24 @@ public:
         // non-reused cache on required execution/admission reclaims. If satisfying the
         // minimal demand would touch Tier-2 reused or Tier-3 waiting cache, fall back to
         // strict minimal current.demand.
-        std::optional<ContextAssessment> watermark_assessment;
-        if (!cursor.admission && has_cold_allowed) {
-            if constexpr (requires(const Session& s) {
-                              s.watermark_demand(current, active_lanes);
-                          }) {
-                if (const auto wm = session.watermark_demand(current, active_lanes)) {
-                    auto wm_assess = session.assess(*wm);
-                    bool accept =
-                        !wm_assess.feasible() && !wm_assess.waiting() && !wm_assess.impossible();
-                    if constexpr (requires { wm_assess.metadata_shortage; }) {
-                        if (wm_assess.metadata_shortage) accept = false;
+        const auto watermark_for = [&](auto& view, const ContextAssessment& need) -> std::optional<ContextAssessment> {
+            if constexpr (requires { view.watermark_demand(need, active_lanes); }) {
+                const auto cold = [&](const auto& victim) {
+                    const auto h = victim.handle;
+                    return !victim.priority.reused() && view.valid_checkpoint(h) && referenced[h.index] &&
+                           !contains(excluded, h) && !waiting_ticket({&h, 1}) && may_revoke({&h, 1}, cursor.rights);
+                };
+                if (!cursor.admission && std::ranges::any_of(cursor.victims, cold)) {
+                    if (const auto wm = view.watermark_demand(need, active_lanes)) {
+                        auto a = view.assess(*wm);
+                        if constexpr (requires { a.metadata_shortage; })
+                            if (a.metadata_shortage) return {};
+                        if (!a.feasible() && !a.waiting() && !a.impossible()) return a;
                     }
-                    if (accept) watermark_assessment.emplace(std::move(wm_assess));
                 }
             }
-        }
+            return {};
+        };
 
         const auto trial = [&](auto& view, ReclaimCursor& cursor, const ContextAssessment& current,
                                const ContextAssessment& target_assessment, bool use_watermark,
@@ -2179,7 +2175,7 @@ public:
             commit_release(session, selection.handles(), cursor, selection.loss());
             return ReclaimProgress::Changed;
         };
-        if (watermark_assessment) {
+        if (auto watermark_assessment = watermark_for(session, current)) {
             Evaluation watermark{.cursor = &cursor};
             if (auto progress = trial(session, cursor, current, *watermark_assessment, true, watermark)) return *progress;
         }
@@ -2206,12 +2202,7 @@ public:
                         return trial(view, decision, need, target, watermark, projected);
                     };
                     std::optional<ReclaimProgress> progress;
-                    if (!cursor.admission && has_cold_allowed)
-                        if (auto wm = view.watermark_demand(need, active_lanes)) {
-                            auto target = view.assess(*wm);
-                            if (!target.feasible() && !target.waiting() && !target.impossible())
-                                progress = step(target, true);
-                        }
+                    if (auto wm = watermark_for(view, need)) progress = step(*wm, true);
                     if (!progress) progress = step(need, false);
                     if (!progress) return false;
                     // Direct retirement is quoted only for a complete placement. Each
@@ -2219,10 +2210,22 @@ public:
                     if (*progress == ReclaimProgress::Deferred) break;
                     need = view.assess(current.demand);
                 }
-                return waiting_for_checkpoint = true;
             } else {
-                return false;
+                // Without a durable move adapter the only quotable settlement is
+                // a complete direct release; never enter native execution for it.
+                Evaluation projection{.cursor = &cursor, .settlement = Settlement{promoted}};
+                const auto plan = session.plan_releases(allowed, excluded, current.demand);
+                const std::array<const Admission*, 1> admissions{cursor.admission ? &*cursor.admission : nullptr};
+                ReclaimSelection<ResourceManager> selection(*this, session, current, cursor, projection,
+                                                           *plan.inventory, plan.releases, admissions);
+                while (!session.assess(current.demand, selection.released()).feasible()) {
+                    const auto next = selection.best();
+                    if (!next) return false;
+                    selection.commit(*next);
+                }
             }
+            waiting_for_checkpoint = true;
+            return true;
         };
         if (settling && could_fit(nullptr)) return ReclaimProgress::Deferred;
         if (protected_named && !cursor.admission && cursor.rights.purpose != ReclaimPurpose::OptionalWrite) {

@@ -726,7 +726,7 @@ ContextAssessment ContextDirectory::assess_impl(const ContextDemand& demand,
         return result;
     }
     result.metadata_required_bytes = states_.metadata_requirement(state_count, pins) +
-                                     page_allocations_.metadata_requirement(requests);
+                                     page_allocations_.metadata_requirement(requests, projection);
     const auto& page_counts = metadata.pages;
     for (std::size_t i = 0; i < page_counts.size(); ++i) {
         const auto& pages = pools_[i]->pages();

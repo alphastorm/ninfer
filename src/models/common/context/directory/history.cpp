@@ -1248,7 +1248,13 @@ bool HistoryDirectory::requires_tail_copy(const HistoryPrefix& source, std::uint
     const auto tail     = membership(history, page_count(frontier) - 1);
     const auto id       = reuse_history ? writer(source.history()) : UINT64_MAX;
     const bool writable = pages_->writer_identity(tail) == 0 || pages_->writer_identity(tail) == id;
-    auto required       = pages_->required_references_above(tail, frontier % kPageTokens);
+    return !writable || pages_->source_pins(tail) != 0 ||
+           required_above_after(tail, page_count(frontier) - 1, frontier % kPageTokens, retired) != 0;
+}
+
+std::uint32_t HistoryDirectory::required_above_after(PageId page, std::uint32_t index,
+    std::uint32_t columns, std::span<const HistoryPrefix* const> retired) const {
+    auto required = pages_->required_references_above(page, columns);
     std::vector<HistoryId> touched;
     for (const auto* prefix : retired) {
         if (!prefix || prefix->store_ != this)
@@ -1257,14 +1263,13 @@ bool HistoryDirectory::requires_tail_copy(const HistoryPrefix& source, std::uint
         if (std::find(touched.begin(), touched.end(), h) != touched.end()) continue;
         touched.push_back(h);
         const auto& other = require(h);
-        const auto index  = page_count(frontier) - 1;
-        if (other.page_count <= index || membership(other, index) != tail) continue;
+        if (other.page_count <= index || membership(other, index) != page) continue;
         const auto before = std::max(other.owned ? other.frontier : 0, other.retained);
         const auto after  = std::max(other.owned ? other.frontier : 0, retained_after(h, retired));
-        required -= coverage(before, index) > frontier % kPageTokens;
-        required += coverage(after, index) > frontier % kPageTokens;
+        required -= coverage(before, index) > columns;
+        required += coverage(after, index) > columns;
     }
-    return !writable || pages_->source_pins(tail) != 0 || required != 0;
+    return required;
 }
 
 HistoryBindingDemand
