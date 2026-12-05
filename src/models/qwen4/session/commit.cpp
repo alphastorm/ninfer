@@ -19,7 +19,7 @@ void SessionImpl::finish_result(ComputeResult result) {
     for (std::size_t b = 0; b < tx.members.size(); ++b) {
         const auto& row    = tx.result->rows[b];
         const bool sampled = !row.tokens.empty();
-        needs_decision |= sampled || row.nonfinite_state;
+        needs_decision |= sampled || (prefill && row.nonfinite_state);
         if (prefill) {
             const auto& work = tx.rows[b];
             const auto& s    = sequence(tx.members[b]);
@@ -61,6 +61,11 @@ void SessionImpl::finish_result(ComputeResult result) {
             std::copy(row.tokens.begin(), row.tokens.end(),
                       batch.tokens_.begin() + b * batch.stride_);
             batch.failures_[b] = row.generation_failure(vocabulary);
+            if (row.finite_draft_prefix && row.finite_draft_prefix < row.tokens.size()) {
+                if (batch.finite_prefixes_.empty())
+                    batch.finite_prefixes_.resize(tx.members.size(), UINT32_MAX);
+                batch.finite_prefixes_[b] = row.finite_draft_prefix;
+            }
             sequence(tx.members[b]).phase = Phase::Pending;
         }
         if (prefill) {
@@ -81,6 +86,12 @@ void SessionImpl::finish_result(ComputeResult result) {
     for (std::size_t b = 0; b < tx.members.size(); ++b) {
         auto& s         = sequence(tx.members[b]);
         const auto& row = tx.result->rows[b];
+        if (row.nonfinite_state) {
+            if (tx.decisions.empty()) tx.decisions.resize(tx.members.size());
+            tx.decisions[b] = {.terminal = true, .failed = true};
+            commit.rows.push_back({member(s), tx.rows[b].states, 0, true, false, true});
+            continue;
+        }
         commit.rows.push_back({member(s), tx.rows[b].states, row.processed});
         if (tx.kind == Kind::Control) {
             const auto count = tx.rows[b].ids.size();
@@ -101,9 +112,14 @@ void SessionImpl::finish_result(ComputeResult result) {
         tx.event.emplace(SessionEvent{tx.ticket, tx.members,
                                       ReplayProgress{false, tx.result->rows[0].processed,
                                                      completed[0].main_frontier == s.replay_target,
-                                                     completed[0].main_frontier}});
+                                                     completed[0].main_frontier,
+                                                     tx.result->rows[0].nonfinite_state}});
     } else if (tx.kind == Kind::Control) {
-        tx.event.emplace(SessionEvent{tx.ticket, tx.members, ControlComplete{}});
+        ControlComplete control;
+        if (!tx.decisions.empty())
+            for (const auto& row : tx.result->rows)
+                control.numerical_failures.push_back(row.nonfinite_state);
+        tx.event.emplace(SessionEvent{tx.ticket, tx.members, std::move(control)});
     } else {
         throw std::logic_error("decode completed without generated tokens");
     }
@@ -114,6 +130,7 @@ void SessionImpl::finish_result(ComputeResult result) {
     tx.completion->adopt();
     tx.committed = true;
     for (std::size_t b = 0; b < tx.members.size(); ++b) {
+        if (tx.result->rows[b].nonfinite_state) continue;
         auto& s = sequence(tx.members[b]);
         adopt_commit(s, completed[b], tx.result->rows[b].processed != 0, retain_recovery);
         if (tx.kind == Kind::Prefill)
@@ -192,11 +209,13 @@ CommitResult Session::commit(PendingBatch&& batch,
         const bool failed    = batch.failures_[b].has_value();
         if (decision.cancelled || decision.failed) {
             if (!decision.terminal || decision.accepted_tokens ||
-                (decision.failed && (decision.cancelled || !failed)))
+                (decision.failed && (decision.cancelled ||
+                                     (!failed && !batch.cache_update_failed(b, produced)))))
                 throw std::logic_error("invalid Qwen4 release decision");
             continue;
         }
-        if (failed) throw std::logic_error("cannot adopt a failed Qwen4 row");
+        if (failed || batch.cache_update_failed(b, decision.accepted_tokens))
+            throw std::logic_error("cannot adopt a failed Qwen4 row");
         if (!batch.row_sampled(b)) {
             if (decision.accepted_tokens || decision.terminal)
                 throw std::logic_error("invalid unsampled prefill decision");
@@ -264,8 +283,9 @@ CommitResult Session::commit(PendingBatch&& batch,
         auto& s              = p.sequence(tx.members[b]);
         const auto& decision = decisions[b];
         auto& row            = result.rows[b];
-        if (batch.decode_ && p.shape.draft_tokens && !batch.numerical_failed(b)) {
-            const auto& output = tx.result->rows[b];
+        const auto& output = tx.result->rows[b];
+        if (batch.decode_ && p.shape.draft_tokens && !batch.numerical_failed(b) &&
+            !(decision.failed && batch.cache_update_failed(b, output.tokens.size()))) {
             auto* feedback     = p.shape.length_policy == SpeculativeLengthPolicy::Adaptive
                                      ? &s.speculative_state
                                      : nullptr;

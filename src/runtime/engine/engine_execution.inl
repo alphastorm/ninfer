@@ -103,6 +103,14 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
                 (decision.finished() && decision.continuation != ContinuationAction::Decode)) {
                 throw std::logic_error("output policy returned an invalid licensed prefix");
             }
+            if (pending_cache_update_failed(pending, row, decision.accepted_tokens)) {
+                request->output.discard_preview();
+                request->terminal_error = std::make_exception_ptr(RequestError(
+                    RequestErrorKind::NumericalFailure, "non-finite retained cache update"));
+                preview[row].failed = true;
+                decisions[row] = {.terminal = true, .failed = true};
+                continue;
+            }
             decisions[row] = CommitDecision{
                 .accepted_tokens = decision.accepted_tokens,
                 .terminal        = decision.finished(),
@@ -492,12 +500,24 @@ template <class Instance>
 }
 
 template <class Instance>
-void EngineCore<Instance>::resolve_control(ComputeFlight& flight) {
+void EngineCore<Instance>::resolve_control(ComputeFlight& flight,
+                                            const typename ModelContract::ControlComplete& result) {
     EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
-    cumulative_stats_.committed_decode_tokens += flight.requests.size() * flight.control_stride;
-    cumulative_stats_.injected_control_tokens += flight.requests.size() * flight.control_stride;
     for (std::size_t row = 0; row < flight.requests.size(); ++row) {
         const auto& request = flight.requests[row];
+        if constexpr (requires { result.numerical_failures; }) {
+            if (!result.numerical_failures.empty() && result.numerical_failures.at(row)) {
+                request->output.discard_preview();
+                request->generated.resize(flight.generated_sizes[row]);
+                request->terminal_error = std::make_exception_ptr(RequestError(
+                    RequestErrorKind::NumericalFailure, "non-finite retained control state"));
+                request->consumed_by_commit = true;
+                request->model_state = EngineRequestState::ModelFinished;
+                continue;
+            }
+        }
+        cumulative_stats_.committed_decode_tokens += flight.control_stride;
+        cumulative_stats_.injected_control_tokens += flight.control_stride;
         ++request->host_timing.control_units;
         request->committed_decode_tokens += flight.control_stride;
         request->injected_control_tokens += flight.control_stride;
@@ -640,6 +660,15 @@ template <class Instance>
                        std::get_if<typename ModelContract::ReplayProgress>(&event->result)) {
             const auto& request = flight.requests.front();
             if (!request->recovery) throw std::logic_error("replay progress has no restoration");
+            if constexpr (requires { replay->numerical_failure; }) {
+                if (replay->numerical_failure) {
+                    request->terminal_error = std::make_exception_ptr(RequestError(
+                        RequestErrorKind::NumericalFailure, "non-finite retained replay state"));
+                    request->consumed_by_commit = true;
+                    request->model_state = EngineRequestState::ModelFinished;
+                    continue;
+                }
+            }
             request->recovery->frontier = replay->frontier;
             if (replay->processed_tokens) request->last_progress = Clock::now();
             request->replayed_tokens += replay->processed_tokens;
@@ -652,8 +681,9 @@ template <class Instance>
                 observe_scheduling(request, GenerationSchedulingTransition::ReplayComplete);
             }
             update_recovery(request);
-        } else if (std::holds_alternative<typename ModelContract::ControlComplete>(event->result)) {
-            resolve_control(flight);
+        } else if (auto* control =
+                       std::get_if<typename ModelContract::ControlComplete>(&event->result)) {
+            resolve_control(flight, *control);
         } else {
             throw std::logic_error("generation Session emitted a scoring result");
         }

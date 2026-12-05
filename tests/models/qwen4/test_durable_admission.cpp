@@ -63,12 +63,17 @@ struct Rank : q4::DurableRank {
 };
 
 q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& rank, unsigned states,
-                     unsigned host_bytes = arena) {
+                     unsigned host_bytes = arena, bool draft = false) {
     auto layout = std::make_shared<DurableNativeLayout>();
     layout->continuation_codec = "qwen4-checkpoint-set/1";
     layout->state_bytes = state_bytes;
     layout->state_alignment = 16;
     layout->state_fields = {{"sample_hidden", "bf16", {4,1,1,1}, 1, 0, 16, 8, 16}};
+    if (draft) {
+        layout->draft_ring.push_back({4,4,1,1,2,"bf16",16,32});
+        layout->state_fields.push_back({"draft_key","bf16",{2,4,1,1},1,16,16,16,16});
+        layout->state_fields.push_back({"draft_value","fp16",{2,4,1,1},1,32,16,16,16});
+    }
     layout->pools = {{.pool_id=0,.name="main",.storage_type="bf16",.layers=1,.tokens_per_page=64,
         .kv_heads=1,.head_dim=1,.page_bytes=page_bytes,.host_serialization_stride=page_bytes,.alignment=16,
         .planes={{"key",0,"bf16",1,1,1,0,2,128,16}, {"value",0,"bf16",1,1,1,128,2,128,16},
@@ -105,8 +110,9 @@ struct Fixture {
     q4::Session s;
     fs::path root;
     Fixture(const char* root, std::shared_ptr<const q4::ModelDefinition> model, const q4::WorkContract& spec,
-            runtime::Executor<q4::ExecutionTypes>& executor, unsigned states = 32, unsigned host_bytes = arena)
-        : options(plan(spec,rank,states,host_bytes)), s(q4::prepare_session(std::move(model),options),executor), root(root) {}
+            runtime::Executor<q4::ExecutionTypes>& executor, unsigned states = 32, unsigned host_bytes = arena,
+            bool draft = false)
+        : options(plan(spec,rank,states,host_bytes,draft)), s(q4::prepare_session(std::move(model),options),executor), root(root) {}
     q4::RequestBasePlan prompt(unsigned count, TokenId token, unsigned output = 1) {
         return s.plan_request(prepared(std::vector<TokenId>(count,token)),
                               {.requested_output_tokens=output,.allow_prefix_reuse=true});
@@ -554,6 +560,32 @@ void import_cancel(Fixture& f,bool common) {
 
 void durable_admission(std::string_view name,const char* root,std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec,runtime::Executor<q4::ExecutionTypes>& executor) {
+    if (name == "import_nonfinite_draft") {
+        Fixture f(root, std::move(model), spec, executor, 32, arena, true);
+        const auto point = f.seed('A');
+        for (auto offset : {22, 32}) {
+            auto& device = f.rank->memory.at(static_cast<unsigned>(Memory::Device));
+            device.fill(std::byte{});
+            for (std::size_t base = 0; base < device.size(); base += state_bytes) {
+                device[base + offset] = offset == 22 ? std::byte{0x80} : std::byte{};
+                device[base + offset + 1] = offset == 22 ? std::byte{0x7f} : std::byte{0x7c};
+            }
+            const auto set = f.save(point);
+            const auto rejects_state = [&](auto read) {
+                try { Reader reader(root); (void)codec::read_index(reader, limits); read(reader); }
+                catch (const codec::Error& e) {
+                    require(e.reason == DurableReason::InvalidIndex, "wrong checkpoint refusal");
+                    return;
+                }
+                throw std::runtime_error("accepted non-finite draft checkpoint payload");
+            };
+            rejects_state([&](auto& reader) { f.s.validate_checkpoint_import(set, reader, limits); });
+            auto op = f.s.prepare_checkpoint_import(set, limits);
+            rejects_state([&](auto& reader) { op.fill(reader); });
+            require(!f.s.commit_import(op), "failed restore published a checkpoint");
+        }
+        return;
+    }
     if (name == "leased_root" || name == "leased_growth") {
         leased_endpoint(std::move(model), spec, executor, name == "leased_growth");
         return;

@@ -104,12 +104,13 @@ private:
         decisions.reserve(pending.row_count());
         bool valid = true;
         for (std::size_t b = 0; b < pending.row_count(); ++b) {
-            if (pending_numerical_failure(pending, b)) {
+            const auto count = static_cast<std::uint32_t>(pending.row_counts()[b]);
+            if (pending_numerical_failure(pending, b) ||
+                pending_cache_update_failed(pending, b, count)) {
                 decisions.push_back({.terminal = true, .failed = true});
                 failed_members_.push_back(members[b]); // Released by commit retirement.
                 valid = false;
             } else {
-                const auto count = static_cast<std::uint32_t>(pending.row_counts()[b]);
                 decisions.push_back({.accepted_tokens = count, .terminal = terminal});
             }
         }

@@ -45,6 +45,13 @@ void RankProgramImpl::finish_control_window() {
     auto& f          = *compute;
     const auto& work = std::get<ForwardWork>(f.request.work.operation);
     if (f.result.rows.empty()) f.result.rows.resize(work.rows.size());
+    if (parameters.draft) {
+        const auto& io = resources.buffers();
+        const auto offset = io.output_counts->region.offset - io.sampled_ids->region.offset;
+        const auto* flags = static_cast<const int*>(resources.egress().subspan(offset).data);
+        for (std::size_t b = 0; b < f.rows.size(); ++b)
+            f.result.rows[f.control_row + b].nonfinite_state |= flags[b] != 0;
+    }
     if (f.control_window) {
         auto& result = f.result.rows[f.control_row];
         result.processed += f.tokens;

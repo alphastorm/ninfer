@@ -473,6 +473,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
             accept_forward(main.batch, main.tokens, dimension(route.head_columns));
         else
             sample_forward(main.batch, false);
+        if (parameters.draft) stage_dflash_records(main, verify);
         copy_sample_result(main.batch, verify);
     };
     if (parameters.draft)

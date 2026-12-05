@@ -47,6 +47,7 @@ struct PackedDraftLayout {
 struct DFlashBufferLayout {
     TensorRegion features, valid_columns, proposal_rows, ids, positions;
     TensorRegion candidate_ids, proposal_q, window_count, last_columns;
+    TensorRegion pending_key, pending_value, nonfinite_columns;
     std::optional<PackedDraftLayout> packed;
 };
 

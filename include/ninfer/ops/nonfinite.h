@@ -14,4 +14,11 @@ void nonfinite_columns(const Tensor& values, Tensor& flags, CudaExecutionView ex
 void check_draft_window(const CyclicKVCacheView& cache, std::int64_t record_offset,
                         std::uint32_t frontier, Tensor flag, CudaExecutionView execution);
 
+// Pending records are [head_dim*heads,width,batch,layers]. Check only active columns,
+// then copy only the accepted prefix into the ring (without projecting or rounding again).
+void check_draft_records(Tensor key, Tensor value, Tensor valid, Tensor flags,
+                         CudaExecutionView execution);
+void commit_draft_records(Tensor key, Tensor value, Tensor positions, Tensor accepted,
+                          const CyclicKVCacheView&, Tensor destinations, CudaExecutionView);
+
 } // namespace ninfer::ops

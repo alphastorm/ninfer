@@ -173,6 +173,10 @@ public:
         return failures_.at(row) == RequestErrorKind::NumericalFailure;
     }
 
+    [[nodiscard]] bool cache_update_failed(std::size_t row, std::uint32_t accepted) const {
+        return !finite_prefixes_.empty() && accepted > finite_prefixes_.at(row);
+    }
+
     [[nodiscard]] const ExecutionSample& execution_sample() const noexcept { return execution_; }
 private:
     PendingBatch() = default;
@@ -183,6 +187,7 @@ private:
     std::uint32_t stride_ = 1;
     bool decode_          = false;
     std::vector<std::optional<RequestErrorKind>> failures_;
+    std::vector<std::uint32_t> finite_prefixes_;
     std::vector<std::uint8_t> sampled_;
     ExecutionSample execution_;
     friend class detail::SessionImpl;
@@ -232,6 +237,7 @@ struct ReplayProgress {
     std::uint32_t processed_tokens = 0;
     bool complete                  = false;
     std::uint32_t frontier         = 0;
+    bool numerical_failure         = false;
 };
 
 struct CapturePreparation {
@@ -260,7 +266,9 @@ struct ContextProgress {
 
 using PhysicalUsageSnapshot = context::ContextUsage;
 
-struct ControlComplete {};
+struct ControlComplete {
+    std::vector<std::uint8_t> numerical_failures;
+};
 
 struct ScoreComplete {
     std::vector<float> logprobs;

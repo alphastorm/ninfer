@@ -186,6 +186,13 @@ void context_kv_materialize(
         require_tensor(layer.key_norm_weight, DType::BF16, kHeadDim, 1, 1, 1, 4, "key norm weight",
                        execution.device());
         validate_cache(layer.cache, batch, profile, execution.device());
+        if (layer.pending_key.data || layer.pending_value.data) {
+            const int extent = profile.kv_heads * profile.head_dim;
+            require_tensor(layer.pending_key, DType::BF16, extent, width, batch, 1, 16,
+                           "pending K", execution.device());
+            require_tensor(layer.pending_value, DType::FP16, extent, width, batch, 1, 16,
+                           "pending V", execution.device());
+        }
     }
 
     if (envelope.max_count == 0) return;
@@ -209,6 +216,10 @@ void context_kv_materialize(
         const int size       = std::min<std::int64_t>(rows, batch - begin);
         auto selected_layers = layers;
         for (auto& layer : selected_layers) {
+            if (layer.pending_key.data) {
+                layer.pending_key = layer.pending_key.slice(2, begin, size);
+                layer.pending_value = layer.pending_value.slice(2, begin, size);
+            }
             layer.cache.k.records.byte_offsets =
                 layer.cache.k.records.byte_offsets.slice(0, begin, size);
             layer.cache.v.records.byte_offsets =
@@ -293,6 +304,8 @@ void context_kv_materialize(
         require_tensor(layer.key_norm_weight, DType::BF16, kHeadDim, 1, 1, 1, 4, "key norm weight",
                        device);
         validate_cache(layer.cache, segments, profile, device);
+        if (layer.pending_key.data || layer.pending_value.data)
+            throw std::invalid_argument("ragged context materialization requires ring destinations");
         const auto storage = common::operand::range(layer.cache.k.records.storage.data,
                                                     layer.cache.k.records.storage.bytes, kOp);
         for (const auto input : inputs) common::operand::disjoint(storage, input, kOp);

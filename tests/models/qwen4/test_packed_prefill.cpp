@@ -7,6 +7,7 @@
 #include "models/qwen4/startup.h"
 #include "models/qwen4/work.h"
 #include "ops/reduction/finite_storage.h"
+#include "ops/kv_cache/context_materialize/representation.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/executor/execution_pool.h"
 #if NINFER_ENABLE_DISTRIBUTED
@@ -164,6 +165,21 @@ void work_contract() {
         row.sample        = true;
     }
     spec.validate(hits, rt::FrameKind::Compute);
+
+    // The first draft would have been consumed only if the host kept both licensed
+    // outputs. A stop after the first token must not fault on that rejected suffix.
+    q4::SpeculativeWork verify;
+    verify.rows = {forward.rows.front()};
+    verify.draft_extents = {1};
+    const q4::Work round{{}, verify};
+    q4::RowResult output{.drafts = 1, .accepted_drafts = 1, .tokens = {11,12},
+                         .draft_confidences = {1.f}};
+    output.read_draft_flags(std::array<std::int32_t,2>{0,1});
+    q4::Commit accept{{{verify.rows[0].member, verify.rows[0].states, 1, true}}};
+    spec.validate_commit(round, {&output, 1}, accept);
+    accept.rows[0].accepted = 2;
+    rejects<std::invalid_argument>([&] { spec.validate_commit(round, {&output, 1}, accept); },
+                                   "adopted a non-finite speculative cache column");
 }
 
 // Drive the production Session through result, commit and retirement without device weights.
@@ -225,7 +241,7 @@ public:
                         // the request, including when a capture leaves a zero-token sample.
                         id = forward.sample == q4::SampleKind::FirstToken ? anchor
                                                                          : row.ids.front();
-                        if (!injected_ && fault_ == forward.sample &&
+                        if (!draft_overflow_ && !injected_ && fault_ == forward.sample &&
                             (id == 'A' || contract_.shape.draft_tokens)) {
                             injected_ = true;
                             id = fault_ == q4::SampleKind::FirstToken
@@ -237,6 +253,15 @@ public:
                     if (forward.sample == q4::SampleKind::NextToken && contract_.shape.draft_tokens) {
                         output.tokens = {anchor};
                         output.target_top1_probability = injected_ ? -1.0f : 1.0f;
+                        if (draft_overflow_) {
+                            // Finite target decision; the independent draft context dot
+                            // overflows only when its BF16 result is stored as FP16 V.
+                            const __half_raw value = ops::detail::context_kv::stored_value(
+                                (row.ids.front() == 'A' ? 2.f : 1.f) * 32768.f);
+                            const std::uint16_t key = 0x3f80;
+                            const std::int32_t flag = ops::common::DraftKVHead{&key, &value.x}.nonfinite(0);
+                            output.read_draft_flags({&flag, 1});
+                        }
                     }
                 }
             }
@@ -422,6 +447,12 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
                               q4::SampleKind fault, bool calibration = false,
                               bool draft_overflow = false) {
     auto spec = contract();
+    const bool terminal_cache = fault == q4::SampleKind::NextToken && draft_overflow;
+    if (terminal_cache) {
+        spec.shape.speculative = SpeculativeBackend::DFlash2;
+        spec.shape.draft_tokens = 1;
+        spec.shape.length_policy = SpeculativeLengthPolicy::Fixed;
+    }
     if (calibration) {
         spec.shape.max_concurrency = 1;
         spec.shape.speculative = SpeculativeBackend::DFlash2;
@@ -439,6 +470,7 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
     options.context_cache.enabled = true;
     options.speculative.backend = spec.shape.speculative;
     options.speculative.draft_tokens = spec.shape.draft_tokens;
+    options.speculative.length_policy = spec.shape.length_policy;
     auto frontend = q4::create_frontend(*definition, options);
     struct Instance {
         using ModelContract = q4::RuntimeTypes;
@@ -449,9 +481,9 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
     rt::EngineCore<Instance> engine(instance, options, {});
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     const CancellationView timeout([&] { return std::chrono::steady_clock::now() >= deadline; });
-    const auto submit = [&](TokenId id, std::uint32_t budget, std::string digest = {}) {
-        auto prompt = frontend.prepare_tokens(std::vector<TokenId>(3, id));
-        if (fault == q4::SampleKind::None) {
+    const auto submit = [&](TokenId id, std::uint32_t budget, std::string digest = {}, int length = 3) {
+        auto prompt = frontend.prepare_tokens(std::vector<TokenId>(length, id));
+        if (fault == q4::SampleKind::None || terminal_cache) {
             auto data = models::qwen::PreparedPromptAccess::take(std::move(prompt));
             data.context_cache.opportunities.push_back({.evidence = SharedCandidateEvidence::ExplicitBoundary,
                                                         .frontier = 3});
@@ -512,8 +544,9 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
         require(!matches_point(failed_target) && matches_point(healthy_target),
                 "native checkpoint catalog retained the failed continuation");
     }), "could not inspect the checkpoint catalog after row retirement");
-    const auto retry = submit('A', 1, bad_session).wait(nullptr, timeout);
+    const auto retry = submit('A', 1, bad_session, terminal_cache ? 4 : 3).wait(nullptr, timeout);
     require(retry.generated_token_ids == std::vector<TokenId>{'A'} &&
+                (!terminal_cache || retry.stats.reused_prompt_tokens == 3) &&
                 (fault != q4::SampleKind::None || !retry.stats.reused_prompt_tokens),
             "the next request on the failed session could not generate");
 }
@@ -537,6 +570,8 @@ int main(int argc, char** argv) {
             const std::string_view name(argv[2]);
             if (name == "capture" || name == "draft-capture")
                 engine_numerical_failure(definition, q4::SampleKind::None, false, name == "draft-capture");
+            else if (name == "draft-terminal")
+                engine_numerical_failure(definition, q4::SampleKind::NextToken, false, true);
             else if (name == "calibration-prefill" || name == "calibration-decode")
                 engine_numerical_failure(definition, name == "calibration-prefill" ? q4::SampleKind::FirstToken
                                                                                    : q4::SampleKind::NextToken, true);

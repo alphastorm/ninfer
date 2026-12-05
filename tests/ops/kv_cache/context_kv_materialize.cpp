@@ -5,6 +5,7 @@
 #include "cuda_fixture.h"
 #include "core/buffer.h"
 #include "ninfer/ops/context_kv_materialize.h"
+#include "ninfer/ops/nonfinite.h"
 
 #include "ops/op_tester.h"
 #include "ops/ragged_fixture.h"
@@ -215,6 +216,90 @@ struct Fixture {
         records->upload();
     }
 };
+
+int checked_decode_records() {
+    Fixture fixture(kSmallProfile);
+    const auto& p = fixture.profile;
+    const auto cuda = cuda_environment().default_execution;
+    constexpr int width = 2, batch = 2;
+    const int extent = p.head_dim * p.kv_heads;
+    StateImageBuilder builder;
+    const auto layout = plan_cyclic_kv_cache(builder, kLayers, kCapacity, p.kv_heads, p.head_dim,
+                                              KvCacheStorage::BFloat16);
+    const auto image = builder.finish();
+    DeviceBuffer memory(cuda.device(), batch * image.image_bytes);
+    StateImageStorage storage(memory.span(), image);
+    CyclicKVCacheView ring(storage, layout);
+    auto destinations = to_device(std::vector<std::int64_t>{0, std::int64_t(image.image_bytes)});
+    Tensor offsets(destinations.span(), DType::I64, {batch});
+    DeviceBuffer keys(cuda.device(), extent * width * batch * kLayers * 2);
+    DeviceBuffer values(cuda.device(), keys.size());
+    Tensor key(keys.span(), DType::BF16, {extent,width,batch,kLayers});
+    Tensor value(values.span(), DType::FP16, {extent,width,batch,kLayers});
+    for (int l = 0; l < kLayers; ++l) {
+        auto& out = fixture.views[l];
+        out.cache = ring.layer_view(l, offsets);
+        out.pending_key = key.slice(3, l, 1);
+        out.pending_value = value.slice(3, l, 1);
+    }
+    // One nonzero activation per column, code 2, finite half scale 32768.
+    // Only the last layer's first V element overflows, in columns 0 and 3.
+    const std::uint8_t code = 2;
+    const std::uint16_t scale = 0x7800;
+    auto w = fixture.views.back().value_weight;
+    cuda_check(cudaMemcpy(const_cast<void*>(w.qdata), &code, sizeof(code), cudaMemcpyDefault), "V code");
+    cuda_check(cudaMemcpy(const_cast<void*>(w.scales), &scale, sizeof(scale), cudaMemcpyDefault), "V scale");
+    std::vector<float> x(p.hidden_size * width * batch);
+    x[0] = x[3 * p.hidden_size] = 1.f;
+    x[p.hidden_size] = x[2 * p.hidden_size] = .5f;
+    auto input = to_device_bf16(x);
+    auto positions = to_device_i32({9, 10, kCapacity - 1, kCapacity});
+    auto valid = to_device_i32({2,2}), accepted = to_device_i32({0,1});
+    auto flags = to_device_i32({0,0,0,0});
+    Tensor input_view(input.span(), DType::BF16, {p.hidden_size,width,batch});
+    Tensor pos(positions.span(), DType::I32, {width,batch}), live(valid.span(), DType::I32, {batch});
+    Tensor counts(accepted.span(), DType::I32, {batch}), bad(flags.span(), DType::I32, {width,batch});
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(1,
+        ops::context_kv_materialize_workspace_capacity_bytes(p, batch, width, width)));
+    MemoryArena workspace(scratch.span());
+    const auto run = [&](CudaExecutionView exec) {
+        ops::context_kv_materialize(input_view, pos, live, fixture.views, p, {0,width}, workspace, exec);
+        ops::check_draft_records(key, value, live, bad, exec);
+        ops::commit_draft_records(key, value, pos, counts, ring, offsets, exec);
+    };
+    const auto check = [&] {
+        int failures = verify_exact("stored column flags", from_device<int>(flags, 4),
+                                    std::vector<int>{1,0,0,1});
+        for (int b = 0; b < batch; ++b) {
+            const auto plane = storage.tensor(layout.v, b * image.image_bytes, kLayers - 1);
+            for (int slot : {0,9,10,kCapacity - 1}) {
+                std::uint16_t word;
+                cuda_check(cudaMemcpy(&word, static_cast<const std::uint16_t*>(plane.data) + slot * p.head_dim,
+                                      sizeof(word), cudaMemcpyDefault), "committed V");
+                failures += word != (b == 1 && slot == kCapacity - 1 ? scale : 0);
+            }
+        }
+        return failures;
+    };
+    memory.fill(0);
+    run(cuda);
+    cuda_synchronize();
+    int failures = check();
+    memory.fill(0);
+    cudaStream_t stream;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "graph stream");
+    {
+        DecodeGraphDefinition graph;
+        graph.capture(stream, [&] { run(cuda_environment().context.execution_view(stream)); });
+        DecodeGraphExecutable replay;
+        replay.instantiate(graph);
+        replay.launch(stream);
+        cuda_synchronize(stream);
+        failures += check();
+    }
+    cuda_check(cudaStreamDestroy(stream), "destroy graph stream");
+    return failures;
+}
 
 double dot_fp64(const double* weight, const float* input, int hidden) {
     double result = 0;
@@ -878,6 +963,8 @@ int main(int argc, char** argv) {
             return failures;
         },
         {{"format", "q8"}, {"execution", "graph"}});
+    suite.add("context_materialize/checked_decode_records", checked_decode_records,
+              {{"format", "q8"}, {"execution", "graph"}});
     suite.add("context_materialize/ragged/all_regimes",
               [] {
                   Fixture fixture;

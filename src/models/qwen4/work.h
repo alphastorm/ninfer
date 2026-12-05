@@ -13,6 +13,7 @@
 #include "runtime/contract/resources.h"
 #include "runtime/executor/contract.h"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <map>
@@ -117,6 +118,12 @@ struct RowResult {
     std::vector<float> draft_confidences;
     std::optional<float> target_top1_probability;
     bool nonfinite_state = false; // Retained hidden or materialized draft KV.
+    // Consecutive consumed decode inputs whose staged cache records are finite.
+    std::uint32_t finite_draft_prefix = UINT32_MAX;
+    void read_draft_flags(std::span<const std::int32_t> licensed_flags) {
+        finite_draft_prefix = std::find(licensed_flags.begin(), licensed_flags.end(), 1)
+                              - licensed_flags.begin();
+    }
 
     [[nodiscard]] std::optional<RequestErrorKind> generation_failure(
         std::uint32_t public_tokens) const;

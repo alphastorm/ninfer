@@ -67,14 +67,17 @@ void validate_durable_metadata(const runtime::DurablePoint& p, const runtime::Du
 std::vector<context::durable::ByteRun>
 durable_state_runs(const runtime::DurableNativeLayout& layout, const ContinuationMetadata& point) {
     std::vector<context::durable::ByteRun> runs;
-    const auto add = [&](std::uint64_t begin, std::uint64_t bytes) {
+    const auto add = [&](std::uint64_t begin, std::uint64_t bytes, std::uint16_t mask) {
         if (!bytes) return;
-        if (!runs.empty() && runs.back().offset + runs.back().bytes == begin)
+        if (!runs.empty() && runs.back().offset + runs.back().bytes == begin &&
+            runs.back().finite_exponent_mask == mask)
             runs.back().bytes += bytes;
         else
-            runs.push_back({begin, bytes});
+            runs.push_back({begin, bytes, mask});
     };
     for (const auto& field : layout.state_fields) {
+        const std::uint16_t mask = field.role == "draft_key" ? 0x7f80
+                                   : field.role == "draft_value" ? 0x7c00 : 0;
         std::uint64_t heads = 1, head_stride = field.bytes, visible = field.bytes;
         if (field.role.starts_with("draft_")) {
             const auto& ring = layout.draft_ring.at(0);
@@ -95,7 +98,7 @@ durable_state_runs(const runtime::DurableNativeLayout& layout, const Continuatio
         }
         for (std::uint32_t layer = 0; layer < field.layers; ++layer)
             for (std::uint64_t head = 0; head < heads; ++head)
-                add(field.offset + layer * field.layer_stride + head * head_stride, visible);
+                add(field.offset + layer * field.layer_stride + head * head_stride, visible, mask);
     }
     return runs;
 }

@@ -789,7 +789,7 @@ private:
 
     [[nodiscard]] bool start_control(const ControlMembership& membership);
 
-    void resolve_control(ComputeFlight& flight);
+    void resolve_control(ComputeFlight& flight, const typename ModelContract::ControlComplete&);
 
     void supply_decision(ExecutionTicket ticket, const DecisionRequest& decision);
 

@@ -15,7 +15,7 @@ std::optional<RequestErrorKind> RowResult::generation_failure(std::uint32_t publ
         return token < 0 || static_cast<std::uint32_t>(token) >= public_tokens;
     };
     const auto probability = [](float value) { return value >= 0.0f && value <= 1.0f; };
-    if (nonfinite_state || std::ranges::any_of(tokens, invalid_token) ||
+    if (nonfinite_state || finite_draft_prefix == 0 || std::ranges::any_of(tokens, invalid_token) ||
         !std::ranges::all_of(draft_confidences, probability) ||
         (target_top1_probability && !probability(*target_top1_probability)))
         return RequestErrorKind::NumericalFailure;
@@ -173,7 +173,7 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
             commit,
             context_rows + actions_storage,
             context_rows + rank_count * actions_storage,
-            9 + batch * (34 + 4 * width + 4 * shape.draft_tokens)};
+            9 + batch * (38 + 4 * width + 4 * shape.draft_tokens)};
 }
 
 void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
@@ -514,7 +514,9 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
             const auto& output  = results[b];
             const auto produced = output.tokens.size();
             const bool failed   = output.generation_failure(public_tokens).has_value();
-            if ((row.cancelled && row.failed) || (row.failed && !failed) ||
+            if ((row.cancelled && row.failed) ||
+                (row.failed && !failed && output.finite_draft_prefix >= produced) ||
+                row.accepted > output.finite_draft_prefix ||
                 ((row.cancelled || row.failed)
                      ? (!row.terminal || row.accepted != 0)
                      : (!row.accepted || row.accepted > produced ||
@@ -522,7 +524,7 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
                 throw std::invalid_argument("invalid Qwen4 generated-prefix commit");
         } else {
             const auto processed = scoring ? source.ids.size() : results[b].processed;
-            const bool failed = prefill && results[b].nonfinite_state;
+            const bool failed = !scoring && results[b].nonfinite_state;
             if ((row.cancelled && row.failed) || (!row.cancelled && row.failed != failed) ||
                 ((row.cancelled || row.failed) ? (!row.terminal || row.accepted != 0)
                                                : row.accepted != processed))

@@ -235,7 +235,7 @@ __launch_bounds__(Rows / 16 * ColumnWarps * 32,
         }
         if constexpr (Rows == kHeadDim) {
             if (!value) {
-                store_key_head(storage.scores[local], layer, positions, layer.offsets, column,
+                store_key_head(storage.scores[local], layer, positions, column,
                                request, row_begin / kHeadDim, layers.epsilon, layers.frequencies);
                 continue;
             }
@@ -247,7 +247,7 @@ __launch_bounds__(Rows / 16 * ColumnWarps * 32,
                 key_scratch[row + key_scratch_column<KVHeads>(packed_column, max_count, batch,
                                                               layer_index)] = result;
             } else {
-                store_value(row, column, layer.offsets[request], positions, layer, result);
+                store_value(row, column, request, positions, layer, result);
             }
         }
     }
@@ -269,8 +269,8 @@ __global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_kernel(
     const auto* codes  = value ? layer.value_codes : layer.key_codes;
     const auto* scales = value ? layer.value_scales : layer.key_scales;
     const MaterializeProjectionEpilogue<KVHeads> epilogue{
-        layer, positions, counts, token_to_seq, layer.offsets, scratch,
-        l,     width,     batch,  min_count,    max_count,     value};
+        layer, positions, counts, token_to_seq, scratch,
+        l,     width,     batch,  min_count,    max_count, value};
     q8_a16_sliced_k_mma<GroupedSchedule<Hidden, Columns, KWarps>, true>(
         Q8LinearOperands{x, codes, scales, KVHeads * kHeadDim, Hidden, max_count * batch, Hidden},
         LinearBf16Output{nullptr, 0}, epilogue, Q8SlicedKIdentityRows{}, 0,
@@ -299,7 +299,7 @@ __global__ __launch_bounds__(KVHeads * 32) void context_kv_key_post_kernel(
         key_scratch +
         key_scratch_column<KVHeads>(packed_column, max_count, batch_size, layer_index) +
         head * kHeadDim;
-    store_key_head(input, layer, positions, layer.offsets, physical_column, request, head,
+    store_key_head(input, layer, positions, physical_column, request, head,
                    layers.epsilon, layers.frequencies);
 }
 

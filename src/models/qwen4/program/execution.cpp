@@ -460,9 +460,11 @@ void RankProgramImpl::after_main() {
         }
     }
     if (f.timer_started) prefill_timer.record_stop();
-    if (source && source->kind == ForwardKind::Prefill) {
+    if (source && (source->kind == ForwardKind::Prefill ||
+                   (parameters.draft && (source->kind == ForwardKind::Control ||
+                                         source->kind == ForwardKind::Replay)))) {
         // Check the actual stored frontier before the Session can adopt or share it.
-        // Output counts are otherwise unused by prefill, including mixed batches.
+        // These forward kinds have no speculative output counts.
         const auto& io = resources.buffers();
         const auto check = [&](std::size_t b) {
             return f.rows[b].check_prefill_state(bool(parameters.draft));
@@ -476,7 +478,9 @@ void RankProgramImpl::after_main() {
             while (b < f.rows.size() && check(b)) ++b;
             const auto count = b - first;
             auto flags = device_tensor(*io.output_counts).slice(0, first, count);
-            ops::nonfinite_columns(f.sample.slice(1, first, count), flags, cuda);
+            const auto columns =
+                f.sample.view({f.sample.ne[0], dimension(f.sample.numel() / f.sample.ne[0])});
+            ops::nonfinite_columns(columns.slice(1, first, count), flags, cuda);
             if (parameters.draft) {
                 for (auto i = first; i < b; ++i) {
                     const auto& row = f.rows[i];
@@ -673,6 +677,7 @@ void RankProgramImpl::prepare_decision() {
             }
             sample_forward(batch, f.first_sample);
         }
+        if (parameters.draft && !f.first_sample) stage_dflash_records(f.batch, f.verify.has_value());
         copy_sample_result(batch, f.verify.has_value(), f.first_sample);
     }
     gpu_timer.record_result();

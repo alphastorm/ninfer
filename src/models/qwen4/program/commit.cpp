@@ -3,6 +3,7 @@
 #include "models/qwen4/execution/mtp.h"
 #include "core/transfer.h"
 #include "ninfer/ops/indexing.h"
+#include "ninfer/ops/nonfinite.h"
 #include "ninfer/ops/sequence.h"
 
 namespace ninfer::models::qwen4::detail {
@@ -205,7 +206,9 @@ void RankProgramImpl::execute_dflash_commit(int batch, int width, bool count_tok
     auto main                = resources.main_batch(width, batch, shape.max_context);
     main.destination_offsets = row(io.commit_destination_offsets);
     if (width > 1) fold_main(width, batch, main, accepted);
-    append_dflash_context(main, accepted, {0, static_cast<std::uint32_t>(width)});
+    const auto [key, value] = draft_records(width, batch);
+    ops::commit_draft_records(key, value, main.positions, accepted, resources.states->draft(),
+                              main.destination_offsets, cuda);
     const auto sample = packed_tensor(
         io.pending_sample, {dimension(parameters.profile->config.text.hidden), width, batch});
     ops::scatter_batch_columns(sample, row(io.dflash->last_columns),

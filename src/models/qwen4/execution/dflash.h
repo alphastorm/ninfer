@@ -60,7 +60,8 @@ private:
 
 void draft_append_context(const Parameters&, DraftExecution, const Tensor& features,
                           const Tensor& positions, const Tensor& counts, const Tensor& offsets,
-                          ops::ContextKVMaterializeExecutionEnvelope, CudaExecutionView);
+                          ops::ContextKVMaterializeExecutionEnvelope, CudaExecutionView,
+                          Tensor pending_key = {}, Tensor pending_value = {});
 void draft_append_context(const Parameters&, DraftExecution, const Tensor& features,
                           const Tensor& positions, const ops::RaggedSequenceView&,
                           const Tensor& offsets, CudaExecutionView);
