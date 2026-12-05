@@ -48,10 +48,9 @@ __device__ __forceinline__ void write_mass(float sum, unsigned long long* output
 }
 
 __device__ __forceinline__ SoftmaxMass read_mass(const unsigned long long* record, int cap) {
-    return record[0] && !is_numerical_failure_key(record[0])
-               ? SoftmaxMass{score_from_order_key(record[0]),
-                             __uint_as_float(static_cast<unsigned int>(record[cap]))}
-               : SoftmaxMass{};
+    return record[0] ? SoftmaxMass{score_from_order_key(record[0]),
+                                   __uint_as_float(static_cast<unsigned int>(record[cap]))}
+                     : SoftmaxMass{};
 }
 
 __device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* src, int available, bool aligned16,
@@ -253,7 +252,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                             }
                             const float score = sampling_penalized_logit(raw, cfg, count);
                             best = max(best, static_cast<unsigned long long>(
-                                                 checked_score_id_order_key(score, token)));
+                                                 score_id_order_key(score, token)));
                             if constexpr (RelativeLse) mass.add(score, temperature);
                         }
                     }
@@ -292,7 +291,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                                     for (int d = 0; d < t; ++d) count += drafts_row[d] == token;
                             }
                             const float score = sampling_penalized_logit(raw, cfg, count);
-                            keys[v * 8 + j] = checked_score_id_order_key(score, token);
+                            keys[v * 8 + j] = score_id_order_key(score, token);
                             if constexpr (RelativeLse) mass.add(score, temperature);
                         } else {
                             keys[v * 8 + j] = 0ULL;

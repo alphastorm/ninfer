@@ -29,7 +29,6 @@ namespace ninfer::ops {
  * candidate_scores is contiguous FP32 [16,T]; candidate_ids is contiguous I32 [16,T].
  * Input and output tensors require 16-byte alignment. Rank is the fastest-moving axis.
  * Candidates are ordered by descending computed score, with ties resolved by lower global id.
- * A nonfinite score for any valid row is carried as a leading NaN score for that column.
  * Projection uses A16; scores are published in FP32.
  *
  * Overwrites both outputs and preserves all inputs. Inputs, outputs, weight planes and caller

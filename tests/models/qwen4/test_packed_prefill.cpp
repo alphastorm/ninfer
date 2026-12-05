@@ -6,6 +6,7 @@
 #include "models/qwen4/session/session.h"
 #include "models/qwen4/startup.h"
 #include "models/qwen4/work.h"
+#include "ops/reduction/finite_storage.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/executor/execution_pool.h"
 #if NINFER_ENABLE_DISTRIBUTED
@@ -15,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cuda_fp16.h>
 #include <deque>
 #include <iostream>
 #include <numeric>
@@ -167,9 +169,10 @@ void work_contract() {
 // Drive the production Session through result, commit and retirement without device weights.
 class Executor final : public rt::Executor<q4::ExecutionTypes> {
 public:
-    explicit Executor(q4::WorkContract contract, std::optional<q4::SampleKind> fault = {})
+    explicit Executor(q4::WorkContract contract, std::optional<q4::SampleKind> fault = {},
+                      bool draft_overflow = false)
         : rt::Executor<q4::ExecutionTypes>(contract.shape.max_concurrency),
-          contract_(std::move(contract)), fault_(fault) {}
+          contract_(std::move(contract)), fault_(fault), draft_overflow_(draft_overflow) {}
 
     void bind_to_current_thread() override {}
 
@@ -201,10 +204,19 @@ public:
                 auto& anchor = prompt_anchors_[row.member.residency.lane.value];
                 if (forward.kind == q4::ForwardKind::Prefill && !row.ids.empty())
                     anchor = row.ids.front();
-                if (forward.kind == q4::ForwardKind::Prefill && !row.sample &&
-                    fault_ == q4::SampleKind::None && !injected_ && anchor == 'A') {
-                    output.nonfinite_hidden = true;
-                    injected_ = true;
+                if (forward.kind == q4::ForwardKind::Prefill && fault_ == q4::SampleKind::None &&
+                    row.check_prefill_state(draft_overflow_) && !injected_) {
+                    // The hidden column and K are finite. Use the actual stored V
+                    // (BF16-representable dot, rounded to FP16 by the materializer).
+                    if (draft_overflow_) {
+                        const float projected = (anchor == 'A' ? 2.0f : 1.0f) * 32768.0f;
+                        const __half_raw value = __float2half_rn(projected);
+                        const std::uint16_t key = 0x3f80;
+                        output.nonfinite_state =
+                            ops::common::DraftKVHead{&key, &value.x}.nonfinite(0);
+                    } else
+                        output.nonfinite_state = anchor == 'A';
+                    injected_ = output.nonfinite_state;
                 }
                 if (row.sample || forward.sample == q4::SampleKind::NextToken) {
                     TokenId id = static_cast<TokenId>(10 + result_.rows.size());
@@ -303,6 +315,7 @@ private:
     std::uint64_t command_ = 0;
     bool failed_           = false;
     std::optional<q4::SampleKind> fault_;
+    bool draft_overflow_ = false;
     bool injected_ = false;
     unsigned bindings_ = 0, binding_flushes_ = 8;
     std::optional<rt::ExecutionTicket> held_binding_;
@@ -406,7 +419,8 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
 }
 
 void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& definition,
-                              q4::SampleKind fault, bool calibration = false) {
+                              q4::SampleKind fault, bool calibration = false,
+                              bool draft_overflow = false) {
     auto spec = contract();
     if (calibration) {
         spec.shape.max_concurrency = 1;
@@ -415,7 +429,7 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
         spec.batches = std::make_shared<const models::BatchExecutionPlan>(
             models::make_batch_execution_spec(1, 1, false));
     }
-    Executor executor(spec, fault);
+    Executor executor(spec, fault, draft_overflow);
     executor.hold_poll = !calibration;
     q4::Session session(q4::prepare_session(definition, packed_plan(spec)), executor);
     EngineOptions options;
@@ -521,8 +535,8 @@ int main(int argc, char** argv) {
         if (argc == 3) {
             const auto definition = q4::read_definition(artifact::Reader(argv[1]));
             const std::string_view name(argv[2]);
-            if (name == "capture")
-                engine_numerical_failure(definition, q4::SampleKind::None);
+            if (name == "capture" || name == "draft-capture")
+                engine_numerical_failure(definition, q4::SampleKind::None, false, name == "draft-capture");
             else if (name == "calibration-prefill" || name == "calibration-decode")
                 engine_numerical_failure(definition, name == "calibration-prefill" ? q4::SampleKind::FirstToken
                                                                                    : q4::SampleKind::NextToken, true);

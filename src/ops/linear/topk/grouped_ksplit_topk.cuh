@@ -1,5 +1,5 @@
 #pragma once
-#include "ops/common/cuda/checked_score.cuh"
+#include "ops/common/cuda/reduce.cuh"
 
 #include "ops/linear/topk/workspace.h"
 
@@ -38,8 +38,7 @@ grouped_ksplit_topk_consume(const float* scores, GroupedKSplitTopKStorage<Capaci
         if (lane < kLinearTopK) {
             const int row = row_begin + lane;
             if (row < valid_rows) {
-                key[0] = common::checked_score_id_order_key(scores[lane * TileColumns + column],
-                                                            row);
+                key[0] = common::score_id_order_key(scores[lane * TileColumns + column], row);
             }
         } else {
             key[0] = storage.top_keys[column][lane - kLinearTopK];

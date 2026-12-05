@@ -9,7 +9,7 @@ namespace {
 using namespace ninfer;
 using namespace ninfer::test;
 
-int vocabulary_failure(int width) {
+int vocabulary_failure(int width, bool checked = true) {
     constexpr int rows = 4096, batch = 3, ranks = 2, domain = ranks * rows - 1;
     constexpr int cap = 20, mask_words = (domain + 31) / 32;
     auto& device = cuda_environment().context;
@@ -35,8 +35,9 @@ int vocabulary_failure(int width) {
     const auto mask_index = (width - 1) * mask_words + (rows - 1) / 32;
     auto x = to_device(scores), mask = to_device(masks);
     const std::vector<ops::SamplingConfig> host_configs{
-        {.temperature = 0.75f, .top_k = 4, .presence_penalty = 0.25f,
-         .mask = {static_cast<const std::uint32_t*>(mask.data()), mask_words}},
+        {.temperature = checked ? 0x1.8p-26f : 0.0f, .top_k = 2, .presence_penalty = 0.25f,
+         .mask = {static_cast<const std::uint32_t*>(mask.data()), mask_words},
+         .check_numerics = checked},
         {}, {}};
     auto cfg = to_device(host_configs);
     const auto* configs = static_cast<const ops::SamplingConfig*>(cfg.data());
@@ -107,7 +108,8 @@ int vocabulary_failure(int width) {
     for (const auto [injected, masked] : std::array<std::pair<std::uint16_t, bool>, 6>{
              {{0xff80, true}, {0xff80, false}, {0x7fc0, true}, {0x7fc0, false},
               {0x7f80, false}, {f32_to_bf16(-5), false}}}) {
-        const bool bad = !std::isfinite(bf16_to_f32(injected));
+        const bool bad = injected == 0x7fc0 || injected == 0x7f80;
+        const int terminal = !bad || masked ? selected(width - 1) : checked ? -1 : rows - 1;
         x.copy_from_host(&injected, sizeof(injected), fault * sizeof(injected));
         const auto word = masked ? ~(1U << ((rows - 1) % 32)) : UINT32_MAX;
         mask.copy_from_host(&word, sizeof(word), mask_index * sizeof(word));
@@ -115,7 +117,7 @@ int vocabulary_failure(int width) {
         device.synchronize();
         if (width == 1) {
             failures += verify_exact("target sample isolation", from_device<int>(ids.data(), batch),
-                                     std::vector<int>{bad && !masked ? -1 : selected(0), selected(0), 0});
+                                     std::vector<int>{terminal, selected(0), 0});
             failures += verify_exact("MTP safe proposal",
                                      from_device<int>(proposal_ids.data(), batch),
                                      std::vector<int>{bad ? 0 : selected(0), selected(0), 0});
@@ -125,7 +127,8 @@ int vocabulary_failure(int width) {
         } else {
             std::vector<int> expected(width * batch);
             for (int col = 0; col < width; ++col) {
-                expected[col] = bad && !masked ? (col ? 0 : -1) : selected(col);
+                expected[col] = terminal < 0 ? (col ? 0 : -1)
+                                : col == width - 1 ? terminal : selected(col);
                 expected[width + col] = selected(col);
             }
             for (const auto* result : {&ids, &sparse_ids})
@@ -134,7 +137,7 @@ int vocabulary_failure(int width) {
             for (const auto* result : {&counts, &sparse_counts})
                 failures += verify_exact("speculative extent isolation",
                                          from_device<int>(result->data(), batch),
-                                         std::vector<int>{bad && !masked ? 1 : width, width, 0});
+                                         std::vector<int>{terminal < 0 ? 1 : width, width, 0});
         }
     }
     return failures + ids.verify_guards("target IDs") + sparse_ids.verify_guards("sparse IDs") +
@@ -157,7 +160,7 @@ int selector_failure(int steps) {
     auto succ = to_device(std::vector<std::uint16_t>(hidden * domain));
     auto anchors = to_device(std::vector<int>(batch, 1));
     auto positions = to_device(std::vector<int>(batch, 40));
-    auto cfg = to_device(std::vector<ops::SamplingConfig>(batch));
+    auto cfg = to_device(std::vector<ops::SamplingConfig>(batch, {.check_numerics = true}));
     GuardedDeviceBuffer out(steps * batch * 4), prob(ids.size() * 4), conf(steps * batch * 4);
     const auto bytes = ops::candidate_selector_path_workspace_capacity_bytes(
         ops::CandidateSelectorInput::Candidates, steps, steps, batch, batch);
@@ -183,9 +186,10 @@ int selector_failure(int steps) {
     executable.instantiate(definition);
     int failures = 0;
     const int fault = candidates + candidates - 1; // step 1, a non-winning candidate
-    for (int phase = 0; phase < 3; ++phase) {
+    for (int phase = 0; phase < 4; ++phase) {
         const int token = phase == 0 ? domain + 123 : ids[fault];
-        const float score = phase == 1 ? -std::numeric_limits<float>::infinity() : scores[fault];
+        const float score = phase == 1 ? std::numeric_limits<float>::infinity()
+                            : phase == 2 ? -std::numeric_limits<float>::infinity() : scores[fault];
         choices.copy_from_host(&token, sizeof(token), fault * sizeof(token));
         unary.copy_from_host(&score, sizeof(score), fault * sizeof(score));
         executable.launch(cuda.stream());
@@ -210,7 +214,7 @@ int selector_failure(int steps) {
 } // namespace
 
 void add_numerical_failure_cases(ninfer::test::OpSuite& suite) {
-    suite.add("numerical-failure/sample", [] { return vocabulary_failure(1); });
-    suite.add("numerical-failure/verify", [] { return vocabulary_failure(3); });
+    suite.add("numerical-failure/sample", [] { return vocabulary_failure(1) + vocabulary_failure(1, false); });
+    suite.add("numerical-failure/verify", [] { return vocabulary_failure(3) + vocabulary_failure(3, false); });
     suite.add("numerical-failure/dflash2", [] { return selector_failure(3) + selector_failure(7); });
 }

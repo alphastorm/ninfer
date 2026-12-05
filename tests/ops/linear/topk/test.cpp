@@ -677,10 +677,10 @@ int nonfinite_full2048() {
     cuda_synchronize();
     const auto tokens = from_device<int>(ids.data(), kTopK * columns);
     const auto values = from_device<float>(scores.data(), kTopK * columns);
-    int failures = tokens[0] != fault_row || !std::isnan(values[0]);
-    for (int i = 0; i < kTopK; ++i)
-        failures += tokens[kTopK + i] != i || values[kTopK + i] != 0.0f;
-    if (failures) std::cerr << "draft-head overflow was dropped or affected a healthy column\n";
+    int failures = 0;
+    for (int i = 0; i < kTopK * columns; ++i)
+        failures += tokens[i] != i % kTopK || values[i] != 0.0f;
+    if (failures) std::cerr << "losing draft-head overflow displaced finite candidates\n";
     return failures + ids.verify_guards("draft-head IDs") +
            scores.verify_guards("draft-head scores");
 }

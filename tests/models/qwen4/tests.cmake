@@ -81,7 +81,7 @@ add_test(NAME ninfer_qwen4_packed_prefill_test
     $<TARGET_FILE:ninfer_qwen4_packed_prefill_test>)
 set_tests_properties(ninfer_qwen4_packed_prefill_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
 ninfer_bounded_host_test(ninfer_qwen4_packed_prefill_test ninfer_qwen4_packed_prefill_test)
-foreach(case IN ITEMS capture calibration-prefill calibration-decode)
+foreach(case IN ITEMS capture draft-capture calibration-prefill calibration-decode)
   set(test ninfer_qwen4_numerical_${case}_test)
   add_test(NAME ${test} COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
     $<TARGET_FILE:ninfer_qwen4_packed_prefill_test> ${case})

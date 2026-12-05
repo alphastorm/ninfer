@@ -51,6 +51,11 @@ struct WorkRow {
     bool sample                     = false;
     // An exact prefix hit can sample this frontier without another forward.
     bool retain_sample = false;
+
+    // Zero-token hits reuse a previously checked image and write no new state.
+    [[nodiscard]] bool check_prefill_state(bool dflash) const {
+        return !ids.empty() && (!sample || dflash);
+    }
 };
 
 struct PlePrefetch {
@@ -111,7 +116,7 @@ struct RowResult {
     std::uint32_t dead_positions = 0;
     std::vector<float> draft_confidences;
     std::optional<float> target_top1_probability;
-    bool nonfinite_hidden = false; // Unsampled prefill frontier.
+    bool nonfinite_state = false; // Retained hidden or materialized draft KV.
 
     [[nodiscard]] std::optional<RequestErrorKind> generation_failure(
         std::uint32_t public_tokens) const;

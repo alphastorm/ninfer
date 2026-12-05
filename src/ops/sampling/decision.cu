@@ -1,6 +1,8 @@
 #include "ninfer/ops/sampling.h"
 #include "ops/sampling/kernels/distribution.cuh"
 #include "ops/sampling/kernels/operands.h"
+#include "ops/sampling/kernels/support.h"
+#include "ops/sampling/kernels/sparse_draw.h"
 
 namespace ninfer::ops {
 namespace {
@@ -37,7 +39,7 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
             best = warp_max_key_16(key);
         }
         if (rank == 0) {
-            if (best && !is_numerical_failure_key(best)) {
+            if (usable_winner(best, cfg.check_numerics)) {
                 s.size             = 1;
                 s.scores[0]        = score_from_order_key(best);
                 s.ids[0]           = id_from_order_key(best);
@@ -46,14 +48,6 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
                 s.size = 0;
             }
         }
-        __syncwarp();
-        return;
-    }
-
-    const auto shard_best =
-        rank < ranks ? first[std::int64_t(rank) * batch * tokens * width] : 0ULL;
-    if (__any_sync(kFullWarpMask, is_numerical_failure_key(shard_best))) {
-        if (rank == 0) s.size = 0;
         __syncwarp();
         return;
     }
@@ -113,13 +107,17 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
 
     const float max_s =
         ranks <= 2 ? __shfl_sync(kFullWarpMask, score_from_order_key(lane_key), 0) : s.scores[0];
+    if (cfg.check_numerics && !isfinite(max_s)) {
+        if (rank == 0) s.size = 0;
+        __syncwarp();
+        return;
+    }
     const float inv_temp = 1.0f / cfg.temperature;
     const float m = max_s * inv_temp;
     if (rank < count) {
         const float score = ranks <= 2 ? score_from_order_key(lane_key) : s.scores[rank];
-        const float offset = cfg.recover_scale_overflow && !isfinite(m)
-                                 ? scaled_score_difference(score, max_s, cfg.temperature)
-                                 : score * inv_temp - m;
+        // Nonfinite losers in the original total order have no probability mass.
+        const float offset = sampling_score_offset(cfg, score, max_s, inv_temp, m);
         s.probabilities[rank] = __expf(offset);
     }
     __syncwarp();
@@ -142,13 +140,14 @@ __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch
     }
 
     const int width = cap + RelativeLse;
+    const bool checked = proposal || (configs && configs[row].check_numerics);
     const bool greedy = !configs || !(configs[row].temperature > 0.0f);
     if (greedy) {
         if (ranks == 1) {
             if (lane == 0) {
                 const auto* record = keys + std::int64_t(row) * width;
                 const auto best    = record[0];
-                const bool valid   = best && !is_numerical_failure_key(best);
+                const bool valid   = usable_winner(best, checked);
                 output[row]        = valid ? id_from_order_key(best) : (proposal ? 0 : -1);
                 if constexpr (RelativeLse) {
                     probabilities[row] =
@@ -162,10 +161,10 @@ __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch
             lane < ranks ? keys + (std::int64_t(lane) * batch + row) * width : nullptr;
         const auto rank_key = record ? record[0] : 0ULL;
         const auto best     = warp_max_key_16(rank_key);
-        const bool valid    = best && !is_numerical_failure_key(best);
+        const bool valid    = usable_winner(best, checked);
         if constexpr (RelativeLse) {
             float mass = 0.0f;
-            if (valid && rank_key) {
+            if (valid && usable_winner(rank_key, checked)) {
                 const float offset = scaled_score_difference(score_from_order_key(rank_key),
                                                              score_from_order_key(best), 1.0f);
                 mass = __expf(offset + __uint_as_float(static_cast<unsigned int>(record[cap])));
@@ -184,7 +183,7 @@ __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch
         float mass = 0.0f;
         if (s.size && lane < ranks) {
             const auto* record = keys + (std::int64_t(lane) * batch + row) * width;
-            if (record[0]) {
+            if (usable_winner(record[0], checked)) {
                 const float offset = scaled_score_difference(score_from_order_key(record[0]),
                                                              s.scores[0], cfg.temperature);
                 mass = __expf(offset + __uint_as_float(static_cast<unsigned int>(record[cap])));
@@ -221,6 +220,7 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
     if (col <= extent) {
         distribution(keys, cap, drafts_count + 1, batch, ranks, row, col, cfg, s);
         if (lane == 0) {
+            if (!s.size && !cfg.check_numerics) asm volatile("trap;");
             int terminal = kFailedColumn;
             if (s.size) {
                 terminal       = -1;
@@ -253,7 +253,7 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
         int accepted = 0;
         int terminal = -1;
         for (int c = 0; c <= extent; ++c) {
-            if (terminals[c] == kFailedColumn) {
+            if (cfg.check_numerics && terminals[c] == kFailedColumn) {
                 accepted = 0;
                 terminal = -1;
                 break;
@@ -301,6 +301,7 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
     if (col <= extent) {
         auto& s = supports[col];
         distribution(keys, cap, d + 1, batch, ranks, row, col, cfg, s);
+        if (!s.size && !cfg.check_numerics) asm volatile("trap;");
         bool reject = false;
         int selected = -1;
         if (s.size) {
@@ -318,7 +319,8 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
                     const float qd    = warp_sum(own_id == draft ? own_q : 0.0F);
                     const float u     = sampling_uniform(cfg.seed, position + col + 1,
                                                          kSamplePurposeSpeculativeAccept, 0);
-                    reject            = !(pd >= qd || u * qd < pd);
+                    const bool empty = qd == 0.0f && __all_sync(kFullWarpMask, own_q == 0.0f);
+                    reject = reject_sparse_proposal(pd, qd, u, empty);
                     if (reject) {
                         float qt = 0;
 #pragma unroll
@@ -358,7 +360,7 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
     }
     __syncthreads();
     if (col == 0) {
-        if (__any_sync(kFullWarpMask, lane <= extent && terminal[lane] < 0)) {
+        if (cfg.check_numerics && __any_sync(kFullWarpMask, lane <= extent && terminal[lane] < 0)) {
             speculative_sparse_warp_store(drafts, d, row, 0, -1, licensed, counts);
             return;
         }

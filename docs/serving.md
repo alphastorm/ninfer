@@ -1051,7 +1051,8 @@ they do not infer request behavior from process-global counter deltas.
 `requested_reasoning_effort` and `preserve_thinking` record the explicit options, or `null` when
 unspecified. `enable_thinking` records whether the response starts in thinking mode.
 
-Non-finite Qwen4 prefill hidden state, unmasked logits or invalid generated tokens fail only the affected request with HTTP 500
+Qwen4 checks the retained prefill hidden state and live DFlash2 cache before sharing a prefix.
+A non-finite frontier, non-finite winning score or invalid generated token fails only the affected request with HTTP 500
 (a stream error if headers have already been sent). The OpenAI error code and request-log code
 are `numerical_failure`. The failed generation cannot be continued or checkpointed. Other
 requests in the batch and later requests continue on the same Engine. Internal execution or

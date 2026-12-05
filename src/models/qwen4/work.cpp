@@ -15,7 +15,7 @@ std::optional<RequestErrorKind> RowResult::generation_failure(std::uint32_t publ
         return token < 0 || static_cast<std::uint32_t>(token) >= public_tokens;
     };
     const auto probability = [](float value) { return value >= 0.0f && value <= 1.0f; };
-    if (nonfinite_hidden || std::ranges::any_of(tokens, invalid_token) ||
+    if (nonfinite_state || std::ranges::any_of(tokens, invalid_token) ||
         !std::ranges::all_of(draft_confidences, probability) ||
         (target_top1_probability && !probability(*target_top1_probability)))
         return RequestErrorKind::NumericalFailure;
@@ -522,7 +522,7 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
                 throw std::invalid_argument("invalid Qwen4 generated-prefix commit");
         } else {
             const auto processed = scoring ? source.ids.size() : results[b].processed;
-            const bool failed = prefill && results[b].nonfinite_hidden;
+            const bool failed = prefill && results[b].nonfinite_state;
             if ((row.cancelled && row.failed) || (!row.cancelled && row.failed != failed) ||
                 ((row.cancelled || row.failed) ? (!row.terminal || row.accepted != 0)
                                                : row.accepted != processed))

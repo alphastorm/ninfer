@@ -148,6 +148,6 @@ if __name__ == "__main__":
         path = Path(directory) / "model.ninfer"
         fixture(path)
         args = sys.argv[2:]
-        if args and args[0] not in {"capture", "calibration-prefill", "calibration-decode"}:
+        if args and args[0] not in {"capture", "draft-capture", "calibration-prefill", "calibration-decode"}:
             args.append(directory)  # Durable checkpoint directory.
         subprocess.run([sys.argv[1], str(path), *args], check=True)

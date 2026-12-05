@@ -40,9 +40,9 @@ struct SamplingConfig {
     unsigned long long seed = 0;
     const std::int32_t* token_counts = nullptr; // device [token_domain] i32, or null
     SamplingMask mask;
-    // Center first if scaling the maximum overflows. Otherwise keep the original
-    // FP32 rounding (and therefore the seeded draw) on every model family.
-    bool recover_scale_overflow = false;
+    // Opt into row-local numerical failures and centered stochastic weights.
+    // Default consumers use the original ordering, arithmetic and error contract.
+    bool check_numerics = false;
 };
 
 // Candidate words are stored as I64 but ordered and communicated as unsigned 64-bit integers.
@@ -92,8 +92,6 @@ enum class CandidateFormat : std::uint8_t {
  * overlay drafts[0:t,b] for column t (n[b]<=min(T,D+1)). Missing candidates, locally empty
  * masks, padding IDs and inactive columns produce zero words. Inactive columns read neither
  * logits, configs, draft values nor referenced mask/count storage.
- * A nonfinite logit in an active column's unmasked token domain, or a
- * nonfinite adjusted score emits a leading fault key that outranks all finite keys.
  *
  * All tensors belong to execution.device(); `out` overlaps no input, config or referenced
  * storage. Workspace is caller-owned, disjoint from operands, and sized for at least T*B
@@ -117,7 +115,7 @@ void vocabulary_candidates(const Tensor& logits, std::int32_t token_begin,
  * counter-based RNG key (configs[b].seed, logical_positions[b], purpose).
  *
  * Output `output` is contiguous Device I32 [B] holding the global ID, or -1 when all ranks
- * have empty support or any rank reports a numerical fault. Optional `top1_probabilities`
+ * have empty support or a checked row has a nonfinite global winner. Optional `top1_probabilities`
  * is contiguous Device FP32 [B] and receives the full-domain pre-filter top-1 softmax
  * probability (zero if no sample). When empty, Keys-only records are consumed.
  *
@@ -147,8 +145,9 @@ void propose_vocabulary_candidates(const Tensor& candidates, Tensor& drafts, Ten
  * Greedy rows accept matching target IDs. Stochastic rows use the one-hot proposal law:
  * accept draft j with probability p_j(draft_j), sample normalized p_j with draft_j removed
  * on first rejection, otherwise sample the bonus column. RNG uses base_positions[b]+j+1 with
- * kSamplePurposeSpeculative{Accept,Correction,Bonus}. Fault or empty support in
- * any active column writes a single -1 token and no accepted drafts for the row.
+ * kSamplePurposeSpeculative{Accept,Correction,Bonus}. Each consumed column must have nonempty
+ * support. Checked rows report a nonfinite winner or empty support in any active column
+ * as a single -1 token and no accepted drafts.
  *
  * Writes contiguous I32 `licensed_tokens` [W,B] (accepted prefix, correction/bonus, then zeros)
  * and `licensed_counts` [B] (= accepted + 1). `live_rows` is empty or contiguous I32 [B] (0/1);

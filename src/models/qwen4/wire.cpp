@@ -353,7 +353,7 @@ void encode_result(Encoder& out, const Result& result) {
                     out.u32(r.accepted_drafts);
                     integers(out, r.tokens);
                     out.u32(r.dead_positions);
-                    out.boolean(r.nonfinite_hidden);
+                    out.boolean(r.nonfinite_state);
                     out.u64(r.draft_confidences.size());
                     for (const auto value : r.draft_confidences) out.f32(value);
                     out.boolean(r.target_top1_probability.has_value());
@@ -400,7 +400,7 @@ Result decode_result(Decoder& in) {
             r.accepted_drafts = in.u32();
             r.tokens          = integers<TokenId>(in);
             r.dead_positions  = in.u32();
-            r.nonfinite_hidden = in.boolean();
+            r.nonfinite_state = in.boolean();
             r.draft_confidences.resize(in.count(4));
             for (auto& value : r.draft_confidences) value = in.f32();
             if (in.boolean()) r.target_top1_probability = in.f32();

@@ -1,20 +1,11 @@
 #pragma once
 
 #include "ops/common/cuda/reduce.cuh"
+#include "ops/common/numeric/math.h"
 
 #include <limits>
 
 namespace ninfer::ops::common {
-
-// A finite FP32 difference can overflow before division when the scores have
-// opposite signs. Widen only that subtraction and division.
-__device__ __forceinline__ float scaled_score_difference(float value, float maximum,
-                                                         float temperature) {
-    const float difference = value - maximum;
-    if (difference == -CUDART_INF_F && isfinite(value))
-        return static_cast<float>((double(value) - double(maximum)) / double(temperature));
-    return difference / temperature;
-}
 
 struct SoftmaxMass {
     float maximum = -std::numeric_limits<float>::infinity();

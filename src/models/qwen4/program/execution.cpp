@@ -31,7 +31,7 @@ ops::SamplingConfig sampling_config(const ResolvedSamplingParameters& p) {
             .frequency_penalty = p.frequency_penalty,
             .seed              = p.seed,
             .mask              = {},
-            .recover_scale_overflow = true};
+            .check_numerics    = true};
 }
 
 void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::uint32_t tokens) {
@@ -461,20 +461,31 @@ void RankProgramImpl::after_main() {
     }
     if (f.timer_started) prefill_timer.record_stop();
     if (source && source->kind == ForwardKind::Prefill) {
-        // No token is generated at a capture frontier. Validate the same final
-        // hidden column the zero-token resume would use, before reporting progress.
+        // Check the actual stored frontier before the Session can adopt or share it.
         // Output counts are otherwise unused by prefill, including mixed batches.
         const auto& io = resources.buffers();
+        const auto check = [&](std::size_t b) {
+            return f.rows[b].check_prefill_state(bool(parameters.draft));
+        };
         for (std::size_t b = 0; b < f.rows.size();) {
-            if (f.rows[b].sample) {
+            if (!check(b)) {
                 ++b;
                 continue;
             }
             const auto first = b;
-            while (b < f.rows.size() && !f.rows[b].sample) ++b;
+            while (b < f.rows.size() && check(b)) ++b;
             const auto count = b - first;
             auto flags = device_tensor(*io.output_counts).slice(0, first, count);
             ops::nonfinite_columns(f.sample.slice(1, first, count), flags, cuda);
+            if (parameters.draft) {
+                for (auto i = first; i < b; ++i) {
+                    const auto& row = f.rows[i];
+                    const auto dest = row.states.at(parameters.profile->local.rank).destination;
+                    ops::check_draft_window(resources.states->draft(), dest,
+                                            row.main_frontier + row.ids.size(),
+                                            flags.slice(0, i - first, 1), cuda);
+                }
+            }
             const auto offset = io.output_counts->region.offset - io.sampled_ids->region.offset +
                                 first * sizeof(std::int32_t);
             copy_bytes_async(resources.egress().subspan(offset, flags.bytes()),

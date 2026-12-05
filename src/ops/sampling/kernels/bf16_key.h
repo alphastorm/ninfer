@@ -12,9 +12,7 @@ __host__ __device__ constexpr unsigned int sampling_bf16_tile_sort_key(unsigned 
                                                                         bool included) {
     if (!included) return 0;
     if ((bits & 0x7fffu) == 0) bits = 0;
-    const unsigned int ordered = (bits & 0x7f80u) == 0x7f80u ? 0xffffu
-                                 : (bits & 0x8000u) ? ((~bits) & 0xffffu)
-                                                    : (bits ^ 0x8000u);
+    const unsigned int ordered = (bits & 0x8000u) ? ((~bits) & 0xffffu) : (bits ^ 0x8000u);
     return (ordered << S::kSamplingTileIndexBits) | (S::kSamplingTileIndexMask - tile_index);
 }
 

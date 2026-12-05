@@ -1,5 +1,9 @@
 ninfer_add_test(ninfer_sampling_masked_finite_winner_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/masked_key.cpp" LIBRARIES CUDA::cudart)
+ninfer_add_test(ninfer_sampling_tiny_temperature_test BOUNDED_HOST
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/tiny_temperature.cpp" LIBRARIES CUDA::cudart)
+ninfer_add_test(ninfer_sampling_empty_proposal_test BOUNDED_HOST
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/empty_proposal.cpp" LIBRARIES CUDA::cudart)
 
 ninfer_add_op_test(ninfer_sampling_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/main.cpp"

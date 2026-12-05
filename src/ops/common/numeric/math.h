@@ -3,6 +3,7 @@
 #include <type_traits>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 #if defined(__CUDACC__)
@@ -12,6 +13,15 @@
 #endif
 
 namespace ninfer::ops::common {
+
+// Subtract before scaling: the maximum's weight is exactly one. Opposite-sign
+// finite extremes can overflow that subtraction; widen only in that case.
+NINFER_KERNEL_HD inline float scaled_score_difference(float value, float maximum, float temperature) {
+    const float difference = value - maximum;
+    if (difference == -std::numeric_limits<float>::infinity() && std::isfinite(value))
+        return static_cast<float>((double(value) - double(maximum)) / double(temperature));
+    return difference / temperature;
+}
 
 // Exact division for numerator and positive divisor in [0, 2^31). The bounded
 // numerator keeps the high-product addition representable in 32 bits.

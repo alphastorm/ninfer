@@ -19,7 +19,7 @@ void SessionImpl::finish_result(ComputeResult result) {
     for (std::size_t b = 0; b < tx.members.size(); ++b) {
         const auto& row    = tx.result->rows[b];
         const bool sampled = !row.tokens.empty();
-        needs_decision |= sampled || row.nonfinite_hidden;
+        needs_decision |= sampled || row.nonfinite_state;
         if (prefill) {
             const auto& work = tx.rows[b];
             const auto& s    = sequence(tx.members[b]);
@@ -31,7 +31,7 @@ void SessionImpl::finish_result(ComputeResult result) {
                             s.reused ? PrefixReusePath::Checkpoint : PrefixReusePath::Root},
                 .processed_prompt_tokens = row.processed,
                 .complete                = sampled,
-                .capture_ready           = !row.nonfinite_hidden && s.capture &&
+                .capture_ready           = !row.nonfinite_state && s.capture &&
                                            s.captures[s.next_capture].frontier == end,
             });
         }

@@ -124,7 +124,7 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
     auto confidences = device_tensor(*buffers.draft_confidences).slice(1, step, 1).view({batch});
     vocabulary().propose_greedy(logits.view({logits.ne[0], 1, batch}),
                                 device_tensor(frame.draft_steps[step].valid_columns), ids,
-                                confidences);
+                                confidences, /*check_numerics=*/true);
 }
 
 Tensor RankProgramImpl::draft_proposals(std::int32_t batch, std::int32_t columns) {
