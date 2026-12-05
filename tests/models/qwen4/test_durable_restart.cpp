@@ -2,8 +2,6 @@
 #include "test_durable_files.h"
 #include "models/common/qwen/frontend/test_access.h"
 #include "models/qwen4/session/durable_layout.h"
-#include "runtime/engine/rank_price_profile.h"
-#include "runtime/engine/speculative_calibration.h"
 #include "runtime/executor/local_executor.h"
 
 #include <chrono>
@@ -96,14 +94,10 @@ Generation generate(q4::Session& s, qwen::PreparedPrompt prompt,
         }
     }
     while (!cut && g.tokens.size() < target) {
+        // Fixed speculation with an explicit remaining budget bypasses the timing model.
         const runtime::RoundBudget budget{target - static_cast<unsigned>(g.tokens.size())};
         reserve(q4::ExecutionUnitKind::Decode, budget.generated_tokens_remaining);
-        // The wrap fixture needs an actual draft to cut, regardless of whether the
-        // pinned adaptive table would select ordinary decode at that frontier.
-        const auto drafts = std::min(dflash2_window, budget.generated_tokens_remaining - 1);
-        const auto submitted = partial ? s.start_decode_extents({&seq, 1}, {&drafts, 1})
-                                       : s.start_decode({&seq, 1}, {&budget, 1});
-        require(submitted.has_value(), "decode submission failed");
+        require(s.start_decode({&seq, 1}, {&budget, 1}).has_value(), "decode submission failed");
         accept(next<q4::PendingBatch>(s), true);
     }
     require(!partial || cut, "workload did not partially accept a draft");
@@ -184,7 +178,6 @@ int main(int argc, char** argv) try {
     std::string mode(argv[1]), backend(argv[3]);
     const bool exporting = mode == "export";
     const bool importing = mode == "import";
-    const bool pin_prices = backend == "dflash2" && (exporting || importing);
     const fs::path root(argv[2]);
     auto device = std::make_unique<DeviceContext>();
     EngineOptions o;
@@ -200,22 +193,12 @@ int main(int argc, char** argv) try {
     o.speculative = {selected_backend == "none" ? SpeculativeBackend::None :
                      selected_backend == "mtp" ? SpeculativeBackend::Mtp : SpeculativeBackend::DFlash2,
                      selected_backend == "none" ? 0U : selected_backend == "mtp" ? 1U : dflash2_window,
-                     // Fixed MTP with an explicit budget never consults the timing model.
-                     ProposalHead::Full, backend == "dflash2" ? SpeculativeLengthPolicy::Adaptive
-                                                               : SpeculativeLengthPolicy::Fixed};
+                     ProposalHead::Full, SpeculativeLengthPolicy::Fixed};
     artifact::Reader reader(path);
     q4::Startup startup(reader, reader, o, device->device());
     auto selected = test::flash_next::plan_rank(startup, *device, o);
     auto control = q4::plan_session(selected.sequence);
     auto model = startup.materialize(*device, selected, {});
-    LoadSummary load_summary;
-    if (pin_prices) {
-        const auto table = root / "speculative-cost.json";
-        (exporting ? o.save_speculative_cost_table : o.speculative_cost_table) = table;
-        startup.describe_load(load_summary, *model);
-        load_summary.prefill_signature = startup.prefill_signature(selected.preparation, selected.chunk);
-        load_summary.price_rank_profiles.push_back(runtime::rank_price_profile(*device, selected));
-    }
     auto instance = std::make_unique<runtime::RankModelInstance<q4::RuntimeTypes>>(
         std::move(model), startup.profile);
     instance->program = std::make_unique<q4::RankProgram>(instance->parameters,
@@ -226,24 +209,6 @@ int main(int argc, char** argv) try {
     runtime::LocalExecutor<q4::RuntimeTypes> executor(std::move(worker), {1}, 1);
     q4::Session s(q4::prepare_session(startup.definition(), std::move(control)), executor);
     auto frontend = startup.frontend(o);
-    if (pin_prices) {
-        const auto constraints = s.calibration_constraints();
-        if (exporting) {
-            struct CalibrationInput {
-                using ModelContract = q4::RuntimeTypes;
-                qwen::Frontend& frontend;
-                runtime::LocalExecutor<q4::RuntimeTypes>* executor;
-                q4::Session* session;
-            } calibration{frontend, &executor, &s};
-            executor.bind_to_current_thread();
-            require(runtime::calibrate_speculative(calibration, {}, constraints).has_value(),
-                    "DFlash2 cost calibration did not measure a fit");
-            empty(s);
-        }
-        const EngineDescription execution{.ranks = {executor.rank_descriptions().front()}};
-        s.startup_cost_model().pin_startup_table(o, execution, load_summary,
-            startup.definition()->artifact_id(), s.decode_target_widths(), constraints);
-    }
     const auto* layout = s.checkpoint_layout();
     require(layout, "missing local rank binding");
     const auto ring = layout->draft_ring.empty() ? 0 : layout->draft_ring[0].capacity;

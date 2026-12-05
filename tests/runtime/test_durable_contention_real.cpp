@@ -1,6 +1,7 @@
 #include "test_durable_gpu_fixture.h"
 #include <array>
 #include <iostream>
+#include <optional>
 
 namespace {
 using namespace ninfer;
@@ -9,8 +10,7 @@ using namespace test::checkpoint;
 constexpr std::array<std::uint32_t, 2> fork_lengths{20, 16};
 
 EngineOptions pin_prices(std::uint64_t host_bytes, const fs::path& table) {
-    // The price key includes the Host arena capacity. Measure once per geometry,
-    // then load that pin in each DFlash2 workload engine with that geometry.
+    // Price pins require Adaptive. Use this only for the matched Host ID comparison.
     auto o = options(host_bytes);
     o.speculative.length_policy = SpeculativeLengthPolicy::Adaptive;
     o.save_speculative_cost_table = table;
@@ -28,6 +28,13 @@ EngineOptions pin_prices(std::uint64_t host_bytes, const fs::path& table) {
 auto submit_forks(Engine& engine) {
     return std::array{engine.submit(named(engine), generation(fork_lengths[0])),
                       engine.submit(named(engine, " Then list the next two."), generation(fork_lengths[1]))};
+}
+
+void require_fixed_verification(const EngineOptions& o, const GenerationResult& result) {
+    if (o.speculative.length_policy != SpeculativeLengthPolicy::Fixed) return;
+    const auto& stats = result.stats.speculative;
+    require(stats.proposed_tokens && stats.drafted_tokens && stats.rounds,
+            "fixed DFlash2 C2 fork did not draft and verify a proposal");
 }
 
 struct SerialSample {
@@ -69,9 +76,9 @@ using ForkIds = std::array<std::vector<TokenId>, fork_lengths.size()>;
 struct Reference {
     Snapshot snapshot;
     std::array<std::uint32_t, 2> reused;
-    ForkIds ids{};
+    std::optional<ForkIds> ids{};
 };
-Reference run(const fs::path& root, const EngineOptions& o, bool capture_ids) {
+Reference run(const fs::path& root, const EngineOptions& o, bool capture_ids = false) {
     require(fs::create_directory(root), "gate requires a fresh output directory");
     Engine engine(o);
     seed(engine);
@@ -90,6 +97,8 @@ Reference run(const fs::path& root, const EngineOptions& o, bool capture_ids) {
             result_b.generated_token_ids.size() == fork_lengths[1] &&
             result_a.stats.reused_prompt_tokens && result_b.stats.reused_prompt_tokens &&
             exported.state == DurableExportState::Exported, "fork or export failed under C2");
+    require_fixed_verification(o, result_a);
+    require_fixed_verification(o, result_b);
     bool replaced = false;
     require(Access::publish_export(engine, digest, seed_tag, exported.captured_epoch,
         [&] { replaced = true; return true; }).state == DurableExportState::Stale && !replaced,
@@ -114,7 +123,7 @@ Reference run(const fs::path& root, const EngineOptions& o, bool capture_ids) {
     Reference reference{{identity(engine), exported.stats},
         {result_a.stats.reused_prompt_tokens, result_b.stats.reused_prompt_tokens}};
     if (capture_ids)
-        reference.ids = {std::move(result_a.generated_token_ids), std::move(result_b.generated_token_ids)};
+        reference.ids = ForkIds{std::move(result_a.generated_token_ids), std::move(result_b.generated_token_ids)};
     HeldWriter draining;
     auto last = std::async(std::launch::async, [&] {
         return Access::export_session(engine, digest, seed_tag, draining, {}, DurableSaveIntent::Final);
@@ -140,8 +149,7 @@ void import_seed(Engine& engine, const fs::path& root, const Snapshot& ref) {
             "fresh engine did not commit the complete native owner");
 }
 
-bool restore_contention(const fs::path& root, const EngineOptions& o, const Reference& ref,
-                        const ForkIds* expected_ids) {
+void restore_contention(const fs::path& root, const EngineOptions& o, const Reference& ref) {
     Engine engine(o);
     import_seed(engine, root, ref.snapshot);
     {
@@ -159,12 +167,13 @@ bool restore_contention(const fs::path& root, const EngineOptions& o, const Refe
         require(r.stats.reused_prompt_tokens == ref.reused[i] &&
                 r.generated_token_ids.size() == fork_lengths[i],
                 "restored request did not reuse or finish its fork");
-        if (expected_ids && r.generated_token_ids != (*expected_ids)[i]) {
+        require_fixed_verification(o, r);
+        if (ref.ids && r.generated_token_ids != (*ref.ids)[i]) {
             std::cerr << root.filename().string() << " C2 fork " << i + 1 << ": restored IDs differ from live\n";
             ids_match = false;
         }
     }
-    return ids_match;
+    require(ids_match, "restored C2 IDs diverged from live");
 }
 
 void serial_control(const fs::path& root, std::uint64_t export_host_bytes, std::uint64_t restore_host_bytes) {
@@ -227,22 +236,22 @@ int main(int argc, char** argv) {
         const auto* compare = std::getenv("NINFER_TEST_COMPARE_CONCURRENT_IDS");
         const bool compare_ids = compare && std::string_view(compare) == "1";
 
-        const auto host = pin_prices(host_bytes, root / "host-prices.json");
+        const auto host = options(host_bytes);
         const auto host_root = root / "host", staged_root = root / "staged";
-        const auto live = run(host_root, host, compare_ids);
-        const auto staged = run(staged_root, pin_prices(0, root / "staged-prices.json"), false);
-        require(load(host_root / "inventory.json") == load(staged_root / "inventory.json"),
-                "Host and Device-staged descriptors or delivered bytes differ");
-        // Both restores use the Host-first live geometry and pin. The staged exporter has
-        // no Host arena, so its forks are not the ID oracle even though the checkpoint matches.
-        const auto* ids = compare_ids ? &live.ids : nullptr;
-        const bool host_ids_match = restore_contention(host_root, host, live, ids);
-        const bool staged_ids_match = restore_contention(staged_root, host, staged, ids);
+        restore_contention(host_root, host, run(host_root, host));
+        restore_contention(staged_root, host, run(staged_root, options(0)));
 
-        serial_control(root / "host-serial", host_bytes, host_bytes);
-        serial_control(root / "staged-serial", 0, host_bytes);
-        if (fragment_bytes == host_bytes) fragment(host);
-        else fragment(pin_prices(fragment_bytes, root / "fragment-prices.json"));
-        require(host_ids_match && staged_ids_match, "restored C2 IDs diverged from live");
+        const auto host_serial = root / "host-serial", staged_serial = root / "staged-serial";
+        serial_control(host_serial, host_bytes, host_bytes);
+        serial_control(staged_serial, 0, host_bytes);
+        require(load(host_serial / "inventory.json") == load(staged_serial / "inventory.json"),
+                "Host and Device-staged serial descriptors or delivered bytes differ");
+        fragment(options(fragment_bytes));
+
+        if (compare_ids) {
+            const auto pinned = pin_prices(host_bytes, root / "host-prices.json");
+            const auto pinned_root = root / "host-pinned";
+            restore_contention(pinned_root, pinned, run(pinned_root, pinned, true));
+        }
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
