@@ -31,7 +31,7 @@ ops::SamplingConfig sampling_config(const ResolvedSamplingParameters& p) {
             .frequency_penalty = p.frequency_penalty,
             .seed              = p.seed,
             .mask              = {},
-            .center_before_scaling = true};
+            .recover_scale_overflow = true};
 }
 
 void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::uint32_t tokens) {

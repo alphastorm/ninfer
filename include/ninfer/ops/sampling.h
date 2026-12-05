@@ -40,9 +40,9 @@ struct SamplingConfig {
     unsigned long long seed = 0;
     const std::int32_t* token_counts = nullptr; // device [token_domain] i32, or null
     SamplingMask mask;
-    // Center before scaling to avoid overflow on extreme finite temperature/logit pairs.
-    // Off preserves the scale-then-center FP32 rounding used for existing seeded draws.
-    bool center_before_scaling = false;
+    // Center first if scaling the maximum overflows. Otherwise keep the original
+    // FP32 rounding (and therefore the seeded draw) on every model family.
+    bool recover_scale_overflow = false;
 };
 
 // Candidate words are stored as I64 but ordered and communicated as unsigned 64-bit integers.

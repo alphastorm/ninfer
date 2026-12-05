@@ -117,7 +117,7 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
     const float m = max_s * inv_temp;
     if (rank < count) {
         const float score = ranks <= 2 ? score_from_order_key(lane_key) : s.scores[rank];
-        const float offset = cfg.center_before_scaling
+        const float offset = cfg.recover_scale_overflow && !isfinite(m)
                                  ? scaled_score_difference(score, max_s, cfg.temperature)
                                  : score * inv_temp - m;
         s.probabilities[rank] = __expf(offset);
