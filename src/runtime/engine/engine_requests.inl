@@ -358,6 +358,11 @@ bool EngineCore<Instance>::prepare_completion(const std::shared_ptr<Request>& re
         finish_source_wait(request, Clock::now());
     }
     resources_.release_source(*instance_.session, request->id);
+    if (auto gate = std::move(request->checkpoint_gate)) {
+        std::lock_guard lock(gate->mutex);
+        --gate->active;
+        gate->advance();
+    }
     if (request->continuation_owner) {
         resources_.abandon(*instance_.session, request->continuation_owner);
         request->continuation_owner = 0;
@@ -605,6 +610,9 @@ bool EngineCore<Instance>::settle_terminal_requests(HostPhaseMeasurement& bounda
         }
         resources_.finish(*instance_.session, request->continuation_owner, *request->base_plan,
                           request->publication_order);
+        if (finished.checkpoint && reason != FinishReason::Cancelled && !request->cancelled.load())
+            resources_.finished_candidate(request->continuation_owner, request->checkpoint_gate,
+                                          std::move(request->checkpoint_tag));
         request->continuation_owner = 0;
         request->speculative_stats  = std::move(finished.speculative);
         request->terminal_reason.reset();

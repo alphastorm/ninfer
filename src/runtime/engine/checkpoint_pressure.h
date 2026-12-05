@@ -1,0 +1,188 @@
+#pragma once
+
+#include "runtime/engine/checkpoint_control.h"
+
+#include <condition_variable>
+#include <thread>
+
+namespace ninfer::runtime {
+
+struct CheckpointVictim {
+    std::string digest, tag;
+    auto operator<=>(const CheckpointVictim&) const = default;
+};
+
+struct CheckpointPermission {
+    bool granted = true;
+    std::shared_ptr<const void> pins;
+    std::vector<CurrentGenerationGuard> guards;
+};
+
+// One background verifier, one coalesced job per selected victim set. Answers are not
+// consumed: if a plan is replanned with different peers, the complete new plan must settle.
+class CheckpointPressure {
+    using Names = std::vector<CheckpointVictim>;
+    using Proofs = std::vector<std::unique_ptr<ReclaimableSessionProof>>;
+    enum class State { Queued, Running, Pending, Ready };
+    struct Job {
+        explicit Job(Names targets) : names(std::move(targets)) {}
+        const Names names;
+        State state = State::Queued;
+        std::uint64_t revision = 0;
+        std::optional<std::uint64_t> guard_retry;
+        Proofs proofs;
+    };
+public:
+    using Validate = std::function<bool(ReclaimableSessionProof&, const DurableLimits&)>;
+    CheckpointPressure(Validate validate, std::function<void()> wake)
+        : validate_(std::move(validate)), wake_(std::move(wake)), verifier_([this] { run(); }) {}
+    ~CheckpointPressure() {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        cv_.notify_one();
+        verifier_.join();
+    }
+    void handler(std::shared_ptr<PressureCheckpointHandler> value) {
+        std::lock_guard lock(mutex_);
+        handler_ = std::move(value);
+        jobs_.clear();
+        ++revision_;
+    }
+    void oracle(std::shared_ptr<const ReclaimableSessionOracle> value) {
+        std::lock_guard lock(mutex_);
+        oracle_ = std::move(value);
+        jobs_.clear();
+        ++revision_;
+    }
+    void notified() {
+        std::lock_guard lock(mutex_);
+        ++revision_;
+    }
+
+    // Space recovery has no terminal-loss exception and never enqueues another save.
+    // The caller executes this on its I/O thread and retains the returned readers through quota.
+    bool prove(const Names& names, const DurableLimits& limits, Proofs& out) const {
+        std::shared_ptr<const ReclaimableSessionOracle> oracle;
+        {
+            std::lock_guard lock(mutex_);
+            oracle = oracle_;
+        }
+        if (!oracle) return false;
+        for (const auto& name : names) {
+            auto proof = oracle->pin_recoverable(name.digest, name.tag);
+            if (!proof || !validate_(*proof, limits) || !proof->attest()) return false;
+            out.push_back(std::move(proof));
+        }
+        return true;
+    }
+
+    CheckpointPermission permit(Names names) {
+        if (names.empty()) return {};
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        std::lock_guard lock(mutex_);
+        auto it = std::ranges::find_if(jobs_, [&](const auto& j) { return j->names == names; });
+        if (it == jobs_.end()) {
+            // Old plans cannot keep generations pinned after the owning RAM name disappears.
+            if (jobs_.size() >= kDurableMaxPoints) jobs_.erase(jobs_.begin());
+            jobs_.push_back(std::make_shared<Job>(std::move(names)));
+            cv_.notify_one();
+            return {false};
+        }
+        auto& job = **it;
+        if (job.state == State::Pending && job.revision != revision_) {
+            job.state = State::Queued;
+            cv_.notify_one();
+        }
+        if (job.state != State::Ready) return {false};
+        CheckpointPermission result;
+        result.pins = *it;
+        result.guards.reserve(job.proofs.size());
+        for (const auto& proof : job.proofs) {
+            if (!proof) continue; // explicitly settled pressure loss
+            auto guard = proof->try_guard_current();
+            if (!guard) {
+                // Re-attest off-worker. A stale or absent generation will stay Pending
+                // awaiting an external notification, not wake itself back into verification.
+                if (job.guard_retry == revision_) {
+                    job.state = State::Pending;
+                    job.revision = revision_;
+                } else {
+                    job.guard_retry = revision_;
+                    job.state = State::Queued;
+                    cv_.notify_one();
+                }
+                return {false};
+            }
+            result.guards.push_back(std::move(guard));
+        }
+        jobs_.erase(it);
+        return result;
+    }
+
+private:
+    bool resolve(const Names& names, const std::shared_ptr<PressureCheckpointHandler>& handler,
+                 const std::shared_ptr<const ReclaimableSessionOracle>& oracle, Proofs& out) {
+        std::vector<PressureCheckpointVictim> victims;
+        victims.reserve(names.size());
+        for (const auto& name : names) victims.push_back({name.digest, name.tag});
+        if (handler) handler->save_before_eviction(victims);
+        else for (auto& victim : victims) victim.outcome = PressureCheckpointOutcome::Settled;
+        if (std::ranges::any_of(victims, [](const auto& v) {
+            return v.outcome != PressureCheckpointOutcome::Settled;
+        })) return false;
+        for (std::size_t i = 0; i < victims.size(); ++i) {
+            if (victims[i].reason != DurableReason::None) continue;
+            auto proof = oracle ? oracle->pin_recoverable(names[i].digest, names[i].tag) : nullptr;
+            if (!proof || !validate_(*proof, proof->limits()) || !proof->attest()) {
+                if (handler) handler->invalidate_saved(names[i].digest, names[i].tag);
+                return false;
+            }
+            out.push_back(std::move(proof));
+        }
+        return true;
+    }
+    void run() noexcept {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            std::shared_ptr<Job> job;
+            cv_.wait(lock, [&] {
+                if (stopping_) return true;
+                for (auto& j : jobs_) if (j->state == State::Queued) { job = j; return true; }
+                return false;
+            });
+            if (stopping_) return;
+            job->state = State::Running;
+            job->revision = revision_;
+            auto handler = handler_;
+            auto oracle = oracle_;
+            lock.unlock();
+            Proofs proofs;
+            bool ready = false;
+            try { ready = resolve(job->names, handler, oracle, proofs); } catch (...) {}
+            if (!ready) proofs.clear();
+            lock.lock();
+            job->proofs = std::move(proofs);
+            job->state = ready ? State::Ready : State::Pending;
+            const bool wake = (ready || job->revision != revision_) &&
+                              std::ranges::find(jobs_, job) != jobs_.end();
+            lock.unlock();
+            if (wake) wake_();
+            lock.lock();
+        }
+    }
+    Validate validate_;
+    std::function<void()> wake_;
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<std::shared_ptr<Job>> jobs_;
+    std::shared_ptr<PressureCheckpointHandler> handler_;
+    std::shared_ptr<const ReclaimableSessionOracle> oracle_;
+    std::uint64_t revision_ = 0;
+    bool stopping_ = false;
+    std::thread verifier_;
+};
+
+} // namespace ninfer::runtime

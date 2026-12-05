@@ -196,6 +196,8 @@ struct RequestRecord {
     nvtx::ScopedAsyncRange generation_range;
     const std::uint64_t id;
     const std::uint64_t publication_order;
+    std::shared_ptr<struct CheckpointGate> checkpoint_gate;
+    std::string checkpoint_tag;
     PreparedPrompt prompt;
     OutputSession output;
     PromptSummary prompt_summary;

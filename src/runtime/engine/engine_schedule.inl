@@ -38,6 +38,7 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                                                     bool allow_reclaim) {
     auto& decision = capture_decisions_[request->lane->value];
     if (decision && decision->sequence != *request->sequence) { decision.reset(); }
+    if (checkpoint_boundary()) return false;
     while (const auto capture = instance_.session->prepare_capture(*request->sequence)) {
         if (scheduler_.progress_owner()) {
             instance_.session->skip_capture(*request->sequence);
@@ -111,6 +112,8 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                                                         decision->reclaim, *victims)) {
                     auto quote =
                         resources_.quote_release(*instance_.session, *victims, decision->reclaim);
+                    auto permission = resources_.permit(*victims);
+                    if (!permission.granted) return false;
                     const auto retry = instance_.session->prepare_capture(
                         *request->sequence, *victims, CaptureStorage::Host);
                     if (retry && !retry->retired_points.empty()) {
@@ -144,6 +147,8 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
             victims &&
             resources_.quote_capture(*instance_.session, cost, decision->reclaim, *victims)) {
             auto quote = resources_.quote_release(*instance_.session, *victims, decision->reclaim);
+            auto permission = resources_.permit(*victims);
+            if (!permission.granted) return false;
             const auto retry = instance_.session->prepare_capture(*request->sequence, *victims,
                                                                   CaptureStorage::Device);
             if (retry && !retry->retired_points.empty()) {
@@ -324,6 +329,7 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
     if (assessment.ready()) return ReclaimProgress::Retry;
     if (assessment.waiting()) return ReclaimProgress::Deferred;
     if (assessment.impossible()) return ReclaimProgress::Blocked;
+    if (checkpoint_boundary()) return ReclaimProgress::Deferred;
     if (instance_.session->reclaim_capture_reservation(assessment)) {
         request_admission_check();
         return ReclaimProgress::Changed;
@@ -355,6 +361,8 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
             !instance_.session->releases_metadata(selection.released(), assessment)) {
             continue;
         }
+        auto permission = resources_.permit(release.sources);
+        if (!permission.granted) return ReclaimProgress::Deferred;
         bool changed = false;
         for (const auto handle : release.sources) {
             const auto owner =
@@ -376,10 +384,11 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
             return ReclaimProgress::Changed;
         }
     }
+    pause_deferred_ = false;
     if (allow_pause && pause_reclaim_victim(assessment, cursor))
         return instance_.session->has_context_operation() ? ReclaimProgress::Transferring
                                                           : ReclaimProgress::Changed;
-    return ReclaimProgress::Blocked;
+    return pause_deferred_ ? ReclaimProgress::Deferred : ReclaimProgress::Blocked;
 }
 
 template <class Instance>
@@ -395,6 +404,7 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
                                           const ContextAssessment* pressure,
                                           typename ResourceManagement::ReclaimCursor* parent) {
     if (instance_.session->has_context_operation()) { return false; }
+    if (checkpoint_boundary()) { pause_deferred_ = true; return false; }
     auto request = slots_[lane];
     if (!request || !request->sequence || instance_.session->execution_pending(*request->sequence))
         return false;
@@ -466,6 +476,8 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
             reclaim ? std::optional{resources_.quote_pause_action(*instance_.session, native_quote,
                                                                   option, victims, *reclaim)}
                     : std::nullopt;
+        auto permission = resources_.permit(victims);
+        if (!permission.granted) { pause_deferred_ = true; return false; }
         if (!instance_.session->prepare_pause(*request->sequence, option.action, victims)) {
             unavailable.push_back(option.action);
             // Native may discard unused preparation on a failed attempt. Reprice the
@@ -473,7 +485,7 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
             continue;
         }
         for (auto handle : victims) {
-            if (resources_.erase(*instance_.session, handle, reclaim->rights)) continue;
+            if (resources_.erase_permitted(*instance_.session, handle, reclaim->rights)) continue;
             const auto owner = std::find_if(paused_.begin(), paused_.end(), [&](const auto& other) {
                 return other->suspended && other->suspended->snapshot_handle() == handle;
             });
@@ -620,8 +632,9 @@ void EngineCore<Instance>::set_placement_load(Request& request,
 }
 
 template <class Instance>
-bool EngineCore<Instance>::try_admit_one(bool restoring) {
+bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
     if (instance_.session->has_context_operation()) { return false; }
+    if (checkpoint_boundary()) return false;
     const auto lane      = free_lane();
     const auto owner     = scheduler_.progress_owner();
     const auto suspended = restoring ? std::find_if(paused_.begin(), paused_.end(),
@@ -756,6 +769,11 @@ bool EngineCore<Instance>::try_admit_one(bool restoring) {
             }
             if (!reservation) {
                 assessment = reservation.assessment;
+                if (spare_only) {
+                    deferred = true;
+                    ++decision.current;
+                    continue;
+                }
                 retain_admission_source(request, choice, restoring);
                 const auto protected_source = choice.source.checkpoint;
                 const auto excluded         = protected_source
@@ -992,9 +1010,11 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
         if (request->recovery_pending)
             throw std::logic_error("protected recovery exceeded its Native reservation");
         scheduler_.require_progress(request->id);
+        pause_deferred_ = false;
         if (pause_resident(lane, PauseGoal::RelocateOnly, &result.assessment, &decision->reclaim) ||
             pause_reclaim_victim(result.assessment, &decision->reclaim))
             return ResidentReservation::Pending;
+        if (pause_deferred_) return ResidentReservation::Pending;
         throw std::logic_error("progress owner cannot obtain its legal unit");
     }
 }
@@ -1219,8 +1239,15 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
     const bool recovering = std::any_of(slots_.begin(), slots_.end(),
                                         [](const auto& r) { return r && r->recovery_pending; }) ||
                             (materializing_ && materializing_->resumed);
-    if (!instance_.session->has_context_operation() &&
-        scheduler_.advance_service(!paused_.empty(), recovering)) {
+    const auto spare = [&] {
+        if (!free_lane() || materializing_ || context_owner_ ||
+            instance_.session->has_context_operation() || !consume_admission_check()) return;
+        ++admission_generation_;
+        scheduler_.begin_admission_scan();
+        (void)try_admit_one(false, true);
+    };
+    if (!instance_.session->has_context_operation())
+        scheduler_.handoff(!paused_.empty(), recovering, [&] {
         // An unused permit belongs to the previous turn. Retained recovery capacity is
         // released only by Native after actual progress, never by this handoff.
         for (const auto& request : slots_)
@@ -1229,10 +1256,13 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
         std::fill(reserved_units_.begin(), reserved_units_.end(), std::nullopt);
         admission_decision_.reset();
         request_admission_check();
-    }
+    }, spare);
     if (!recovering && scheduler_.progress_owner()) {
         (void)try_admit_one(true);
         if (instance_.session->has_context_operation()) (void)poll_execution(boundary);
+        // A real progress notification (including lease retirement) may have made a
+        // waiting fresh request affordable without ending the service owner's turn.
+        if (!admission_decision_ && scheduler_.owner_has_progress()) spare();
     }
     reserve_resident_units();
     if (!scheduler_.progress_owner() && paused_.empty() && !context_owner_ && !recovering) {
@@ -1363,7 +1393,8 @@ void EngineCore<Instance>::worker_loop() noexcept {
             std::unique_lock lock(queue_mutex_);
             if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
                 !execution_outstanding()) {
-                const auto wake = [&] { return stopping_ || !pending_.empty() || measurement_; };
+                const auto wake = [&] { return stopping_ || !pending_.empty() || measurement_ ||
+                    checkpoint_mailbox_.pending(); };
                 if (idle_gpu_) {
                     warm_window_.idle(Clock::now, wake, [&] {
                         if (idle_gpu_->pulse()) return true;
@@ -1383,6 +1414,8 @@ void EngineCore<Instance>::worker_loop() noexcept {
         }
         bool progressed  = false;
         bool outstanding = false;
+        const auto checkpoint_revision = schedule_revision_.load(std::memory_order_acquire);
+        resources_.waiting_for_checkpoint = false;
         try {
             if (compute_) {
                 set_host_work_class(compute_->kind == UnitKind::Decode    ? HostWorkClass::Decode
@@ -1432,7 +1465,16 @@ void EngineCore<Instance>::worker_loop() noexcept {
         }
         if (!outstanding && !progressed) {
             std::unique_lock lock(queue_mutex_);
-            queue_cv_.wait_for(lock, std::chrono::milliseconds(1));
+            if (resources_.waiting_for_checkpoint && !prefill_coalesce_waits_ &&
+                (!scheduler_.admission_scan_pending() || scheduler_.progress_owner())) {
+                // An isolated invalid proof is not physical progress. Do not repeatedly
+                // quote the same inventory; wake on actual work, settlement, expiry or stop.
+                const auto changed = [&] { return stopping_ || checkpoint_mailbox_.pending() ||
+                    schedule_revision_.load(std::memory_order_acquire) != checkpoint_revision ||
+                    Clock::now() >= pending_deadline_; };
+                while (!changed())
+                    queue_cv_.wait_until(lock, std::min(pending_deadline_, Clock::now() + std::chrono::seconds(1)), changed);
+            } else queue_cv_.wait_for(lock, std::chrono::milliseconds(1));
         }
     }
 }

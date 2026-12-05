@@ -7,6 +7,7 @@
 #include "runtime/engine/context_cache/types.h"
 #include "runtime/engine/context_cache/reclaim_selection.h"
 #include "runtime/engine/context_cache/recovery_cost.h"
+#include "runtime/engine/checkpoint_pressure.h"
 
 #include <algorithm>
 #include <array>
@@ -43,6 +44,171 @@ public:
     using Ledger            = RecoveryLedger<Session, Handle>;
 
     using DemandKey = typename decltype(std::declval<const Base&>().prefix_key(0))::value_type;
+
+    CheckpointPressure* pressure = nullptr;
+    // Worker-pass observation only. No physical work or pressure decision is cached here.
+    mutable bool waiting_for_checkpoint = false;
+
+    struct SpaceQuote {
+        std::vector<Handle> handles;
+        std::vector<CheckpointVictim> names;
+        std::size_t bytes = 0;
+        bool operator==(const SpaceQuote&) const = default;
+    };
+
+    SpaceQuote quote_space(Session& session, const HostRequirement& demand,
+                           std::span<const Handle> protected_handles, const CheckpointGate& target,
+                           bool prove_named) {
+        if (session.can_place_host(demand)) return {};
+        auto excluded = std::vector<Handle>(protected_handles.begin(), protected_handles.end());
+        auto cursor = begin_reclaim(session, {}, {ReclaimPurpose::OptionalWrite});
+        for (const auto& entry : cursor.victims) {
+            const auto h = entry.handle;
+            const auto& refs = references_.at(h);
+            if (!refs.waiting.empty() || session.checkpoint_metadata(h).leased ||
+                std::ranges::any_of(refs.owners, [&](auto id) {
+                    const auto& owner = *find_owner(id);
+                    return owner.active || owner.awaiting_store || owner.gate.get() == &target ||
+                           (owner.gate && !prove_named);
+                })) excluded.push_back(h);
+        }
+        auto victims = host_victims(session, demand, {}, {}, excluded, {}, &cursor);
+        if (!victims || victims->empty()) return {};
+        SpaceQuote quote{std::move(*victims)};
+        quote.bytes = session.host_bytes_released(quote.handles);
+        if (!quote.bytes) return {};
+        for (auto h : quote.handles)
+            for (auto id : references_.at(h).owners) {
+                auto& owner = *find_owner(id);
+                if (owner.gate) quote.names.push_back({owner.gate->digest, owner.tag});
+            }
+        std::sort(quote.names.begin(), quote.names.end());
+        quote.names.erase(std::unique(quote.names.begin(), quote.names.end()), quote.names.end());
+        return quote;
+    }
+
+    CheckpointPermission permit(std::span<const Handle> handles) const {
+        std::vector<CheckpointVictim> names;
+        for (auto h : handles) {
+            const auto refs = references_.find(h);
+            if (refs == references_.end()) continue;
+            for (auto id : refs->second.owners) {
+                const auto& o = *find_owner(id);
+                if (!o.gate) continue;
+                if (o.awaiting_store || !pressure) {
+                    waiting_for_checkpoint = true;
+                    return {false};
+                }
+                names.push_back({o.gate->digest, o.tag});
+            }
+        }
+        auto permission = names.empty() ? CheckpointPermission{} : pressure->permit(std::move(names));
+        if (!permission.granted) waiting_for_checkpoint = true;
+        return permission;
+    }
+
+    void finished_candidate(OwnerToken token, std::shared_ptr<CheckpointGate> gate,
+                            std::string tag) {
+        auto* owner = find_owner(token);
+        if (!owner || !gate || tag.empty() || !std::ranges::any_of(owner->points, [](auto& p) {
+                return p.role == CheckpointRole::Continuation;
+            })) return;
+        owner->gate = std::move(gate);
+        owner->tag = std::move(tag);
+        owner->awaiting_store = true;
+    }
+
+    void resolve_candidate(std::string_view digest, std::string tag, bool stored) {
+        for (auto& owner : owners_) {
+            if (!owner.awaiting_store || owner.tag != tag || owner.gate->digest != digest) continue;
+            auto gate = owner.gate;
+            std::lock_guard lock(gate->mutex);
+            owner.awaiting_store = false;
+            if (!stored || owner.publication_order <= gate->order) {
+                owner.gate.reset();
+                owner.tag.clear();
+                return;
+            }
+            gate->tag.swap(tag);
+            gate->order = owner.publication_order;
+            gate->advance();
+            for (auto& other : owners_)
+                if (&other != &owner && other.gate == gate && other.publication_order < gate->order) {
+                    other.gate.reset();
+                    other.tag.clear();
+                    other.awaiting_store = false;
+                }
+            return;
+        }
+    }
+
+    std::vector<Handle> export_points(const CheckpointGate& gate) const {
+        for (const auto& o : owners_)
+            if (o.gate.get() == &gate && !o.awaiting_store && o.publication_order == gate.order &&
+                std::ranges::any_of(o.points, [](auto& p) { return p.role == CheckpointRole::Continuation; }))
+                return points(o.token);
+        return {};
+    }
+
+    struct Adoption;
+    template<class Points>
+    std::unique_ptr<Adoption> prepare_adoption(std::shared_ptr<CheckpointGate> gate, std::string tag,
+                        SessionKey scope, std::optional<SessionKey> shared, const Points& staged) {
+        auto plan = std::make_unique<Adoption>();
+        plan->tag = tag;
+        auto owner = plan->owners.emplace(plan->owners.end(), Owner{.token = ++ordinal_,
+            .session = scope, .reuse_scope = scope, .shared_scope = shared,
+            .gate = std::move(gate), .tag = std::move(tag)});
+        plan->lookup.emplace(owner->token, owner);
+        owner->points.reserve(staged.size());
+        for (const auto& p : staged) {
+            const auto role = p.role == DurablePointRole::Continuation ? CheckpointRole::Continuation
+                : p.role == DurablePointRole::InputReplay ? CheckpointRole::InputReplay
+                                                          : CheckpointRole::LongAnchor;
+            owner->points.push_back({p.handle, role});
+            plan->refs[p.handle].owners.push_back(owner->token);
+            plan->index.insert(p.prefix, p.handle, role);
+        }
+        index_.reserve_adoption(plan->index);
+        references_.reserve(references_.size() + staged.size());
+        owner_lookup_.reserve(owner_lookup_.size() + 1);
+        return plan;
+    }
+
+    template<class Commit>
+    bool install_import(Adoption& plan, std::uint64_t order, Commit&& publish) noexcept {
+        auto& incoming = plan.owners.front();
+        const auto& gate = incoming.gate;
+        // An independent admission can use the reserved buckets, but not our native IDs.
+        // Refuse before native commit rather than allocate under the Responses guard.
+        if (!index_.fits_adoption(plan.index) ||
+            references_.size() + plan.refs.size() > references_.bucket_count() ||
+            owner_lookup_.size() + 1 > owner_lookup_.bucket_count()) return false;
+        for (const auto& owner : owners_)
+            if (owner.reuse_scope == incoming.reuse_scope && (owner.active || owner.awaiting_store ||
+                owner.shared_scope != incoming.shared_scope || (owner.gate && owner.tag != incoming.tag))) return false;
+        for (const auto& waiting : waiting_)
+            if (auto* owner = find_owner(waiting.choice.owner); owner && owner->reuse_scope == incoming.reuse_scope)
+                return false;
+        if (!publish()) return false;
+        for (auto& old : owners_)
+            if (old.gate == gate) {
+                old.gate.reset();
+                old.tag.clear();
+                old.session.reset();
+            }
+        incoming.retained_at = ++retention_clock_;
+        incoming.publication_order = order;
+        owners_.splice(owners_.end(), plan.owners);
+        owner_lookup_.insert(plan.lookup.extract(plan.lookup.begin()));
+        while (!plan.refs.empty()) references_.insert(plan.refs.extract(plan.refs.begin()));
+        index_.adopt(plan.index);
+        references_dirty_ = true;
+        gate->tag.swap(plan.tag);
+        gate->order = order;
+        gate->advance();
+        return true;
+    }
 
     // Optional writes carry only their own demand evidence. Necessary execution has no
     // admission restriction. The request owns base for the lifetime of the reclaim decision.
@@ -317,7 +483,7 @@ public:
         if (owner && !owner->visible(base.context_cache())) return false;
         if (const auto* shared = find_shared(choice.shared_entry);
             shared && shared->scope != base.context_cache().shared_reuse_scope) return false;
-        if (choice.take_over && (!owner || owner->publication_order != choice.publication_order ||
+        if (choice.take_over && (!owner || owner->gate || owner->publication_order != choice.publication_order ||
                                  (owner->active && choice.resume_owner != choice.owner))) {
             choice.take_over = false;
         }
@@ -1072,6 +1238,12 @@ public:
     }
 
     bool erase(Session& session, Handle handle, ReclaimRights rights = {}) {
+        auto permission = permit({&handle, 1});
+        return permission.granted && erase_permitted(session, handle, rights);
+    }
+
+    // The caller holds permission for the entire selected closure, not just this handle.
+    bool erase_permitted(Session& session, Handle handle, ReclaimRights rights) {
         if (!references(handle)) { return false; }
         if (!may_revoke({&handle, 1}, rights)) { return false; }
         if (session.valid_checkpoint(handle) && !session.release_checkpoint(handle)) {
@@ -1235,6 +1407,8 @@ public:
                     return maintain(session, host_assessment, cursor);
                 const auto quote =
                     quote_demotion(session, plan, action.host_victims, cursor, evaluation, current);
+                auto permission = permit(action.host_victims);
+                if (!permission.granted) return ReclaimProgress::Deferred;
                 const auto started = session.start_demote(plan, action.host_victims);
                 if (started == ContextStart::Started) {
                     for (const auto victim : action.host_victims) {
@@ -1258,6 +1432,8 @@ public:
             if (!next_release) return ReclaimProgress::Blocked;
             selection.commit(*next_release);
         }
+        auto permission = permit(selection.handles());
+        if (!permission.granted) return ReclaimProgress::Deferred;
         commit_release(session, selection.handles(), cursor, selection.loss());
         return ReclaimProgress::Changed;
     }
@@ -1304,6 +1480,7 @@ private:
                     std::optional<ReclaimRights> revocation = std::nullopt) const {
         std::size_t allowed = 0;
         if (const auto* entry = find_owner(owner)) {
+            if (entry->gate) return false;
             allowed = std::count_if(entry->points.begin(), entry->points.end(),
                                     [&](const auto& point) { return point.handle == handle; });
         }
@@ -1406,6 +1583,9 @@ private:
         bool active                     = false;
         std::optional<SessionKey> session;
         std::optional<SessionKey> reuse_scope, shared_scope;
+        std::shared_ptr<CheckpointGate> gate;
+        std::string tag;
+        bool awaiting_store = false;
         std::vector<Point> points;
 
         bool visible(const auto& advice) const {
@@ -1514,6 +1694,18 @@ private:
         if (found == references_.end()) return;
         for (auto token : found->second.owners) {
             auto& owner = *find_owner(token);
+            if (owner.gate) {
+                auto gate = owner.gate;
+                std::lock_guard lock(gate->mutex);
+                gate->advance();
+                if (std::ranges::any_of(owner.points, [&](auto& p) {
+                    return p.handle == handle && p.role == CheckpointRole::Continuation;
+                })) {
+                    owner.gate.reset();
+                    owner.tag.clear();
+                    owner.awaiting_store = false;
+                }
+            }
             std::erase_if(owner.points, [&](const auto& point) { return point.handle == handle; });
         }
         for (auto id : found->second.shared) {
@@ -2121,7 +2313,7 @@ private:
         }
         const auto total = add_recovery_cost(cursor.ledger->loss_after, loss);
         for (const auto handle : handles) {
-            if (!erase(session, handle, cursor.rights)) {
+            if (!erase_permitted(session, handle, cursor.rights)) {
                 throw std::logic_error("quoted cache release changed before commit");
             }
         }
@@ -2244,5 +2436,13 @@ private:
     std::uint64_t decision_clock_  = 0;
     std::uint64_t pruned_revision_ = 0;
     bool references_dirty_         = false;
+public:
+    struct Adoption {
+        std::string tag;
+        decltype(owners_) owners;
+        decltype(owner_lookup_) lookup;
+        decltype(references_) refs;
+        PrefixIndex<Model> index;
+    };
 };
 } // namespace ninfer::runtime

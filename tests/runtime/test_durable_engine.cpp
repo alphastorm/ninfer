@@ -1,0 +1,342 @@
+#include "resource_manager_fixture.h"
+#include "runtime/engine/scheduler.h"
+
+#include <atomic>
+#include <future>
+#include <semaphore>
+
+namespace {
+using namespace ninfer::runtime;
+using namespace std::chrono_literals;
+
+void held_prepare_and_drain() {
+    CheckpointMailbox mailbox;
+    CheckpointBorrows borrows;
+    CheckpointBorrows::Pin pin;
+    using Kind = CheckpointMailbox::Kind;
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool stopping = false;
+    auto call = [&](Kind kind, auto&& action) {
+        return mailbox.call(mutex, wake, 1, [&] { return stopping; }, kind, action);
+    };
+    auto pending = [&] {
+        std::unique_lock lock(mutex);
+        require(wake.wait_for(lock, 2s, [&] { return mailbox.pending(); }), "prepare not enqueued");
+    };
+    Fixture f(16);
+    auto h = f.program.add({1}, {}, Role::Continuation);
+    f.publish(h);
+    struct Borrow {
+        bool cancelled = false;
+        void cancel() noexcept { cancelled = true; }
+    } op;
+    auto reader = std::async(std::launch::async, [&] {
+        return call(Kind::Prepare, [&] {
+            borrows.add(pin, op);
+            f.program.contents[h.index].evictable = false;
+        });
+    });
+    pending();
+    require(!call(Kind::Prepare, [] { throw std::logic_error("overbooked"); }),
+            "bounded queue accepted a second prepare");
+    for (int i = 0; i < 10; ++i)
+        require(mailbox.boundary(mutex, [] { return false; }, [] { return false; }),
+                "conflicting start admitted ahead of held prepare");
+    require(!mailbox.boundary(mutex, [] { return true; }, [] { return false; }) && reader.get(),
+            "retirement boundary did not serve prepare");
+    require(!f.cache.erase(f.program, h), "reader lost its borrowed native contents");
+    auto rejected = std::async(std::launch::async, [&] {
+        return call(Kind::Prepare, [] { throw std::logic_error("stopped prepare ran"); });
+    });
+    pending();
+    {
+        std::lock_guard lock(mutex);
+        stopping = true;
+    }
+    borrows.cancel();
+    require(op.cancelled && !borrows.empty() && !f.cache.erase(f.program, h),
+            "cancel prematurely retired last reader");
+    auto retire = std::async(std::launch::async, [&] {
+        require(!rejected.get(), "stop did not refuse queued prepare");
+        return call(Kind::Retire, [&] {
+            borrows.remove(pin);
+            f.program.contents[h.index].evictable = true;
+        });
+    });
+    mailbox.drain(mutex, wake, [&] { return !borrows.empty(); });
+    require(retire.get() && f.cache.erase(f.program, h), "last reader did not return its lease at stop");
+}
+
+void replace_while_retiring() {
+    CheckpointSessions sessions;
+    const std::string digest(64, 'd');
+    auto gate = sessions.get(digest);
+    gate->tag = "old";
+    auto token = sessions.epoch(digest);
+    std::binary_semaphore entered{0}, finish{0};
+    auto published = std::async(std::launch::async, [&] {
+        return sessions.publish(digest, "old", token, [&] {
+            entered.release();
+            return finish.try_acquire_for(2s);
+        });
+    });
+    require(entered.try_acquire_for(2s), "replace never entered gate");
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->advance(); // overlap the already-linearized replace; worker must not wait for fsync
+    }
+    auto after = sessions.epoch(digest);
+    finish.release();
+    require(published.get().state == DurableExportState::Exported && after.value != token.value &&
+            after.value == sessions.epoch(digest).value, "replace lost or blocked a racing retirement");
+    require(sessions.publish(digest, "old", token, [] { return true; }).state == DurableExportState::Stale,
+            "retired capture could publish a second time");
+}
+
+void spare_admission() {
+    struct Request {
+        using SequenceHandle = unsigned;
+        std::uint64_t id;
+        unsigned admission_bypasses = 0;
+    };
+    Scheduler<Request> scheduler;
+    auto first = std::make_shared<Request>(1), second = std::make_shared<Request>(2),
+         fresh = std::make_shared<Request>(3);
+    std::deque pending{first, second, fresh};
+    for (auto member : {first, second}) {
+        scheduler.admitted(pending, *member, 2);
+        pending.pop_front();
+    }
+    scheduler.require_progress(1);
+    bool available = false;
+    auto boundary = [&](bool recovering) {
+        scheduler.handoff(true, recovering, [&] { available = true; }, [&] {
+            const auto candidates = scheduler.fresh_candidates(pending, 2);
+            require(available && candidates.front() == fresh && scheduler.progress_owner() == 2,
+                    "fresh work stole the outgoing service grant");
+            scheduler.admitted(pending, *fresh, 2);
+            pending.pop_front();
+        });
+    };
+    boundary(false);
+    scheduler.served(1, scheduler.service_quantum_ns);
+    boundary(true);
+    require(!available && !pending.empty(), "unfinished recovery admitted fresh work");
+    scheduler.begin_admission_scan();
+    boundary(false);
+    require(available && pending.empty() && scheduler.progress_owner() == 2,
+            "eligible fresh arrival starved behind a still-active pressure owner");
+}
+
+void stored_lineage_and_restore() {
+    Fixture f(0);
+    CheckpointSessions sessions;
+    const std::string digest(64, 'a');
+    auto gate = sessions.get(digest);
+    const Base base{.tokens = {1, 2}, .advice = {.session_key = 1}};
+    auto first = f.program.add({1}, {}, Role::Continuation);
+    auto owner = f.publish(first, 1);
+    f.cache.finished_candidate(owner, gate, "one");
+    require(f.cache.export_points(*gate).empty(), "native finish acknowledged HTTP publication");
+    require(!f.source(base, first).source.consume_source, "unacknowledged native point was moved");
+    f.cache.resolve_candidate(digest, "one", true);
+    const auto old = sessions.epoch(digest);
+    auto make_candidate = [&](std::string tag) {
+        auto point = f.program.add({1, 2}, {}, Role::Continuation);
+        auto next = f.begin(base, first);
+        f.cache.publish(f.program, next, point);
+        f.cache.finish(f.program, next, base, f.next_order);
+        f.cache.finished_candidate(next, gate, std::move(tag));
+        return point;
+    };
+    make_candidate("abandoned");
+    require(f.cache.export_points(*gate) == std::vector{first}, "fork consumed last acknowledged source");
+    f.cache.resolve_candidate(digest, "abandoned", false);
+    make_candidate("late");
+    auto newest = make_candidate("newest");
+    f.cache.resolve_candidate(digest, "newest", true);
+    f.cache.resolve_candidate(digest, "late", true);
+    require(f.cache.export_points(*gate) == std::vector{newest}, "late HTTP publication regressed owner");
+    bool invoked = false;
+    require(sessions.publish(digest, "one", old, [&] { invoked = true; return true; }).reason ==
+            DurableReason::StalePublication && !invoked, "stale epoch replaced current");
+    auto other = sessions.epoch(std::string(64, 'b'));
+    other.value = gate->epoch;
+    require(sessions.publish(digest, "newest", other, [&] { invoked = true; return true; }).state ==
+            DurableExportState::Stale && !invoked, "matching numeric epoch accepted a foreign gate");
+    require(sessions.publish(digest, "newest", sessions.epoch(digest), [] { return false; }).state ==
+            DurableExportState::Refused, "pointer sync failure acknowledged");
+
+    struct Imported { Handle handle; DurablePointRole role; PrefixId prefix; };
+    std::vector<Imported> staged;
+    for (auto role : {DurablePointRole::InputReplay, DurablePointRole::Continuation}) {
+        auto h = f.program.add({7,8}, {}, role == DurablePointRole::InputReplay ?
+                                              Role::InputReplay : Role::Continuation);
+        staged.push_back({h, role, f.program.checkpoint_prefix(h)});
+    }
+    auto restored = sessions.get(std::string(64, 'c'));
+    const auto published = f.cache.statistics().continuation.published;
+    auto plan = f.cache.prepare_adoption(restored, "restored", 7, 3, staged);
+    require(!f.cache.install_import(*plan, 9, [] { return false; }) &&
+            f.cache.statistics().continuation.published == published &&
+            f.cache.export_points(*restored).empty(), "failed native commit left indexed points");
+    require(f.cache.install_import(*plan, 10, [] { return true; }),
+            "complete native set not adopted");
+    auto matches = [&](std::uint64_t principal) {
+        Base input{.tokens = {7,8,9}, .advice = {.session_key=7, .reuse_scope=7,
+                                                 .shared_reuse_scope=principal}};
+        return f.cache.candidates(f.program, input);
+    };
+    require(matches(9).front().source.reused_tokens == 0 &&
+            matches(3).front().source.reused_tokens == 2 &&
+            !matches(3).front().source.consume_source, "import lost scope or allowed Move of named state");
+}
+
+void destructive_plans() {
+    Fixture f(16);
+    auto host = f.program.add({1}, {f.program.host_block(16)}, Role::Continuation);
+    f.program.contents[host.index].device_state = false;
+    f.program.contents[host.index].main_pages = 0;
+    auto gpu = f.program.add({2,3});
+    f.program.contents[gpu.index].demotion_bytes = 8;
+    f.program.contents[gpu.index].release_blocked = true;
+    auto owner = f.publish(host);
+    f.publish(gpu);
+    auto gate = std::make_shared<CheckpointGate>(std::string(64, 'b'));
+    f.cache.finished_candidate(owner, gate, "endpoint");
+    f.cache.resolve_candidate(gate->digest, "endpoint", true);
+    require(!f.cache.erase(f.program, host) && f.program.valid_checkpoint(host),
+            "direct removal bypassed named victim proof");
+    require(f.cache.reclaim(f.program, f.program.pressure(1)) == ReclaimProgress::Deferred &&
+            f.program.released.empty() && f.program.demoted.empty(),
+            "Host victim of a Device demotion vanished before proof");
+    Fixture isolated(0);
+    auto h = isolated.program.add({3}, {}, Role::Continuation);
+    isolated.cache.finished_candidate(isolated.publish(h), gate, "pending");
+    require(isolated.cache.reclaim(isolated.program, isolated.program.pressure(1)) == ReclaimProgress::Deferred &&
+            isolated.program.valid_checkpoint(h), "isolated release consumed a publication waiter");
+
+    ResumeState empty{.tokens = {9,8,7}};
+    const Base input{.tokens = {9}};
+    auto choices = isolated.cache.candidates(isolated.program, input, UINT32_MAX, {}, 5, 9, &empty);
+    require(!choices.front().source.checkpoint && choices.front().source.remaining_work.tokens == 3,
+            "empty resume discarded the generated portion of its replay ledger");
+}
+
+struct Verdicts final : PressureCheckpointHandler {
+    std::atomic<bool> pending{true};
+    std::atomic<int> calls{0}, invalid{0};
+    std::counting_semaphore<> called{0}, invalidated{0};
+    void save_before_eviction(std::span<PressureCheckpointVictim> victims) noexcept override {
+        for (auto& victim : victims)
+            if (!pending || victim.session_sha256 == "a") victim.outcome = PressureCheckpointOutcome::Settled;
+        ++calls;
+        called.release();
+    }
+    void invalidate_saved(std::string_view, std::string_view) noexcept override {
+        ++invalid;
+        invalidated.release();
+    }
+};
+struct Evidence {
+    std::atomic<bool> current{true}, valid{true};
+    std::atomic<int> held{0};
+    std::vector<std::string> order;
+};
+struct Proof final : ReclaimableSessionProof {
+    std::shared_ptr<Evidence> evidence;
+    std::string digest;
+    DurableCheckpointStats stats;
+    DurableLimits bound;
+    RuntimeFingerprintV2 identity;
+    std::shared_ptr<const ContinuationCheckpointReader> reader() const noexcept override { return {}; }
+    const DurableCheckpointStats& expected_stats() const noexcept override { return stats; }
+    const DurableLimits& limits() const noexcept override { return bound; }
+    const RuntimeFingerprintV2& fingerprint() const noexcept override { return identity; }
+    bool attest() noexcept override { return evidence->valid; }
+    CurrentGenerationGuard try_guard_current() const noexcept override {
+        if (digest == "b" && !evidence->current) return {};
+        evidence->order.push_back(digest);
+        ++evidence->held;
+        return {evidence, [](const void* p) noexcept {
+            --static_cast<Evidence*>(const_cast<void*>(p))->held;
+        }};
+    }
+};
+struct Oracle final : ReclaimableSessionOracle {
+    std::shared_ptr<Evidence> evidence = std::make_shared<Evidence>();
+    std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view digest,
+                                                             std::string_view) const noexcept override {
+        auto p = std::make_unique<Proof>();
+        p->evidence = evidence;
+        p->digest = digest;
+        return p;
+    }
+};
+void guarded_pressure() {
+    auto handler = std::make_shared<Verdicts>();
+    auto oracle = std::make_shared<Oracle>();
+    std::counting_semaphore<> wake{0};
+    const auto worker = std::this_thread::get_id();
+    CheckpointPressure pressure([&](auto&, const auto&) {
+        return std::this_thread::get_id() != worker && oracle->evidence->valid;
+    }, [&] { wake.release(); });
+    pressure.handler(handler);
+    pressure.oracle(oracle);
+    const std::vector<CheckpointVictim> plan{{"b","two"}, {"a","one"}};
+    require(!pressure.permit(plan).granted && handler->called.try_acquire_for(2s), "no pressure consultation");
+    require(!pressure.permit(plan).granted && !oracle->evidence->held, "partial settlement admitted plan");
+    handler->pending = false;
+    pressure.handler(handler);
+    require(!pressure.permit(plan).granted && handler->called.try_acquire_for(2s),
+            "no consultation after pressure provider change");
+    require(wake.try_acquire_for(2s), "no wake after settlement");
+    // Both proofs have passed byte validation; replace B before trying the guards.
+    oracle->evidence->current = false;
+    oracle->evidence->valid = false;
+    require(!pressure.permit(plan).granted && !oracle->evidence->held,
+            "stale second proof admitted the plan or leaked the first guard");
+    require(handler->invalidated.try_acquire_for(2s), "stale proof was reused without validation");
+    require(handler->invalid == 1, "obsolete proof was not invalidated");
+    const int calls = handler->calls;
+    for (int i = 0; i < 20; ++i) require(!pressure.permit(plan).granted, "invalid proof was consumed");
+    require(handler->calls == calls, "failed validation triggered another store consultation");
+    while (wake.try_acquire()) {}
+    oracle->evidence->current = true;
+    oracle->evidence->valid = true;
+    pressure.oracle(oracle);
+    (void)pressure.permit(plan);
+    require(wake.try_acquire_for(2s), "replacement proof not reconsidered");
+    oracle->evidence->order.clear();
+    {
+        auto permission = pressure.permit(plan);
+        require(permission.granted && oracle->evidence->held == 2 &&
+                oracle->evidence->order == std::vector<std::string>{"a","b"},
+                "guards not held in digest order for the destructive turn");
+    }
+    require(!oracle->evidence->held, "plan guards leaked after release");
+    Fixture f(0);
+    f.cache.pressure = &pressure;
+    for (auto id : {0U, 1U}) {
+        auto h = f.program.add({10+id}, {}, Role::Continuation);
+        auto gate = std::make_shared<CheckpointGate>(id ? "b" : "a");
+        auto tag = id ? "two" : "one";
+        f.cache.finished_candidate(f.publish(h), gate, tag);
+        f.cache.resolve_candidate(gate->digest, tag, true);
+    }
+    auto demand = f.program.pressure(f.program.physical_usage().occupied.device_bytes);
+    require(f.cache.reclaim(f.program, demand) == ReclaimProgress::Deferred && f.program.released.empty(),
+            "multi-owner native release proceeded on a consumed answer");
+    require(wake.try_acquire_for(2s), "second complete native plan not validated");
+    require(f.cache.reclaim(f.program, demand) == ReclaimProgress::Changed &&
+            f.program.released.size() == 2 && !oracle->evidence->held,
+            "verified whole-plan release reconsulted peers or leaked current-generation guards");
+}
+} // namespace
+
+int main() {
+    try { held_prepare_and_drain(); replace_while_retiring(); spare_admission(); stored_lineage_and_restore();
+          destructive_plans(); guarded_pressure(); }
+    catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+}

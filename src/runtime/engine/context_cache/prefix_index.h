@@ -24,13 +24,53 @@ public:
     PrefixIndex& operator=(PrefixIndex&&) noexcept = default;
 
     void insert(Session& session, Handle handle, CheckpointRole role) {
+        insert(session.checkpoint_prefix(handle), handle, role);
+    }
+
+    void insert(PrefixId prefix, Handle handle, CheckpointRole role) {
         if (entries_.contains(handle)) return;
-        const auto prefix = session.checkpoint_prefix(handle);
-        auto& group       = prefixes_[prefix];
-        group.push_back({handle, role});
-        entries_.emplace(handle, Location{prefix, std::prev(group.end())});
+        auto& group = prefixes_[prefix];
+        try {
+            group.push_back({handle, role});
+            try {
+                entries_.emplace(handle, Location{prefix, std::prev(group.end())});
+            } catch (...) {
+                group.pop_back();
+                throw;
+            }
+        } catch (...) {
+            if (group.empty()) prefixes_.erase(prefix);
+            throw;
+        }
         ++counters(role).retained;
         ++counters(role).published;
+    }
+
+    void reserve_adoption(const PrefixIndex& staged) {
+        entries_.reserve(entries_.size() + staged.entries_.size());
+        prefixes_.reserve(prefixes_.size() + staged.prefixes_.size());
+    }
+    bool fits_adoption(const PrefixIndex& staged) const noexcept {
+        // Both tables retain the default maximum load factor (one).
+        return entries_.size() + staged.entries_.size() <= entries_.bucket_count() &&
+               prefixes_.size() + staged.prefixes_.size() <= prefixes_.bucket_count();
+    }
+    void adopt(PrefixIndex& staged) noexcept {
+        // New handles are uniquely reserved by Native. Coincident semantic prefixes share
+        // the destination group; splice preserves the iterators in staged.entries_.
+        while (!staged.prefixes_.empty()) {
+            auto node = staged.prefixes_.extract(staged.prefixes_.begin());
+            auto where = prefixes_.insert(std::move(node));
+            if (!where.inserted)
+                where.position->second.splice(where.position->second.end(), where.node.mapped());
+        }
+        while (!staged.entries_.empty()) {
+            auto node = staged.entries_.extract(staged.entries_.begin());
+            auto& count = counters(node.mapped().entry->role);
+            ++count.retained;
+            ++count.published;
+            entries_.insert(std::move(node));
+        }
     }
 
     void erase(Handle handle, bool reclaimed = false) {

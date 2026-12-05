@@ -18,6 +18,24 @@ ninfer_add_test(ninfer_resource_manager_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_resource_manager.cpp"
   LIBRARIES ninfer_runtime_support ninfer_model_control)
 
+ninfer_add_test(ninfer_durable_engine_test BOUNDED_HOST
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_durable_engine.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/common/context/prefix.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/common/context/request_ledger.cpp"
+  LIBRARIES ninfer_runtime_support)
+
+foreach(gate IN ITEMS contention pressure)
+  add_executable(ninfer_durable_${gate}_real
+    "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_durable_${gate}_real.cpp")
+  ninfer_test_includes(ninfer_durable_${gate}_real)
+  target_link_libraries(ninfer_durable_${gate}_real PRIVATE ninfer_engine ninfer_sha256 ninfer::json)
+endforeach()
+add_test(NAME ninfer_durable_contention_real_test
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_durable_contention.py"
+          "$<TARGET_FILE:ninfer_durable_contention_real>")
+set_tests_properties(ninfer_durable_contention_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
+
 ninfer_add_test(ninfer_context_capacity_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_context_capacity.cpp"
   LIBRARIES ninfer_runtime_support)

@@ -151,6 +151,7 @@ public:
     ~EngineCore() noexcept {
         request_stop();
         if (worker_.joinable()) { worker_.join(); }
+        checkpoint_pressure_.reset();
     }
 
     // May be called while consumers are waiting; only the worker releases model resources.
@@ -188,6 +189,9 @@ public:
 
         [[nodiscard]] std::uint64_t request_id() const noexcept {
             return request_ ? request_->id : 0;
+        }
+        [[nodiscard]] std::uint64_t publication_order() const noexcept {
+            return request_ ? request_->publication_order : 0;
         }
 
         void wait_for_admission(const CancellationView& cancellation) {
@@ -230,7 +234,8 @@ public:
     Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary, double prepare_seconds,
                       ResolvedRequestOptions options, OutputConsumerMode consumer_mode,
                       GenerationObservationOptions observation,
-                      Clock::time_point pending_deadline = {}) {
+                      Clock::time_point pending_deadline = {}, std::string digest = {},
+                      std::string tag = {}) {
         const Clock::time_point submitted = Clock::now();
         if (pending_deadline == Clock::time_point{}) {
             pending_deadline = submitted + pending_timeout_;
@@ -296,6 +301,10 @@ public:
             request->speculative_stats.attempted_per_position.resize(speculative_positions_);
             request->speculative_stats.accepted_per_position.resize(speculative_positions_);
             request->context_transfers.resize(instance_.session->kv_pools().size() + 1);
+            if (!digest.empty()) {
+                request->checkpoint_gate = sessions_.get(digest);
+                request->checkpoint_tag = std::move(tag);
+            }
         } catch (...) {
             {
                 std::lock_guard lock(queue_mutex_);
@@ -306,6 +315,9 @@ public:
             throw;
         }
 
+        std::unique_lock<std::mutex> publish_lock, gate_lock;
+        if (request->checkpoint_gate) publish_lock = std::unique_lock(request->checkpoint_gate->publication);
+        if (request->checkpoint_gate) gate_lock = std::unique_lock(request->checkpoint_gate->mutex);
         {
             std::lock_guard lock(queue_mutex_);
             --preparing_requests_;
@@ -315,11 +327,15 @@ public:
                                    "inference engine is unavailable");
             }
             pending_.push_back(request);
+            if (request->checkpoint_gate) {
+                ++request->checkpoint_gate->active;
+                request->checkpoint_gate->advance();
+            }
             pending_scan_requested_.store(true, std::memory_order_release);
             ++submitted_requests_;
         }
         request_admission_check();
-        queue_cv_.notify_one();
+        queue_cv_.notify_all();
         return Submission(*this, std::move(request));
     }
 
@@ -349,7 +365,51 @@ public:
         return result.get();
     }
 
+    using CheckpointCall = CheckpointMailbox::Kind;
+    // Queued while the caller owns the node. Control/retire bypass held prepares and run
+    // even if no new native transaction can start. No heap node is needed to return a pin.
+    template<class F>
+    bool checkpoint_call(CheckpointCall kind, F&& action) {
+        return checkpoint_mailbox_.call(queue_mutex_, queue_cv_, max_outstanding_,
+            [&] { return stopping_ || failed_; }, kind, std::forward<F>(action));
+    }
+
+    CheckpointSessions sessions_;
+    DurableReason checkpoint_refusal() {
+        std::lock_guard lock(queue_mutex_);
+        return stopping_ || failed_ ? DurableReason::Cancelled : DurableReason::TransactionBusy;
+    }
+    CheckpointPressure* pressure_view() const noexcept { return pressure_view_.load(); }
+    std::atomic<std::uint64_t> durable_progress_{0};
+    void checkpoint_wake() noexcept {
+        request_admission_check();
+        queue_cv_.notify_all();
+    }
+    void checkpoint_retired(CheckpointBorrows::Pin& pin) noexcept {
+        durable_borrows_.remove(pin);
+        ++durable_progress_;
+        checkpoint_wake();
+    }
+
 private:
+    friend class CheckpointEngineAccess;
+    bool checkpoint_boundary() {
+        // A queued but not started maintenance task is not an admitted producer.
+        return checkpoint_mailbox_.boundary(queue_mutex_, [&] {
+            return !compute_ && !retiring_ && !materializing_ && !context_owner_ &&
+                   !instance_.executor->has_pending_work();
+        }, [&] { return instance_.executor->has_pending_work(); });
+    }
+    void drain_checkpoint_commands() noexcept {
+        checkpoint_mailbox_.drain(queue_mutex_, queue_cv_, [&] { return !durable_borrows_.empty(); });
+    }
+
+    CheckpointMailbox checkpoint_mailbox_;
+    CheckpointBorrows durable_borrows_;
+    std::unique_ptr<CheckpointPressure> checkpoint_pressure_;
+    std::once_flag pressure_init_;
+    std::atomic<CheckpointPressure*> pressure_view_{nullptr};
+    bool pause_deferred_ = false;
     struct MeasurementRequest {
         MeasurementCommand command{};
         std::promise<EngineSnapshot> completion;
@@ -702,7 +762,7 @@ private:
                                  const typename ResourceManagement::SourceChoice& choice,
                                  bool restoring);
 
-    bool try_admit_one(bool restoring);
+    bool try_admit_one(bool restoring, bool spare_only = false);
 
     void observe_scheduling(const std::shared_ptr<Request>& request,
                             GenerationSchedulingTransition transition, Clock::time_point now = {});

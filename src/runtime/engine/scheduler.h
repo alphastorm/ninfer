@@ -419,6 +419,17 @@ public:
         finished(std::span<const std::uint64_t>(&request, 1));
     }
 
+    [[nodiscard]] bool owner_has_progress() const noexcept { return pressure_ && served_; }
+
+    // Release the outgoing turn's unused reservations before checking whether one fresh
+    // binding fits. Without a real service handoff, keep the grant owed to the old owner.
+    template<class Release, class Admit>
+    void handoff(bool paused, bool recovering, Release release, Admit admit) {
+        if (!advance_service(paused, recovering)) return;
+        release();
+        if (progress_owner()) admit();
+    }
+
     // IDs are sorted; survivors retain service order.
     void finished(std::span<const std::uint64_t> requests) noexcept {
         const bool owner = std::binary_search(requests.begin(), requests.end(), progress_owner());
