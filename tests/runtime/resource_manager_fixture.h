@@ -47,6 +47,7 @@ private:
 
 struct Demand {
     std::size_t device_bytes = 0, host_bytes = 0;
+    void add_host(std::size_t bytes) { host_bytes += bytes; }
 };
 
 struct Assessment {

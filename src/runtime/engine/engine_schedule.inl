@@ -1577,21 +1577,24 @@ template <class Instance>
 void EngineCore<Instance>::worker_loop() noexcept {
     std::uint64_t scheduled_revision = 0;
     for (;;) {
+        const auto settlement = resources_.settlement_deadline();
         {
             std::unique_lock lock(queue_mutex_);
             if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
                 !execution_outstanding()) {
                 const auto wake = [&] { return stopping_ || !pending_.empty() || measurement_ ||
-                    checkpoint_mailbox_.pending(); };
+                    checkpoint_mailbox_.pending() ||
+                    (settlement != Clock::time_point::max() && Clock::now() >= settlement); };
                 if (idle_gpu_) {
                     warm_window_.idle(Clock::now, wake, [&] {
                         if (idle_gpu_->pulse()) return true;
                         std::fprintf(stderr, "warning: GPU keep-warm disabled after CUDA failure\n");
                         idle_gpu_.reset();
                         return false;
-                    }, [&](auto deadline) { queue_cv_.wait_until(lock, deadline, wake); });
+                    }, [&](auto deadline) { queue_cv_.wait_until(lock, std::min(settlement, deadline), wake); });
                 }
-                queue_cv_.wait(lock, wake);
+                if (settlement == Clock::time_point::max()) queue_cv_.wait(lock, wake);
+                else queue_cv_.wait_until(lock, settlement, wake);
             }
             if (stopping_) {
                 lock.unlock();
@@ -1605,6 +1608,13 @@ void EngineCore<Instance>::worker_loop() noexcept {
         const auto checkpoint_revision = schedule_revision_.load(std::memory_order_acquire);
         resources_.waiting_for_checkpoint = false;
         try {
+            if (settlement != Clock::time_point::max()) {
+                const auto now = Clock::now();
+                if (now >= settlement) {
+                    resources_.expire_settlements(now);
+                    checkpoint_wake();
+                }
+            }
             if (compute_) {
                 set_host_work_class(compute_->kind == UnitKind::Decode    ? HostWorkClass::Decode
                                     : compute_->kind == UnitKind::Control ? HostWorkClass::Control
@@ -1657,11 +1667,12 @@ void EngineCore<Instance>::worker_loop() noexcept {
                 (!scheduler_.admission_scan_pending() || scheduler_.progress_owner())) {
                 // An isolated invalid proof is not physical progress. Do not repeatedly
                 // quote the same inventory; wake on actual work, settlement, expiry or stop.
+                const auto deadline = std::min(pending_deadline_, resources_.settlement_deadline());
                 const auto changed = [&] { return stopping_ || checkpoint_mailbox_.pending() ||
                     schedule_revision_.load(std::memory_order_acquire) != checkpoint_revision ||
-                    Clock::now() >= pending_deadline_; };
+                    Clock::now() >= deadline; };
                 while (!changed())
-                    queue_cv_.wait_until(lock, std::min(pending_deadline_, Clock::now() + std::chrono::seconds(1)), changed);
+                    queue_cv_.wait_until(lock, std::min(deadline, Clock::now() + std::chrono::seconds(1)), changed);
             } else queue_cv_.wait_for(lock, std::chrono::milliseconds(1));
         }
     }

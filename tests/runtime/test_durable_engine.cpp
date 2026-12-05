@@ -261,6 +261,14 @@ void stored_lineage_and_restore() {
     make_candidate("abandoned");
     require(f.cache.export_points(*gate) == std::vector{first}, "fork consumed last acknowledged source");
     f.cache.resolve_candidate(digest, "abandoned", false);
+    const auto expired = make_candidate("expired");
+    const auto deadline = f.cache.settlement_deadline();
+    f.cache.expire_settlements(deadline);
+    f.cache.resolve_candidate(digest, "expired", true);
+    require(f.cache.export_points(*gate) == std::vector{first} && old.value == gate->observed() &&
+            f.program.valid_checkpoint(expired) && f.cache.permit({&expired, 1}) &&
+            f.cache.settlement_deadline() == std::chrono::steady_clock::time_point::max(),
+            "expiry revoked a live record, changed publication, or left a settlement armed");
     make_candidate("late");
     auto newest = make_candidate("newest");
     f.cache.resolve_candidate(digest, "newest", true);
@@ -301,7 +309,44 @@ void stored_lineage_and_restore() {
             !matches(3).front().source.consume_source, "import lost scope or allowed Move of named state");
 }
 
+void promotion_enables_host_victim() {
+    Fixture f(24);
+    const auto gate = std::make_shared<CheckpointGate>(std::string(64, 'a'));
+    const auto host_endpoint = [&](unsigned token, unsigned bytes, const char* tag) {
+        const auto h = f.program.add({token}, {f.program.host_block(bytes)}, Role::Continuation);
+        f.program.contents[h.index].device_state = false;
+        f.program.contents[h.index].main_pages = 0;
+        f.cache.finished_candidate(f.publish(h), gate, tag);
+        return h;
+    };
+    const auto old = host_endpoint(1, 16, "old");
+    f.cache.resolve_candidate(gate->digest, "old", true);
+    const auto newer = host_endpoint(2, 8, "new");
+    const auto gpu = f.program.add({3, 4, 5, 6}, {}, Role::Continuation);
+    const auto keep = std::make_shared<CheckpointGate>(std::string(64, 'b'));
+    f.program.contents[gpu.index].demotion_bytes = 16;
+    f.cache.finished_candidate(f.publish(gpu), keep, "keep");
+    f.cache.resolve_candidate(keep->digest, "keep", true);
+
+    // Only the old Host endpoint can pay for one lossless Device demotion.
+    // Neither its Host destination nor a second Device unit is free afterward.
+    for (const auto demand : {f.program.pressure(2), f.program.pressure(1, 8)})
+        require(f.cache.reclaim(f.program, demand) == ReclaimProgress::Protected &&
+                !f.cache.waiting_for_checkpoint, "partial demotion justified a settlement wait");
+    const auto demand = f.program.pressure(1);
+    require(f.cache.reclaim(f.program, demand) == ReclaimProgress::Deferred &&
+            f.cache.waiting_for_checkpoint && f.program.released.empty() && f.program.demoted.empty() &&
+            f.cache.export_points(*gate) == std::vector{old},
+            "promotion was not quoted through a read-only Host-victim demotion");
+    f.cache.resolve_candidate(gate->digest, "new", true);
+    require(f.cache.reclaim(f.program, demand) == ReclaimProgress::Changed &&
+            f.program.assess(demand.demand).feasible() && !f.program.valid_checkpoint(old) &&
+            f.program.demoted == std::vector{gpu} && f.cache.export_points(*gate) == std::vector{newer},
+            "settled replacement did not admit the real lossless demotion");
+}
+
 void destructive_plans() {
+    promotion_enables_host_victim();
     Fixture f(16);
     auto host = f.program.add({1}, {f.program.host_block(16)}, Role::Continuation);
     f.program.contents[host.index].device_state = false;

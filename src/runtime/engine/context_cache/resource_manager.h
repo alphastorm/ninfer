@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <iterator>
 #include <list>
@@ -47,11 +48,12 @@ public:
         std::span<const Handle>{}, std::span<const Handle>{}, ContextDemand{}));
 
 private:
+    using Clock = std::chrono::steady_clock;
     struct Owner;
     struct Settlement {
         const Owner* promoted = nullptr;
         bool clears(const Owner& owner) const {
-            return promoted ? promoted->supersedes(owner) : owner.awaiting_store;
+            return promoted ? promoted->supersedes(owner) : owner.awaiting_store.has_value();
         }
     };
 
@@ -118,15 +120,32 @@ public:
         return permission && action();
     }
 
-    void finished_candidate(OwnerToken token, std::shared_ptr<CheckpointGate> gate,
-                            std::string tag) {
+    void finished_candidate(OwnerToken token, std::shared_ptr<CheckpointGate> gate, std::string tag,
+                            std::chrono::milliseconds timeout = std::chrono::seconds(30)) {
         auto* owner = find_owner(token);
         if (!owner || !gate || tag.empty() || !std::ranges::any_of(owner->points, [](auto& p) {
                 return p.role == CheckpointRole::Continuation;
             })) return;
         owner->gate = std::move(gate);
         owner->tag = std::move(tag);
-        owner->awaiting_store = true;
+        owner->awaiting_store = Clock::now() + timeout;
+        if (next_settlement_) next_settlement_ = std::min(*next_settlement_, *owner->awaiting_store);
+    }
+
+    Clock::time_point settlement_deadline() {
+        if (!next_settlement_) {
+            next_settlement_ = Clock::time_point::max();
+            for (const auto& owner : owners_)
+                if (owner.awaiting_store) next_settlement_ = std::min(*next_settlement_, *owner.awaiting_store);
+        }
+        return *next_settlement_;
+    }
+
+    // Abandonment changes only the worker-owned candidate, not the stored gate or
+    // any native record. It need not wait for another endpoint's pointer fsync.
+    void expire_settlements(Clock::time_point now) {
+        for (auto& owner : owners_)
+            if (owner.awaiting_store && now >= *owner.awaiting_store) clear_name(owner);
     }
 
     void resolve_candidate(std::string_view digest, std::string tag, bool stored) {
@@ -134,21 +153,16 @@ public:
             if (!owner.awaiting_store || owner.tag != tag || owner.gate->digest != digest) continue;
             auto gate = owner.gate;
             std::lock_guard lock(gate->mutex);
-            owner.awaiting_store = false;
-            if (!stored || !owner.can_promote()) {
-                owner.gate.reset();
-                owner.tag.clear();
+            if (!stored || Clock::now() >= *owner.awaiting_store || !owner.can_promote()) {
+                clear_name(owner);
                 return;
             }
+            retire_settlement(owner);
             gate->tag.swap(tag);
             gate->order = owner.publication_order;
             gate->advance();
             for (auto& other : owners_)
-                if (owner.supersedes(other)) {
-                    other.gate.reset();
-                    other.tag.clear();
-                    other.awaiting_store = false;
-                }
+                if (owner.supersedes(other)) clear_name(other);
             return;
         }
     }
@@ -934,6 +948,7 @@ public:
         if (!owner) { return; }
         const auto old = points(token);
         for (auto h : old) remove_reference(h, &References::owners, token);
+        retire_settlement(*owner);
         owners_.erase(owner_lookup_.at(token));
         owner_lookup_.erase(token);
         for (const auto handle : old) { release_unreferenced(session, handle); }
@@ -1682,15 +1697,10 @@ public:
             }
         }
 
-        enum class Pass { Watermark, Minimal, AfterSettlement };
-        for (const auto pass : {Pass::Watermark, Pass::Minimal, Pass::AfterSettlement}) {
-            const bool use_watermark = pass == Pass::Watermark;
-            if (use_watermark && !watermark_assessment) continue;
+        const auto trial = [&](bool use_watermark, Evaluation& evaluation) -> std::optional<ReclaimProgress> {
             const auto& target_assessment = use_watermark ? *watermark_assessment : current;
             const auto& target_demand     = target_assessment.demand;
             auto plans                    = session.plan_reclaim(allowed, excluded, target_demand);
-            Evaluation evaluation{.cursor = &cursor};
-            if (pass == Pass::AfterSettlement) evaluation.settlement.emplace();
             using Demotion = typename decltype(plans.demotions)::value_type;
 
             struct Action {
@@ -1721,7 +1731,7 @@ public:
             const bool existing_host_destination =
                 std::any_of(plans.demotions.begin(), plans.demotions.end(),
                             [](const auto& plan) { return plan.host_bytes == 0; });
-            if (needs_host_cleanup && !existing_host_destination &&
+            if (!evaluation.settlement && needs_host_cleanup && !existing_host_destination &&
                 session.release_redundant_host(excluded))
                 return ReclaimProgress::Changed;
 
@@ -2099,6 +2109,30 @@ public:
                     }
                     if (!may_revoke(action.host_victims, cursor.rights))
                         throw std::logic_error("demotion lacks Host victim revocation rights");
+                    if (evaluation.settlement) {
+                        // Both the demotion destination and the original request must fit.
+                        // Direct releases can supplement this move, but never sell its
+                        // preserved sources or count its Host victims a second time.
+                        auto demand = current.demand;
+                        demand.add_host(host);
+                        auto released = plan.released;
+                        released.merge(action.host_released);
+                        if (session.assess(demand, released).feasible()) return ReclaimProgress::Deferred;
+                        if (!cursor.admission) {
+                            auto keep = plan.sources;
+                            keep.insert(keep.end(), action.host_victims.begin(), action.host_victims.end());
+                            ReclaimSelection<ResourceManager> rest(*this, session, current, cursor, evaluation,
+                                *plans.inventory, plans.releases, admissions, keep);
+                            while (const auto next = rest.best()) {
+                                rest.commit(*next);
+                                auto combined = rest.released();
+                                combined.merge(released);
+                                if (session.assess(demand, combined).feasible()) return ReclaimProgress::Deferred;
+                            }
+                        }
+                        actions.erase(actions.begin());
+                        continue;
+                    }
                     const auto host_assessment = session.assess(session.host_demand(host));
                     if (host_assessment.requires_maintenance())
                         return maintain(session, host_assessment, cursor);
@@ -2129,32 +2163,9 @@ public:
                                                              : ReclaimProgress::Retry;
                 }
                 if (!next_release) {
-                    if (!use_watermark && projected.waiting()) return ReclaimProgress::Deferred;
-                    if (use_watermark || (evaluation.settling_named && !evaluation.settlement)) {
-                        retry_plan = true;
-                        break;
-                    }
-                    if (evaluation.protected_named && !cursor.admission &&
-                        cursor.rights.purpose != ReclaimPurpose::OptionalWrite) {
-                        // Start from the untouched inventory for each possible winner. Its
-                        // own points survive: abandonment and promotion cannot both pay.
-                        for (const auto& owner : owners_) {
-                            if (!owner.awaiting_store || !owner.can_promote()) continue;
-                            evaluation.settlement = Settlement{&owner};
-                            ReclaimSelection<ResourceManager> promotion(
-                                *this, session, current, cursor, evaluation, *plans.inventory,
-                                plans.releases, admissions);
-                            while (const auto next = promotion.best()) {
-                                promotion.commit(*next);
-                                if (session.assess(current.demand, promotion.released()).feasible()) {
-                                    waiting_for_checkpoint = true;
-                                    return ReclaimProgress::Deferred;
-                                }
-                            }
-                        }
-                    }
-                    return evaluation.protected_named || evaluation.settlement
-                               ? ReclaimProgress::Protected : ReclaimProgress::Blocked;
+                    if (!use_watermark && !evaluation.settlement && projected.waiting())
+                        return ReclaimProgress::Deferred;
+                    return {};
                 }
                 if (use_watermark &&
                     (next_release->rank.priority.reused() || next_release->rank.waiting != 0)) {
@@ -2163,22 +2174,46 @@ public:
                 }
                 selection.commit(*next_release);
             }
-            if (retry_plan || (use_watermark && touches_named(selection.handles())))
-                continue;
+            if (retry_plan || (use_watermark && touches_named(selection.handles()))) return {};
+            if (evaluation.settlement) return ReclaimProgress::Deferred;
             auto permission = permit(selection.handles());
             if (!permission)
                 return permission.access == CheckpointAccess::Pending ? ReclaimProgress::Deferred
                                                                       : ReclaimProgress::Protected;
             commit_release(session, selection.handles(), cursor, selection.loss());
             return ReclaimProgress::Changed;
+        };
+        if (watermark_assessment) {
+            Evaluation watermark{.cursor = &cursor};
+            if (auto progress = trial(true, watermark)) return *progress;
         }
-        return ReclaimProgress::Blocked;
+        bool settling, protected_named;
+        {
+            Evaluation actual{.cursor = &cursor};
+            if (auto progress = trial(false, actual)) return *progress;
+            settling = actual.settling_named;
+            protected_named = actual.protected_named;
+        }
+        const auto could_fit = [&](const Owner* promoted) {
+            Evaluation projected{.cursor = &cursor, .settlement = Settlement{promoted}};
+            if (!trial(false, projected)) return false;
+            waiting_for_checkpoint = true;
+            return true;
+        };
+        if (settling && could_fit(nullptr)) return ReclaimProgress::Deferred;
+        if (protected_named && !cursor.admission && cursor.rights.purpose != ReclaimPurpose::OptionalWrite) {
+            for (const auto& owner : owners_)
+                if (owner.awaiting_store && owner.can_promote() && could_fit(&owner))
+                    return ReclaimProgress::Deferred;
+        }
+        return settling || protected_named ? ReclaimProgress::Protected : ReclaimProgress::Blocked;
     }
 
     void release_all(Session& session) noexcept {
         const auto ranked = ranked_victims(session);
         index_.clear();
         owners_.clear();
+        next_settlement_ = Clock::time_point::max();
         shared_.clear();
         waiting_.clear();
         owner_lookup_.clear();
@@ -2352,7 +2387,7 @@ private:
         std::optional<SessionKey> reuse_scope, shared_scope;
         std::shared_ptr<CheckpointGate> gate;
         std::string tag;
-        bool awaiting_store = false;
+        std::optional<Clock::time_point> awaiting_store;
         std::vector<Point> points;
 
         bool can_promote() const { return publication_order > gate->order; }
@@ -2373,6 +2408,17 @@ private:
         SharedCandidateEvidence evidence = SharedCandidateEvidence::None;
         std::optional<SessionKey> scope;
     };
+
+    void retire_settlement(Owner& owner) noexcept {
+        if (owner.awaiting_store && owner.awaiting_store == next_settlement_) next_settlement_.reset();
+        owner.awaiting_store.reset();
+    }
+
+    void clear_name(Owner& owner) noexcept {
+        retire_settlement(owner);
+        owner.gate.reset();
+        owner.tag.clear();
+    }
 
     std::vector<Handle> visible_matches(const Session& session, const Base& base) const {
         const auto& advice = base.context_cache();
@@ -2473,9 +2519,7 @@ private:
                 if (std::ranges::any_of(owner.points, [&](auto& p) {
                     return p.handle == handle && p.role == CheckpointRole::Continuation;
                 })) {
-                    owner.gate.reset();
-                    owner.tag.clear();
-                    owner.awaiting_store = false;
+                    clear_name(owner);
                 }
             }
             std::erase_if(owner.points, [&](const auto& point) { return point.handle == handle; });
@@ -2528,6 +2572,7 @@ private:
         for (const auto handle : stale) forget(handle);
         for (auto it = owners_.begin(); it != owners_.end();) {
             if (!it->active && it->points.empty()) {
+                retire_settlement(*it);
                 owner_lookup_.erase(it->token);
                 it = owners_.erase(it);
             } else {
@@ -3223,6 +3268,7 @@ private:
     ContextMachineCostModel costs_;
     PrefixIndex<Model> index_;
     std::list<Owner> owners_;
+    std::optional<Clock::time_point> next_settlement_ = Clock::time_point::max();
     std::list<Shared> shared_;
     std::list<WaitingSource> waiting_;
     std::unordered_map<OwnerToken, typename std::list<Owner>::iterator> owner_lookup_;

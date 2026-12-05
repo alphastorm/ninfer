@@ -352,7 +352,8 @@ void protected_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const 
     // Too little Host space for a backup of the six-page endpoint. Partial lossless
     // demotion remains possible once the writer gives back its Device lease.
     const bool replacing = scenario == "replacement_stored" || scenario == "replacement_failed";
-    const bool leased = scenario != "dormant_growth" && !replacing;
+    const bool missing_callback = scenario == "settlement_expiry";
+    const bool leased = scenario != "dormant_growth" && !replacing && !missing_callback;
     const bool growing = scenario != "leased_root";
     auto options = plan(spec, rank, 32, leased ? 4 * page_bytes : 0);
     ObservedSession s(q4::prepare_session(model, options), executor);
@@ -366,6 +367,7 @@ void protected_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const 
     engine_options.max_context = spec.shape.max_context;
     engine_options.max_concurrency = spec.shape.max_concurrency;
     engine_options.context_cache.enabled = true;
+    if (missing_callback) engine_options.pending_timeout_ms = 750;
     std::binary_semaphore attempted{0};
     runtime::EngineCore<Instance> core(instance, engine_options, {});
     using Core = decltype(core);
@@ -383,8 +385,30 @@ void protected_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const 
                            named ? std::string(64, 'a') : "", std::move(tag));
     };
     const std::vector<TokenId> single{11};
+    const auto endpoint_gate = core.sessions_.get(std::string(64, 'a'));
     require(submit(350, 19, 1, "endpoint").wait(nullptr, {}).generated_token_ids == single,
             "named endpoint did not finish");
+    if (missing_callback) {
+        // This root fits, but its second token needs a page from the unsettled endpoint.
+        // It is resident already: the fresh-request queue timeout cannot rescue it.
+        require(core.checkpoint_call(Core::CheckpointCall::Prepare, [&] { s.offered_release = &attempted; }),
+                "could not observe resident reclaim");
+        bool started = false;
+        auto row = submit(192, 40, 2, {}, {.first_token = [&](const auto&) { started = true; }});
+        require(attempted.try_acquire_for(3s), "resident never attempted to reclaim the endpoint");
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        auto result = row.wait(nullptr, CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; }));
+        require(started && result.generated_token_ids == std::vector<TokenId>{11, 11},
+                "resident growth never resumed after a missing response callback");
+        require(core.checkpoint_call(Core::CheckpointCall::Control, [&] {
+            std::lock_guard publication(endpoint_gate->publication);
+            const auto epoch = endpoint_gate->observed();
+            core.resolve_checkpoint_response(endpoint_gate->digest, "endpoint", true);
+            require(endpoint_gate->tag.empty() && endpoint_gate->observed() == epoch,
+                    "late store revived the expired response");
+        }), "could not inspect expired response");
+        return;
+    }
     Core::CheckpointLease<q4::CheckpointExport> lease(core);
     require(core.checkpoint_call(Core::CheckpointCall::Prepare, [&] {
         auto gate = core.sessions_.get(std::string(64, 'a'));
@@ -817,7 +841,7 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
         return;
     }
     if (name == "leased_root" || name == "leased_growth" || name == "dormant_growth" ||
-        name == "replacement_stored" || name == "replacement_failed") {
+        name == "replacement_stored" || name == "replacement_failed" || name == "settlement_expiry") {
         protected_endpoint(std::move(model), spec, executor, name);
         return;
     }
