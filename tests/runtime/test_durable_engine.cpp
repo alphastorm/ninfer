@@ -224,6 +224,31 @@ void destructive_plans() {
     require(isolated.cache.reclaim(isolated.program, isolated.program.pressure(1)) == ReclaimProgress::Deferred &&
             isolated.program.valid_checkpoint(h), "isolated release consumed a publication waiter");
 
+    enum class Plan { DeviceCapture, HostCapture, Pause };
+    for (auto plan_type : {Plan::DeviceCapture, Plan::HostCapture, Plan::Pause}) {
+        Fixture capture(16);
+        auto pin = capture.program.add({19}, {capture.program.host_block(16)}, Role::Continuation);
+        auto token = capture.publish(pin);
+        auto name = std::make_shared<CheckpointGate>(std::string(64, 'e'));
+        capture.cache.finished_candidate(token, name, "pending");
+        auto cursor = capture.cache.begin_reclaim(capture.program);
+        auto need = capture.program.pressure(1);
+        auto group = plan_type == Plan::DeviceCapture ? capture.cache.capture_victims(capture.program, need, cursor) :
+            plan_type == Plan::HostCapture ? capture.cache.host_victims(capture.program, 16, {}, {}, {}, {}, &cursor) :
+                             capture.cache.pause_victims(capture.program, need.demand, cursor);
+        require(group && *group == std::vector{pin}, "fixture did not select the named physical closure");
+        auto prepare_native = [&] {
+            return capture.cache.try_destructive(*group, [&] {
+                return capture.program.release_checkpoint(pin);
+            });
+        };
+        require(!prepare_native() && capture.program.valid_checkpoint(pin),
+                "capture or pause consumed its named victim before HTTP settlement");
+        capture.cache.resolve_candidate(name->digest, "pending", false);
+        require(prepare_native() == true && !capture.program.valid_checkpoint(pin),
+                "abandoned candidate stranded an otherwise legal capture or pause");
+    }
+
     ResumeState empty{.tokens = {9,8,7}};
     const Base input{.tokens = {9}};
     auto choices = isolated.cache.candidates(isolated.program, input, UINT32_MAX, {}, 5, 9, &empty);
@@ -233,11 +258,14 @@ void destructive_plans() {
 
 struct Verdicts final : PressureCheckpointHandler {
     std::atomic<bool> pending{true};
+    std::atomic<bool> settled_loss{false};
     std::atomic<int> calls{0}, invalid{0};
     std::counting_semaphore<> called{0}, invalidated{0};
     void save_before_eviction(std::span<PressureCheckpointVictim> victims) noexcept override {
-        for (auto& victim : victims)
+        for (auto& victim : victims) {
             if (!pending || victim.session_sha256 == "a") victim.outcome = PressureCheckpointOutcome::Settled;
+            if (settled_loss) victim.reason = DurableReason::Quota;
+        }
         ++calls;
         called.release();
     }
@@ -419,6 +447,12 @@ void guarded_pressure() {
     require(f.cache.reclaim(f.program, demand) == ReclaimProgress::Changed &&
             f.program.released.size() == 2 && !oracle->evidence->held,
             "verified whole-plan release reconsulted peers or leaked current-generation guards");
+    pressure.oracle({});
+    handler->settled_loss = true;
+    require(!pressure.permit(plan).granted && wake.try_acquire_for(2s) && pressure.permit(plan).granted,
+            "acknowledged K7 loss stranded the pressure plan");
+    std::vector<std::unique_ptr<ReclaimableSessionProof>> proofs;
+    require(!pressure.prove(plan, {}, proofs), "terminal pressure loss authorized unrelated export reclaim");
 }
 } // namespace
 

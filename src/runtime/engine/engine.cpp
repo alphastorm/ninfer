@@ -313,7 +313,8 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
         if (scope.starts_with("http:") && runtime::session_digest(scope.substr(5)))
             checkpoint_session = scope.substr(5);
     }
-    const bool update = input.context_cache.update_session_index;
+    const bool update = !checkpoint_session.empty() && input.context_cache.update_session_index &&
+                        input.context_cache.session_key == input.context_cache.reuse_scope;
     auto prepared = std::visit(
         [&](const auto& instance) {
             auto value = instance->frontend.prepare(std::move(input), control);

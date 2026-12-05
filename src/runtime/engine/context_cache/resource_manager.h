@@ -106,6 +106,14 @@ public:
         if (!permission.granted) waiting_for_checkpoint = true;
         return permission;
     }
+    // Nullopt means the selected whole plan is waiting. False is a real Native refusal;
+    // it may select another option. Never translate one into the other.
+    template<class NativeAction>
+    std::optional<bool> try_destructive(std::span<const Handle> victims, NativeAction action) const {
+        auto permission = permit(victims);
+        if (!permission.granted) return std::nullopt;
+        return action();
+    }
 
     void finished_candidate(OwnerToken token, std::shared_ptr<CheckpointGate> gate,
                             std::string tag) {

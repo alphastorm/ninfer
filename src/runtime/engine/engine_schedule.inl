@@ -112,16 +112,18 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                                                         decision->reclaim, *victims)) {
                     auto quote =
                         resources_.quote_release(*instance_.session, *victims, decision->reclaim);
-                    auto permission = resources_.permit(*victims);
-                    if (!permission.granted) return false;
-                    const auto retry = instance_.session->prepare_capture(
-                        *request->sequence, *victims, CaptureStorage::Host);
-                    if (retry && !retry->retired_points.empty()) {
-                        resources_.adopt_release(*instance_.session, retry->retired_points,
-                                                 decision->reclaim, std::move(quote));
-                        request_admission_check();
-                    }
-                    if (retry && retry->reserved) continue;
+                    const auto reserved = resources_.try_destructive(*victims, [&] {
+                        const auto retry = instance_.session->prepare_capture(
+                            *request->sequence, *victims, CaptureStorage::Host);
+                        if (retry && !retry->retired_points.empty()) {
+                            resources_.adopt_release(*instance_.session, retry->retired_points,
+                                                     decision->reclaim, std::move(quote));
+                            request_admission_check();
+                        }
+                        return retry && retry->reserved;
+                    });
+                    if (!reserved) return false;
+                    if (*reserved) continue;
                 }
             }
             decision->reclaim.admission = admission;
@@ -147,16 +149,18 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
             victims &&
             resources_.quote_capture(*instance_.session, cost, decision->reclaim, *victims)) {
             auto quote = resources_.quote_release(*instance_.session, *victims, decision->reclaim);
-            auto permission = resources_.permit(*victims);
-            if (!permission.granted) return false;
-            const auto retry = instance_.session->prepare_capture(*request->sequence, *victims,
-                                                                  CaptureStorage::Device);
-            if (retry && !retry->retired_points.empty()) {
-                resources_.adopt_release(*instance_.session, retry->retired_points,
-                                         decision->reclaim, std::move(quote));
-                request_admission_check();
-            }
-            if (retry && retry->reserved) continue;
+            const auto reserved = resources_.try_destructive(*victims, [&] {
+                const auto retry = instance_.session->prepare_capture(*request->sequence, *victims,
+                                                                      CaptureStorage::Device);
+                if (retry && !retry->retired_points.empty()) {
+                    resources_.adopt_release(*instance_.session, retry->retired_points,
+                                             decision->reclaim, std::move(quote));
+                    request_admission_check();
+                }
+                return retry && retry->reserved;
+            });
+            if (!reserved) return false;
+            if (*reserved) continue;
         }
         instance_.session->skip_capture(*request->sequence);
         decision.reset();
@@ -476,23 +480,26 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
             reclaim ? std::optional{resources_.quote_pause_action(*instance_.session, native_quote,
                                                                   option, victims, *reclaim)}
                     : std::nullopt;
-        auto permission = resources_.permit(victims);
-        if (!permission.granted) { pause_deferred_ = true; return false; }
-        if (!instance_.session->prepare_pause(*request->sequence, option.action, victims)) {
+        const auto prepared = resources_.try_destructive(victims, [&] {
+            if (!instance_.session->prepare_pause(*request->sequence, option.action, victims)) return false;
+            for (auto handle : victims) {
+                if (resources_.erase_permitted(*instance_.session, handle, reclaim->rights)) continue;
+                const auto owner = std::find_if(paused_.begin(), paused_.end(), [&](const auto& other) {
+                    return other->suspended && other->suspended->snapshot_handle() == handle;
+                });
+                if (owner == paused_.end() || !instance_.session->revoke_snapshot(*(*owner)->suspended))
+                    throw std::logic_error("pause victim changed after preflight");
+                (*owner)->recovery.reset();
+                observe_scheduling(*owner, GenerationSchedulingTransition::SnapshotRevoked);
+            }
+            return true;
+        });
+        if (!prepared) { pause_deferred_ = true; return false; }
+        if (!*prepared) {
             unavailable.push_back(option.action);
             // Native may discard unused preparation on a failed attempt. Reprice the
             // remaining alternatives against the current resources before choosing again.
             continue;
-        }
-        for (auto handle : victims) {
-            if (resources_.erase_permitted(*instance_.session, handle, reclaim->rights)) continue;
-            const auto owner = std::find_if(paused_.begin(), paused_.end(), [&](const auto& other) {
-                return other->suspended && other->suspended->snapshot_handle() == handle;
-            });
-            if (owner == paused_.end() || !instance_.session->revoke_snapshot(*(*owner)->suspended))
-                throw std::logic_error("pause victim changed after preflight");
-            (*owner)->recovery.reset();
-            observe_scheduling(*owner, GenerationSchedulingTransition::SnapshotRevoked);
         }
         accepted = receipt;
         selected = option.action;
