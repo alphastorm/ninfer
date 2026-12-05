@@ -5,6 +5,7 @@
 #include "models/common/context/recovery_store.h"
 
 #include <algorithm>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -23,33 +24,12 @@ struct ReclaimProjection::State {
     context::PhysicalReclaim facts(const detail::SessionImpl& s,
         std::span<const context::ReclaimPool> pools, std::span<const CheckpointHandle> allowed,
         std::span<const CheckpointHandle> excluded) const {
-        // Include the already-paid holders when asking Native about last references;
-        // then partition the surviving physical objects by their *remaining* holders.
-        std::vector<CheckpointHandle> all(allowed.begin(), allowed.end());
-        all.insert(all.end(), retired.begin(), retired.end());
-        context::PhysicalReclaim facts(s.checkpoints, s.directory, pools, all, excluded);
-        if (retired.empty() && moved.empty() && dropped_host.empty()) return facts;
-        auto inventory = std::make_shared<context::ReleaseInventory<ContextReleaseSet>>(s.checkpoints.size());
-        std::map<std::vector<std::uint32_t>, context::PhysicalReclaim::Group> groups;
-        for (auto& group : facts.groups) {
-            std::erase_if(group.sources, [&](auto h) { return std::ranges::find(retired, h) != retired.end(); });
-            if (group.sources.empty()) continue;
-            std::vector<std::uint32_t> ids;
-            for (auto h : group.sources) {
-                inventory->include(h);
-                ids.push_back(h.index);
-            }
-            auto& live = groups[ids];
-            if (live.sources.empty()) {
-                live.sources = group.sources;
-                live.pages.resize(pools.size());
-            }
-            for (auto image : group.states)
-                if (std::ranges::find(moved.states, image) == moved.states.end()) live.states.push_back(image);
-            for (std::size_t i = 0; i < pools.size(); ++i)
-                for (auto page : group.pages[i])
-                    if (std::ranges::find(moved.pages, page.handle) == moved.pages.end())
-                        live.pages[i].push_back(page);
+        if (retired.empty() && moved.empty() && dropped_host.empty())
+            return {s.checkpoints, s.directory, pools, allowed, excluded};
+        return {s.checkpoints, s.directory, pools, allowed, excluded, retired, [&](auto& group) {
+            std::erase_if(group.states, [&](auto image) { return std::ranges::find(moved.states, image) != moved.states.end(); });
+            for (auto& pages : group.pages)
+                std::erase_if(pages, [&](auto page) { return std::ranges::find(moved.pages, page.handle) != moved.pages.end(); });
             auto& rr = group.released.records;
             std::erase_if(rr, [&](auto& r) {
                 if (records.pool(r.domain).valid(r.allocation)) return false;
@@ -59,19 +39,7 @@ struct ReclaimProjection::State {
                 }
                 return true;
             });
-            live.released.append(group.released);
-        }
-        facts.groups.clear();
-        for (auto& [ids, group] : groups) {
-            for (auto& pages : group.pages)
-                std::stable_sort(pages.begin(), pages.end(),
-                                 [](auto a, auto b) { return a.position > b.position; });
-            group.released.normalize();
-            inventory->add(group.sources, group.released);
-            facts.groups.push_back(std::move(group));
-        }
-        facts.inventory = std::move(inventory);
-        return facts;
+        }};
     }
 };
 } // namespace ninfer::models::qwen4
