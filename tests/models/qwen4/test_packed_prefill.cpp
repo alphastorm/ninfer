@@ -1,14 +1,23 @@
 #include "artifact/fixture.h"
 #include "models/common/qwen/frontend/test_access.h"
 #include "models/qwen4/definition.h"
+#include "models/qwen4/runtime_types.h"
 #include "models/qwen4/session/planning.h"
 #include "models/qwen4/session/session.h"
+#include "models/qwen4/startup.h"
 #include "models/qwen4/work.h"
+#include "ops/reduction/finite_storage.h"
+#include "ops/kv_cache/context_materialize/representation.h"
+#include "runtime/engine/engine_core.h"
 #include "runtime/executor/execution_pool.h"
 #if NINFER_ENABLE_DISTRIBUTED
 #    include "models/qwen4/wire.h"
 #endif
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cuda_fp16.h>
 #include <deque>
 #include <iostream>
 #include <numeric>
@@ -156,13 +165,30 @@ void work_contract() {
         row.sample        = true;
     }
     spec.validate(hits, rt::FrameKind::Compute);
+
+    // The first draft would have been consumed only if the host kept both licensed
+    // outputs. A stop after the first token must not fault on that rejected suffix.
+    q4::SpeculativeWork verify;
+    verify.rows = {forward.rows.front()};
+    verify.draft_extents = {1};
+    const q4::Work round{{}, verify};
+    q4::RowResult output{.drafts = 1, .accepted_drafts = 1, .tokens = {11,12},
+                         .draft_confidences = {1.f}};
+    output.read_draft_flags(std::array<std::int32_t,2>{0,1});
+    q4::Commit accept{{{verify.rows[0].member, verify.rows[0].states, 1, true}}};
+    spec.validate_commit(round, {&output, 1}, accept);
+    accept.rows[0].accepted = 2;
+    rejects<std::invalid_argument>([&] { spec.validate_commit(round, {&output, 1}, accept); },
+                                   "adopted a non-finite speculative cache column");
 }
 
 // Drive the production Session through result, commit and retirement without device weights.
 class Executor final : public rt::Executor<q4::ExecutionTypes> {
 public:
-    explicit Executor(q4::WorkContract contract)
-        : rt::Executor<q4::ExecutionTypes>(contract.shape.max_concurrency), contract_(std::move(contract)) {}
+    explicit Executor(q4::WorkContract contract, std::optional<q4::SampleKind> fault = {},
+                      bool draft_overflow = false)
+        : rt::Executor<q4::ExecutionTypes>(contract.shape.max_concurrency),
+          contract_(std::move(contract)), fault_(fault), draft_overflow_(draft_overflow) {}
 
     void bind_to_current_thread() override {}
 
@@ -178,17 +204,66 @@ public:
         contract_.validate(work, reservation.frame().kind);
         const rt::ExecutionTicket ticket{epoch(), ++command_,
                                          frames_.accept(std::move(reservation))};
-        if (std::holds_alternative<q4::ContextWork>(work.operation)) {
+        if (const auto* context = std::get_if<q4::ContextWork>(&work.operation)) {
             events_.emplace_back(rt::ResultReady<q4::ExecutionTypes>{ticket, q4::ContextResult{}});
-            retire(ticket);
+            if (fault_ && !context->bindings.empty() && ++bindings_ == 2)
+                held_binding_ = ticket;
+            else
+                retire(ticket);
         } else {
             work_ = std::move(work);
             result_.rows.clear();
-            const bool decode = std::get<q4::ForwardWork>(work_.operation).sample == q4::SampleKind::NextToken;
+            const auto& forward = std::get<q4::ForwardWork>(work_.operation);
             for (const auto& row : q4::work_rows(work_)) {
                 auto& output     = result_.rows.emplace_back();
                 output.processed = row.ids.size();
-                if (decode || row.sample) output.tokens = {static_cast<TokenId>(10 + result_.rows.size())};
+                auto& anchor = prompt_anchors_[row.member.residency.lane.value];
+                if (forward.kind == q4::ForwardKind::Prefill && !row.ids.empty())
+                    anchor = row.ids.front();
+                if (forward.kind == q4::ForwardKind::Prefill && fault_ == q4::SampleKind::None &&
+                    row.check_prefill_state(draft_overflow_) && !injected_) {
+                    // The hidden column and K are finite. Use the actual stored V
+                    // (BF16-representable dot, rounded to FP16 by the materializer).
+                    if (draft_overflow_) {
+                        const float projected = (anchor == 'A' ? 2.0f : 1.0f) * 32768.0f;
+                        const __half_raw value = __float2half_rn(projected);
+                        const std::uint16_t key = 0x3f80;
+                        output.nonfinite_state =
+                            ops::common::DraftKVHead{&key, &value.x}.nonfinite(0);
+                    } else
+                        output.nonfinite_state = anchor == 'A';
+                    injected_ = output.nonfinite_state;
+                }
+                if (row.sample || forward.sample == q4::SampleKind::NextToken) {
+                    TokenId id = static_cast<TokenId>(10 + result_.rows.size());
+                    if (fault_) {
+                        // Keep the prompt's anchor ID through prefill so decode faults follow
+                        // the request, including when a capture leaves a zero-token sample.
+                        id = forward.sample == q4::SampleKind::FirstToken ? anchor
+                                                                         : row.ids.front();
+                        if (!draft_overflow_ && !injected_ && fault_ == forward.sample &&
+                            (id == 'A' || contract_.shape.draft_tokens)) {
+                            injected_ = true;
+                            id = fault_ == q4::SampleKind::FirstToken
+                                     ? -1
+                                     : static_cast<TokenId>(contract_.public_tokens);
+                        }
+                    }
+                    output.tokens = {id};
+                    if (forward.sample == q4::SampleKind::NextToken && contract_.shape.draft_tokens) {
+                        output.tokens = {anchor};
+                        output.target_top1_probability = injected_ ? -1.0f : 1.0f;
+                        if (draft_overflow_) {
+                            // Finite target decision; the independent draft context dot
+                            // overflows only when its BF16 result is stored as FP16 V.
+                            const __half_raw value = ops::detail::context_kv::stored_value(
+                                (row.ids.front() == 'A' ? 2.f : 1.f) * 32768.f);
+                            const std::uint16_t key = 0x3f80;
+                            const std::int32_t flag = ops::common::DraftKVHead{&key, &value.x}.nonfinite(0);
+                            output.read_draft_flags({&flag, 1});
+                        }
+                    }
+                }
             }
             events_.emplace_back(rt::ResultReady<q4::ExecutionTypes>{
                 ticket, result_, {q4::ExecutionTypes::describe_work(work_), {}, {}}});
@@ -202,6 +277,15 @@ public:
 
     rt::CommitReceipt commit(rt::ExecutionTicket ticket, q4::Commit value) override {
         contract_.validate_commit(work_, result_.rows, value);
+        if (std::ranges::any_of(value.rows, &q4::CommitRow::failed)) {
+            saw_failed_commit = true;
+            const auto good = std::ranges::count_if(
+                value.rows, [](const auto& row) { return !row.failed && row.accepted != 0; });
+            const auto bad = std::ranges::count_if(value.rows, [](const auto& row) {
+                return row.failed && row.terminal && row.accepted == 0;
+            });
+            isolated_commit = value.rows.size() == 2 && good == 1 && bad == 1;
+        }
         committed = std::move(value.rows);
         retire(ticket);
         return {ticket, {command_}};
@@ -210,7 +294,7 @@ public:
     void discard(rt::ExecutionTicket ticket) override { retire(ticket); }
 
     std::optional<rt::ExecutionEvent<q4::ExecutionTypes>> poll() override {
-        if (events_.empty()) return {};
+        if (hold_poll || events_.empty()) return {};
         auto event = std::move(events_.front());
         events_.pop_front();
         if (auto* retired = std::get_if<rt::DeviceRetired>(&event))
@@ -218,7 +302,12 @@ public:
         return event;
     }
 
-    void flush() override {}
+    void flush() override {
+        if (held_binding_ && --binding_flushes_ == 0) {
+            retire(*held_binding_);
+            held_binding_.reset();
+        }
+    }
 
     void drain() override {
         events_.clear();
@@ -236,6 +325,7 @@ public:
     void observe_in_flight(std::vector<ExecutionProgress>&) const override {}
 
     std::vector<q4::CommitRow> committed;
+    std::atomic<bool> hold_poll{false}, isolated_commit{false}, saw_failed_commit{false};
 
 private:
     void retire(rt::ExecutionTicket ticket) {
@@ -249,6 +339,12 @@ private:
     std::deque<rt::ExecutionEvent<q4::ExecutionTypes>> events_;
     std::uint64_t command_ = 0;
     bool failed_           = false;
+    std::optional<q4::SampleKind> fault_;
+    bool draft_overflow_ = false;
+    bool injected_ = false;
+    unsigned bindings_ = 0, binding_flushes_ = 8;
+    std::optional<rt::ExecutionTicket> held_binding_;
+    std::array<TokenId, batch> prompt_anchors_{};
 };
 
 template <class Event>
@@ -259,8 +355,7 @@ Event next(q4::Session& session) {
     throw std::runtime_error("prefill Session event did not arrive");
 }
 
-void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition) {
-    const auto spec = contract();
+q4::SessionPlan packed_plan(const q4::WorkContract& spec) {
     q4::SessionPlan plan{spec.shape, spec.batches};
     plan.context = {.ranks                 = {{0, 1 << 20, 0}},
                     .state                 = {32, {{0, {{0, 256, 256}}}}},
@@ -271,8 +366,13 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
                                                .table_rows    = batch,
                                                .parts         = {{0, {512, 256}}}}},
                     .metadata_budget_bytes = 4 << 20};
+    return plan;
+}
+
+void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    const auto spec = contract();
     Executor executor(spec);
-    q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
+    q4::Session session(q4::prepare_session(definition, packed_plan(spec)), executor);
     const auto bind = [&](std::uint32_t lane, std::uint32_t count, bool capture = false) {
         models::qwen::PreparedPromptData prompt;
         prompt.token_ids.assign(count, static_cast<TokenId>(lane));
@@ -342,6 +442,114 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
                 session.abort(members[3]).status == rt::ConsumeStatus::InvariantMismatch,
             "mixed commit lost a frontier or left a cancelled request resident");
 }
+
+void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& definition,
+                              q4::SampleKind fault, bool calibration = false,
+                              bool draft_overflow = false) {
+    auto spec = contract();
+    const bool terminal_cache = fault == q4::SampleKind::NextToken && draft_overflow;
+    if (terminal_cache) {
+        spec.shape.speculative = SpeculativeBackend::DFlash2;
+        spec.shape.draft_tokens = 1;
+        spec.shape.length_policy = SpeculativeLengthPolicy::Fixed;
+    }
+    if (calibration) {
+        spec.shape.max_concurrency = 1;
+        spec.shape.speculative = SpeculativeBackend::DFlash2;
+        spec.shape.draft_tokens = 1;
+        spec.batches = std::make_shared<const models::BatchExecutionPlan>(
+            models::make_batch_execution_spec(1, 1, false));
+    }
+    Executor executor(spec, fault, draft_overflow);
+    executor.hold_poll = !calibration;
+    q4::Session session(q4::prepare_session(definition, packed_plan(spec)), executor);
+    EngineOptions options;
+    options.max_context           = spec.shape.max_context;
+    options.max_concurrency       = spec.shape.max_concurrency;
+    options.enable_vision         = false;
+    options.context_cache.enabled = true;
+    options.speculative.backend = spec.shape.speculative;
+    options.speculative.draft_tokens = spec.shape.draft_tokens;
+    options.speculative.length_policy = spec.shape.length_policy;
+    auto frontend = q4::create_frontend(*definition, options);
+    struct Instance {
+        using ModelContract = q4::RuntimeTypes;
+        models::qwen::Frontend& frontend;
+        Executor* executor;
+        q4::Session* session;
+    } instance{frontend, &executor, &session};
+    rt::EngineCore<Instance> engine(instance, options, {});
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const CancellationView timeout([&] { return std::chrono::steady_clock::now() >= deadline; });
+    const auto submit = [&](TokenId id, std::uint32_t budget, std::string digest = {}, int length = 3) {
+        auto prompt = frontend.prepare_tokens(std::vector<TokenId>(length, id));
+        if (fault == q4::SampleKind::None || terminal_cache) {
+            auto data = models::qwen::PreparedPromptAccess::take(std::move(prompt));
+            data.context_cache.opportunities.push_back({.evidence = SharedCandidateEvidence::ExplicitBoundary,
+                                                        .frontier = 3});
+            prompt = models::qwen::FrontendTestAccess::from_data(std::move(data));
+        }
+        const auto summary = prompt.summary();
+        rt::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = budget;
+        request.output.raw = true;
+        request.stop.include_model_defaults = false;
+        return engine.submit(std::move(prompt), summary, 0, request, OutputConsumerMode::Aggregate,
+                             {}, deadline, std::move(digest), "endpoint");
+    };
+    if (calibration) {
+        const auto startup = engine.take_speculative_startup();
+        require(executor.saw_failed_commit && startup && !startup->calibrated &&
+                    startup->calibration_anchors == 0 && engine.is_available() &&
+                    submit('B', 1).wait(nullptr, timeout).generated_token_ids == std::vector<TokenId>{'B'},
+                "failed startup probe became a timing anchor or prevented serving");
+        return;
+    }
+    const std::string bad_session(64, 'a'), good_session(64, 'b');
+    const auto budget = fault == q4::SampleKind::NextToken ? 2U : 1U;
+    auto bad = submit('A', budget, bad_session);
+    auto good = submit('B', budget, good_session);
+    executor.hold_poll = false;
+    bool numerical = false;
+    try {
+        (void)bad.wait(nullptr, timeout);
+    } catch (const RequestError& error) {
+        numerical = error.kind() == RequestErrorKind::NumericalFailure;
+    }
+    const auto healthy = good.wait(nullptr, timeout);
+    const auto stats = engine.snapshot().runtime;
+    require(numerical && executor.isolated_commit && engine.is_available() &&
+                healthy.finish_reason == FinishReason::OutputLimit &&
+                healthy.generated_token_ids == std::vector<TokenId>(budget, 'B'),
+            "numerical failure did not retire only one member of the Engine batch");
+    require(stats.requests.failed == 1 && stats.prefix_cache.continuation.published == 1,
+            "failed generation published a continuation or healthy generation lost its own");
+    if (fault == q4::SampleKind::None)
+        require(stats.prefix_cache.shared_prefix.published == 1,
+                "failed frontier was shared or healthy frontier was not published");
+    require(engine.checkpoint_call(rt::EngineCore<Instance>::CheckpointCall::Prepare, [&] {
+        const auto points = session.recovery_points();
+        const auto target = [&](TokenId id) {
+            return session.plan_request(frontend.prepare_tokens(std::vector<TokenId>(6, id)),
+                                        {.requested_output_tokens = 1});
+        };
+        const auto failed_target = target('A'), healthy_target = target('B');
+        const auto matches_point = [&](const auto& base) {
+            return std::ranges::any_of(points, [&](const auto& point) {
+                return (fault == q4::SampleKind::None ||
+                        session.checkpoint_metadata(point.handle).role == rt::CheckpointRole::Continuation) &&
+                       session.checkpoint_matches(point.handle, base);
+            });
+        };
+        require(!matches_point(failed_target) && matches_point(healthy_target),
+                "native checkpoint catalog retained the failed continuation");
+    }), "could not inspect the checkpoint catalog after row retirement");
+    const auto retry = submit('A', 1, bad_session, terminal_cache ? 4 : 3).wait(nullptr, timeout);
+    require(retry.generated_token_ids == std::vector<TokenId>{'A'} &&
+                (!terminal_cache || retry.stats.reused_prompt_tokens == 3) &&
+                (fault != q4::SampleKind::None || !retry.stats.reused_prompt_tokens),
+            "the next request on the failed session could not generate");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -357,10 +565,27 @@ int main(int argc, char** argv) {
                               spec, executor);
             return 0;
         }
+        if (argc == 3) {
+            const auto definition = q4::read_definition(artifact::Reader(argv[1]));
+            const std::string_view name(argv[2]);
+            if (name == "capture" || name == "draft-capture")
+                engine_numerical_failure(definition, q4::SampleKind::None, false, name == "draft-capture");
+            else if (name == "draft-terminal")
+                engine_numerical_failure(definition, q4::SampleKind::NextToken, false, true);
+            else if (name == "calibration-prefill" || name == "calibration-decode")
+                engine_numerical_failure(definition, name == "calibration-prefill" ? q4::SampleKind::FirstToken
+                                                                                   : q4::SampleKind::NextToken, true);
+            else
+                throw std::invalid_argument("unknown containment case");
+            return 0;
+        }
         require(argc == 2, "expected a synthetic definition path");
         work_contract();
         const artifact::Reader reader(argv[1]);
-        mixed_session(q4::read_definition(reader));
+        const auto definition = q4::read_definition(reader);
+        mixed_session(definition);
+        engine_numerical_failure(definition, q4::SampleKind::FirstToken);
+        engine_numerical_failure(definition, q4::SampleKind::NextToken);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

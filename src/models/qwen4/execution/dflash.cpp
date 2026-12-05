@@ -239,12 +239,18 @@ void DFlashRun::finish() {
 void draft_append_context(const Parameters& p, DraftExecution e, const Tensor& features,
                           const Tensor& positions, const Tensor& counts, const Tensor& offsets,
                           ops::ContextKVMaterializeExecutionEnvelope envelope,
-                          CudaExecutionView cuda) {
+                          CudaExecutionView cuda, Tensor pending_key, Tensor pending_value) {
     auto scope      = e.workspace.scope();
     const int width = features.ne[1], batch = features.ne[2];
     const auto norm = normalized_context(p, e.workspace, features, width * batch, cuda);
+    auto layers = context_layers(p, e.states, offsets);
+    if (pending_key.data)
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            layers[i].pending_key = pending_key.slice(3, i, 1);
+            layers[i].pending_value = pending_value.slice(3, i, 1);
+        }
     ops::context_kv_materialize(norm.view({norm.ne[0], width, batch}), positions, counts,
-                                context_layers(p, e.states, offsets), p.profile->draft->context,
+                                layers, p.profile->draft->context,
                                 envelope, e.workspace, cuda);
 }
 

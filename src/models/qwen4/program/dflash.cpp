@@ -3,6 +3,7 @@
 #include "core/nvtx.h"
 #include "core/transfer.h"
 #include "ninfer/ops/indexing.h"
+#include "ninfer/ops/nonfinite.h"
 #include "ninfer/ops/sequence.h"
 
 #include <algorithm>
@@ -15,6 +16,27 @@ Tensor RankProgramImpl::draft_features(const execution::BatchView& call) {
     if (!parameters.draft) return {};
     const auto& field = resources.buffers().dflash->features;
     return packed_tensor(field, {field.shape[0], call.tokens, call.batch});
+}
+
+std::pair<Tensor, Tensor> RankProgramImpl::draft_records(int width, int batch) {
+    const auto& d = *resources.buffers().dflash;
+    const auto shape = {d.pending_key.shape[0], width, batch, d.pending_key.shape[3]};
+    return {packed_tensor(d.pending_key, shape), packed_tensor(d.pending_value, shape)};
+}
+
+void RankProgramImpl::stage_dflash_records(const execution::BatchView& main, bool verify) {
+    const auto& io = resources.buffers();
+    const auto [key, value] = draft_records(main.tokens, main.batch);
+    const auto licensed = verify ? device_tensor(*io.output_counts).slice(0, 0, main.batch)
+                                 : main.valid_columns;
+    // The host can stop inside the licensed prefix. Keep represented bytes private
+    // until it selects an accepted count, including when the ring would wrap.
+    execution::draft_append_context(parameters, {resources.workspace, *resources.states},
+                                    draft_features(main), main.positions, licensed,
+                                    main.destination_offsets, {0, std::uint32_t(main.tokens)},
+                                    cuda, key, value);
+    const auto flags = packed_tensor(io.dflash->nonfinite_columns, {main.tokens, main.batch});
+    ops::check_draft_records(key, value, licensed, flags, cuda);
 }
 
 execution::DFlashRun RankProgramImpl::dflash_run(int batch, ops::ContextBucket bucket, int steps) {

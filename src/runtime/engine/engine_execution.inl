@@ -50,8 +50,6 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
             preview[row].cancelled =
                 flight.cancelled[row] ||
                 (!decode_round && request->cancelled.load(std::memory_order_acquire));
-            preview[row].failed =
-                sampled[row] && !preview[row].cancelled && pending.constraint_failed(row);
             const std::int32_t raw_count =
                 pending.row_counts().empty() ? 1 : pending.row_counts()[row];
             if (raw_count < 0 || raw_count > static_cast<std::int32_t>(pending.row_stride()) ||
@@ -62,7 +60,16 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
             const auto row_tokens       = pending.tokens().subspan(row * pending.row_stride(),
                                                                    static_cast<std::size_t>(count));
             preview[row].generated_size = request->generated.size();
-            if (preview[row].failed) {
+            const bool numerical =
+                !preview[row].cancelled && pending_numerical_failure(pending, row);
+            if (numerical ||
+                (sampled[row] && !preview[row].cancelled && pending.constraint_failed(row))) {
+                request->terminal_error = std::make_exception_ptr(
+                    numerical ? RequestError(RequestErrorKind::NumericalFailure,
+                                             "model produced non-finite state, logits or an invalid token")
+                              : RequestError(RequestErrorKind::ConstraintDeadEnd,
+                                             "grammar has no valid next token"));
+                preview[row].failed = true;
                 decisions[row] = CommitDecision{.terminal = true, .failed = true};
                 continue;
             }
@@ -86,7 +93,7 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
                 request->terminal_error = std::make_exception_ptr(
                     RequestError(RequestErrorKind::ConstraintDeadEnd, error.what()));
                 // The sampled row was valid on the device. Release it without adoption, as
-                // for cancellation; failed is a device mask result, not a frontend decision.
+                // for cancellation; failed requires a model-reported row failure.
                 preview[row].failed = true;
                 decisions[row] = CommitDecision{.terminal = true, .cancelled = true};
                 continue;
@@ -95,6 +102,14 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
                 (!decision.finished() && decision.accepted_tokens != count) ||
                 (decision.finished() && decision.continuation != ContinuationAction::Decode)) {
                 throw std::logic_error("output policy returned an invalid licensed prefix");
+            }
+            if (pending_cache_update_failed(pending, row, decision.accepted_tokens)) {
+                request->output.discard_preview();
+                request->terminal_error = std::make_exception_ptr(RequestError(
+                    RequestErrorKind::NumericalFailure, "non-finite retained cache update"));
+                preview[row].failed = true;
+                decisions[row] = {.terminal = true, .failed = true};
+                continue;
             }
             decisions[row] = CommitDecision{
                 .accepted_tokens = decision.accepted_tokens,
@@ -211,9 +226,6 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
         if (!decode_round && flight.progressed[row] && !preview[row].cancelled && !preview[row].failed)
             publish_prompt_progress(request);
         if (preview[row].failed) {
-            if (!request->terminal_error)
-                request->terminal_error = std::make_exception_ptr(RequestError(
-                    RequestErrorKind::ConstraintDeadEnd, "grammar has no valid next token"));
             request->consumed_by_commit = true;
             request->model_state        = EngineRequestState::ModelFinished;
             continue;
@@ -312,7 +324,8 @@ void EngineCore<Instance>::resolve_prefill_progress(
         request->computed_prompt_tokens += step.processed_prompt_tokens;
         flight.progressed[row] = step.processed_prompt_tokens != 0;
         const bool cancelled   = request->cancelled.load(std::memory_order_acquire);
-        if (!cancelled) {
+        const bool numerical = progress.pending && pending_numerical_failure(*progress.pending, row);
+        if (!cancelled && !numerical) {
             resources_.observe_committed(*request->base_plan, request->id, computed_begin,
                                          computed_end,
                                          instance_.session->capture_frontiers(
@@ -487,12 +500,24 @@ template <class Instance>
 }
 
 template <class Instance>
-void EngineCore<Instance>::resolve_control(ComputeFlight& flight) {
+void EngineCore<Instance>::resolve_control(ComputeFlight& flight,
+                                            const typename ModelContract::ControlComplete& result) {
     EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
-    cumulative_stats_.committed_decode_tokens += flight.requests.size() * flight.control_stride;
-    cumulative_stats_.injected_control_tokens += flight.requests.size() * flight.control_stride;
     for (std::size_t row = 0; row < flight.requests.size(); ++row) {
         const auto& request = flight.requests[row];
+        if constexpr (requires { result.numerical_failures; }) {
+            if (!result.numerical_failures.empty() && result.numerical_failures.at(row)) {
+                request->output.discard_preview();
+                request->generated.resize(flight.generated_sizes[row]);
+                request->terminal_error = std::make_exception_ptr(RequestError(
+                    RequestErrorKind::NumericalFailure, "non-finite retained control state"));
+                request->consumed_by_commit = true;
+                request->model_state = EngineRequestState::ModelFinished;
+                continue;
+            }
+        }
+        cumulative_stats_.committed_decode_tokens += flight.control_stride;
+        cumulative_stats_.injected_control_tokens += flight.control_stride;
         ++request->host_timing.control_units;
         request->committed_decode_tokens += flight.control_stride;
         request->injected_control_tokens += flight.control_stride;
@@ -635,6 +660,15 @@ template <class Instance>
                        std::get_if<typename ModelContract::ReplayProgress>(&event->result)) {
             const auto& request = flight.requests.front();
             if (!request->recovery) throw std::logic_error("replay progress has no restoration");
+            if constexpr (requires { replay->numerical_failure; }) {
+                if (replay->numerical_failure) {
+                    request->terminal_error = std::make_exception_ptr(RequestError(
+                        RequestErrorKind::NumericalFailure, "non-finite retained replay state"));
+                    request->consumed_by_commit = true;
+                    request->model_state = EngineRequestState::ModelFinished;
+                    continue;
+                }
+            }
             request->recovery->frontier = replay->frontier;
             if (replay->processed_tokens) request->last_progress = Clock::now();
             request->replayed_tokens += replay->processed_tokens;
@@ -647,8 +681,9 @@ template <class Instance>
                 observe_scheduling(request, GenerationSchedulingTransition::ReplayComplete);
             }
             update_recovery(request);
-        } else if (std::holds_alternative<typename ModelContract::ControlComplete>(event->result)) {
-            resolve_control(flight);
+        } else if (auto* control =
+                       std::get_if<typename ModelContract::ControlComplete>(&event->result)) {
+            resolve_control(flight, *control);
         } else {
             throw std::logic_error("generation Session emitted a scoring result");
         }

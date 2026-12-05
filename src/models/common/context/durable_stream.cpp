@@ -2,6 +2,7 @@
 #include "core/sha256.h"
 #include <map>
 #include <bit>
+#include <cstring>
 
 namespace ninfer::models::context::durable {
 using namespace runtime;
@@ -45,14 +46,14 @@ void blocks(std::span<const ByteRun> runs, std::uint64_t bytes, std::size_t wind
 template<class F>
 void segments(std::span<const ByteRun> runs, std::uint64_t pos, std::uint64_t n, F&& visit) {
     auto cursor = pos;
-    for (auto run : runs) {
+    for (const auto& run : runs) {
         const auto begin = std::max(run.offset,pos);
         const auto end = std::min(run.offset+run.bytes,pos+n);
-        if (begin > cursor) visit(cursor-pos,begin-cursor,false);
-        visit(begin-pos,end-begin,true);
+        if (begin > cursor) visit(cursor-pos,begin-cursor,nullptr);
+        visit(begin-pos,end-begin,&run);
         cursor = end;
     }
-    if (cursor < pos+n) visit(cursor-pos,pos+n-cursor,false);
+    if (cursor < pos+n) visit(cursor-pos,pos+n-cursor,nullptr);
 }
 void read_exact(const ContinuationCheckpointReader& reader,std::string_view path,std::uint64_t offset,std::span<std::byte> to) {
     if (!reader.read_file(path,offset,to)) throw Error(reader.failure_reason(),"native payload read failed");
@@ -60,6 +61,23 @@ void read_exact(const ContinuationCheckpointReader& reader,std::string_view path
 void check_descriptor(const ContinuationCheckpointReader& reader,const DurablePayload& expected) {
     auto actual=reader.file_descriptor(expected.path);
     require(actual && *actual==expected && reader.file_size(expected.path)==expected.bytes,"authenticated native descriptor differs");
+}
+
+void check_finite_words(std::span<const std::byte> bytes, std::uint64_t offset,
+                        std::uint16_t mask, std::uint16_t& low) {
+    bool bad = false;
+    if (offset & 1) {
+        bad = ((low | std::to_integer<unsigned>(bytes.front()) << 8) & mask) == mask;
+        bytes = bytes.subspan(1);
+    }
+    while (bytes.size() >= 2) {
+        std::uint16_t word;
+        std::memcpy(&word, bytes.data(), sizeof(word));
+        bad |= (word & mask) == mask;
+        bytes = bytes.subspan(2);
+    }
+    if (!bytes.empty()) low = std::to_integer<unsigned>(bytes.front());
+    require(!bad, "non-finite retained checkpoint state");
 }
 } // namespace
 
@@ -140,11 +158,17 @@ void read_payloads(const DurableCheckpointSet& set,const Streams& streams,const 
                 dest=transfer->host_destination(bindings->at(i).at(j++));
                 require(dest.size()==r.bytes,"Host destination extent differs");
             }
+            std::uint16_t low = 0;
             blocks(streams.patterns[r.pattern],r.bytes,window.size(),[&](auto pos,auto n,auto runs){
                 auto dst=transfer ? dest.subspan(pos,n) : window.first(n);
                 read_chunk(desc.path,r.offset+pos,dst);
-                segments(runs,pos,n,[&](auto off,auto size,bool live) {
-                    if (live) return;
+                segments(runs,pos,n,[&](auto off,auto size,const ByteRun* live) {
+                    if (live) {
+                        if (live->finite_exponent_mask)
+                            check_finite_words(dst.subspan(off, size), pos + off,
+                                               live->finite_exponent_mask, low);
+                        return;
+                    }
                     const auto gap = dst.subspan(off,size);
                     require(std::all_of(gap.begin(),gap.end(),[](auto b){return b==std::byte{};}),"nonzero native padding");
                 });
@@ -168,7 +192,7 @@ void write_payloads(DurableCheckpointSet& set,const Streams& streams,Continuatio
             const auto binding=bindings.at(i).at(j++);
             blocks(streams.patterns[r.pattern],r.bytes,window.size(),[&](auto pos,auto n,auto runs){
                 auto dst=window.first(n);
-                segments(runs,pos,n,[&](auto off,auto size,bool live) {
+                segments(runs,pos,n,[&](auto off,auto size,const ByteRun* live) {
                     auto part=dst.subspan(off,size);
                     if(live) transfer.read(binding,pos+off,part);
                     else std::fill(part.begin(),part.end(),std::byte{});

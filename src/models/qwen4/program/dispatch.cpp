@@ -52,9 +52,7 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
             f.tokens += row.ids.size();
             if (!row.ids.empty()) packed.segments.push_back(b);
             if (row.sample) packed.sampled_members.push_back(b);
-            packed.sample_columns.push_back(!row.ids.empty() && (row.sample || row.retain_sample)
-                                                ? dimension(f.tokens) - 1
-                                                : -1);
+            packed.sample_columns.push_back(row.ids.empty() ? -1 : dimension(f.tokens) - 1);
         }
     }
     resources.compute_actions->submit(
@@ -215,6 +213,15 @@ void RankProgramImpl::finish_result() {
         auto& row     = result.rows[b];
         row.processed = f.verify ? 0 : f.rows[b].ids.size();
         row.drafts    = f.verify ? f.verify->extents[b] : 0;
+        if (forward && (forward->kind == ForwardKind::Prefill ||
+                        (parameters.draft && forward->kind == ForwardKind::Replay)) &&
+            f.rows[b].check_prefill_state(bool(parameters.draft))) {
+            const auto offset =
+                buffers.output_counts->region.offset - buffers.sampled_ids->region.offset;
+            const auto* flags =
+                static_cast<const std::int32_t*>(resources.egress().subspan(offset).data);
+            row.nonfinite_state = flags[b] != 0;
+        }
         if (top1) row.target_top1_probability = top1[b];
         for (std::uint32_t step = 0; step < row.drafts; ++step) {
             const auto index = head_columns ? b * head_columns + step : step * f.physical.rows + b;
@@ -226,6 +233,13 @@ void RankProgramImpl::finish_result() {
                 throw std::logic_error("Qwen4 generated prefix exceeds its licensed extent");
             const auto stride = f.verify ? f.verify->width : 1;
             row.tokens.assign(ids + stride * b, ids + stride * b + count);
+            if (parameters.draft && (f.verify || forward->kind == ForwardKind::Ordinary)) {
+                const auto offset = buffers.dflash->nonfinite_columns.region.offset -
+                                    buffers.sampled_ids->region.offset;
+                const auto* flags = static_cast<const int*>(resources.egress().subspan(offset).data)
+                                    + stride * b;
+                row.read_draft_flags({flags, static_cast<std::size_t>(count)});
+            }
             row.accepted_drafts = count - 1;
             row.dead_positions  = f.dead_positions[b];
         }

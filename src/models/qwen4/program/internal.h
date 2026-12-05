@@ -121,6 +121,8 @@ public:
                         const execution::DraftSubmit& = {});
     void accept_dflash(int batch, int width, int steps);
     [[nodiscard]] Tensor draft_features(const execution::BatchView&);
+    [[nodiscard]] std::pair<Tensor, Tensor> draft_records(int width, int batch);
+    void stage_dflash_records(const execution::BatchView&, bool verify);
     void append_dflash_context(const execution::BatchView&, const Tensor& counts,
                                ops::ContextKVMaterializeExecutionEnvelope);
     void append_packed_dflash_context(const PackedPrefill&);

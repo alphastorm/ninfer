@@ -4,6 +4,7 @@
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/numeric/math.h"
 #include "ops/reduction/online_softmax.cuh"
+#include "ops/sampling/kernels/bf16_key.h"
 #include "ops/sampling/kernels/random.cuh"
 
 #include <cuda_bf16.h>
@@ -72,23 +73,13 @@ inline SparseProposalView sparse_proposal(const Tensor& ids, const Tensor& q) {
 }
 
 template <class S>
-__device__ __forceinline__ unsigned int sampling_bf16_tile_sort_key(__nv_bfloat16 v,
-                                                                    int tile_index) {
-    unsigned int bits = __bfloat16_as_ushort(v);
-    if ((bits & 0x7fffu) == 0u) { bits = 0u; }
-    const unsigned int ordered = (bits & 0x8000u) ? ((~bits) & 0xffffu) : (bits ^ 0x8000u);
-    return (ordered << S::kSamplingTileIndexBits) |
-           (S::kSamplingTileIndexMask - static_cast<unsigned int>(tile_index));
-}
-
-template <class S>
 __device__ __forceinline__ unsigned long long sampling_expand_bf16_tile_sort_key(unsigned int key,
                                                                                  int tile_start) {
     if (key == 0u) { return 0ull; }
     const unsigned int ordered = key >> S::kSamplingTileIndexBits;
-    const unsigned int bits    = (ordered & 0x8000u) ? (ordered ^ 0x8000u) : ((~ordered) & 0xffffu);
     const int token            = tile_start + static_cast<int>(S::kSamplingTileIndexMask) -
                       static_cast<int>(key & S::kSamplingTileIndexMask);
+    const unsigned int bits = (ordered & 0x8000u) ? (ordered ^ 0x8000u) : ((~ordered) & 0xffffu);
     return score_id_order_key(__uint_as_float(bits << 16), token);
 }
 
@@ -105,56 +96,6 @@ __device__ __forceinline__ float sampling_penalized_logit(float raw, const Sampl
     if (count > 0) raw -= cfg.presence_penalty;
     if (cfg.frequency_penalty != 0.F) raw -= cfg.frequency_penalty * static_cast<float>(count);
     return raw;
-}
-
-// Applies min_p / top_p truncation and renormalizes pre-computed unnormalized weights
-// `prob[0..n-1]` (where `prob[j] = exp(score[j]/temp - score[0]/temp)`).
-__device__ inline void sampling_finalize_support_weights(const SamplingConfig& cfg, float* prob,
-                                                         int* n_support, int n) {
-    if (n == 0) { asm volatile("trap;"); }
-    float sum = 0.0f;
-    for (int j = 0; j < n; ++j) { sum += prob[j]; }
-    const float e0           = prob[0];
-    const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * e0 : -1.0f;
-    const bool top_p_active  = (cfg.top_p < 1.0f);
-    const float top_p_target = cfg.top_p * sum;
-    float cum                = 0.0f;
-    int support              = 0;
-    for (int j = 0; j < n; ++j) {
-        if (min_p_thresh >= 0.0f && prob[j] < min_p_thresh) { break; }
-        cum += prob[j];
-        support = j + 1;
-        if (top_p_active && cum >= top_p_target) { break; }
-    }
-    if (support < 1) { support = 1; }
-    float ssum = 0.0f;
-    for (int j = 0; j < support; ++j) { ssum += prob[j]; }
-    const float inv = 1.0f / ssum;
-    for (int j = 0; j < support; ++j) { prob[j] *= inv; }
-    *n_support = support;
-}
-
-// thread-0 helper: inverse-CDF pick over a normalized `prob[0..n-1]` support,
-// optionally excluding `exclude` (a rejected draft token) and renormalizing over
-// the remainder. `u` is a uniform in [0,1). Returns the chosen vocab id.
-__device__ __forceinline__ int sampling_pick_from_support(const int* cand_idx, const float* prob,
-                                                          int n, int exclude, float u) {
-    float mass = 0.0f;
-    for (int j = 0; j < n; ++j) {
-        if (cand_idx[j] == exclude) { continue; }
-        mass += prob[j];
-    }
-    if (mass <= 0.0f) { return cand_idx[0]; }
-    const float goal = u * mass;
-    float acc        = 0.0f;
-    int picked       = -1;
-    for (int j = 0; j < n; ++j) {
-        if (cand_idx[j] == exclude) { continue; }
-        acc += prob[j];
-        picked = cand_idx[j];
-        if (goal < acc) { return picked; }
-    }
-    return picked;
 }
 
 __device__ __forceinline__ void

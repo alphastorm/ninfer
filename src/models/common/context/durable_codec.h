@@ -16,6 +16,8 @@ public:
 
 struct ByteRun {
     std::uint64_t offset, bytes;
+    // Derived from the loaded layout, never supplied by the checkpoint.
+    std::uint16_t finite_exponent_mask = 0;
     bool operator==(const ByteRun&) const = default;
 };
 using StateRuns = std::vector<std::vector<ByteRun>>;

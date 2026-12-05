@@ -385,5 +385,5 @@ non-`none` last reason, false, `not_checked`, zero statistics, unsigned `attempt
 retain `prepare_attempts`, `reclaimed_owners`, `reclaim_declined`, `reclaimed_cache_steps`,
 `reclaimed_host_bytes` even on refusal/fallback; bytes are **measured released arena bytes**, not
 quoted page totals. No keys, raw IDs, transcripts, paths or host identifiers in receipts.
-Status schema 2 and request log schema 34 remain separate; neither counter movement nor an
+Status schema 2 and request log schema 35 remain separate; neither counter movement nor an
 Engine export proves durable publication.

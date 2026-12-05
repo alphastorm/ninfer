@@ -38,7 +38,7 @@ struct Vocabulary {
     // Raw greedy top-1 token + full-domain top-1 probability (draft/MTP proposal heads).
     // `valid` may be empty (dense all columns active) or Device I32 [B] with 0/1 flags.
     void propose_greedy(const Tensor& logits, const Tensor& valid, Tensor& ids,
-                        Tensor& confidences) const;
+                        Tensor& confidences, bool check_numerics = false) const;
 
     void accept(const Tensor& logits, const ops::SamplingConfig* configs, const Tensor& valid,
                 const Tensor& live_rows, const Tensor& drafts, const Tensor& extents,

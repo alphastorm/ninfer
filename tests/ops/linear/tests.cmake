@@ -58,6 +58,12 @@ ninfer_linear_suite(pair test.cpp)
 ninfer_linear_format_tests(pair bf16 q8)
 
 ninfer_linear_suite(topk test.cpp keys.cpp)
+if(NINFER_TARGET STREQUAL "rtx5090")
+  add_test(NAME ninfer_linear_topk_numerical_failure_test
+    COMMAND ninfer_linear_topk_test --case fp8/248320x2048/nonfinite/a16/t2/eager)
+  set_tests_properties(ninfer_linear_topk_numerical_failure_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 30)
+endif()
 ninfer_linear_format_tests(topk q4 q8 fp8)
 if(NINFER_TARGET STREQUAL "dgx_spark")
   ninfer_linear_format_tests(topk bf16 mxfp8)

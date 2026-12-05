@@ -40,6 +40,9 @@ struct SamplingConfig {
     unsigned long long seed = 0;
     const std::int32_t* token_counts = nullptr; // device [token_domain] i32, or null
     SamplingMask mask;
+    // Opt into row-local numerical failures and centered stochastic weights.
+    // Default consumers use the original ordering, arithmetic and error contract.
+    bool check_numerics = false;
 };
 
 // Candidate words are stored as I64 but ordered and communicated as unsigned 64-bit integers.
@@ -112,9 +115,9 @@ void vocabulary_candidates(const Tensor& logits, std::int32_t token_begin,
  * counter-based RNG key (configs[b].seed, logical_positions[b], purpose).
  *
  * Output `output` is contiguous Device I32 [B] holding the global ID, or -1 when all ranks
- * have empty support. When `top1_probabilities` is non-empty, it must be contiguous Device
- * FP32 [B] and receives the full-domain pre-filter top-1 softmax probability (or 0 for inactive
- * rows or empty global support); when empty, Keys-only records are consumed.
+ * have empty support or a checked row has a nonfinite global winner. Optional `top1_probabilities`
+ * is contiguous Device FP32 [B] and receives the full-domain pre-filter top-1 softmax
+ * probability (zero if no sample). When empty, Keys-only records are consumed.
  *
  * `live_rows` is empty for dense rows or contiguous Device I32 [B] with values 0/1. An inactive
  * row writes zero to `output` (and `top1_probabilities` if present) without reading candidates,
@@ -125,6 +128,12 @@ void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig
                                   const Tensor& logical_positions, std::int32_t purpose,
                                   Tensor& output, Tensor top1_probabilities,
                                   const Tensor& live_rows, CudaExecutionView execution);
+
+// Greedy KeysWithLse (K=1) for drafts that feed another device step. A failed
+// active column writes an in-range scratch ID 0 and confidence -1 instead of
+// leasing an invalid token to a device lookup. Inactive rows write zeros.
+void propose_vocabulary_candidates(const Tensor& candidates, Tensor& drafts, Tensor& confidence,
+                                    const Tensor& live_rows, CudaExecutionView execution);
 
 /**
  * Greedy-draft speculative acceptance from gathered keys I64 [K,W,B,R]. W=2..16; K in {1,20},
@@ -137,7 +146,8 @@ void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig
  * accept draft j with probability p_j(draft_j), sample normalized p_j with draft_j removed
  * on first rejection, otherwise sample the bonus column. RNG uses base_positions[b]+j+1 with
  * kSamplePurposeSpeculative{Accept,Correction,Bonus}. Each consumed column must have nonempty
- * global support.
+ * support. Checked rows report a nonfinite winner or empty support in any active column
+ * as a single -1 token and no accepted drafts.
  *
  * Writes contiguous I32 `licensed_tokens` [W,B] (accepted prefix, correction/bonus, then zeros)
  * and `licensed_counts` [B] (= accepted + 1). `live_rows` is empty or contiguous I32 [B] (0/1);

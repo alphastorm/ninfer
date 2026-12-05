@@ -29,12 +29,12 @@ def text_resources():
         model=dict(type="BPE", vocab=alphabet, merges=[]),
         pre_tokenizer=dict(type="Sequence", pretokenizers=[split, byte_level]),
         decoder=byte_level,
-        added_tokens=[dict(id=256, content="<eos>", single_word=False, lstrip=False,
+        added_tokens=[dict(id=256, content="<|endoftext|>", single_word=False, lstrip=False,
                            rstrip=False, normalized=False, special=True)],
     )
     return {
         "tokenizer.json": json.dumps(tokenizer).encode(),
-        "tokenizer_config.json": b"{}",
+        "tokenizer_config.json": b'{"add_bos_token":false,"add_prefix_space":false,"pad_token":"<|endoftext|>"}',
         "generation_config.json": b'{"eos_token_id": 256}',
         "chat_template.jinja": b"{{ messages }}",
     }
@@ -147,5 +147,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="ninfer-qwen4-prefill-") as directory:
         path = Path(directory) / "model.ninfer"
         fixture(path)
-        subprocess.run([sys.argv[1], str(path), *([sys.argv[2], directory] if len(sys.argv) == 3 else [])],
-                       check=True)
+        args = sys.argv[2:]
+        if args and args[0] not in {"capture", "draft-capture", "draft-terminal", "calibration-prefill", "calibration-decode"}:
+            args.append(directory)  # Durable checkpoint directory.
+        subprocess.run([sys.argv[1], str(path), *args], check=True)

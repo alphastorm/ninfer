@@ -216,6 +216,10 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         d.candidate_ids = tensor(DType::I32, {k, width - 1, batch}, "DFlash2 candidate IDs");
         d.proposal_q = tensor(DType::FP32, {k, width - 1, batch}, "DFlash2 proposal probabilities");
         d.window_count = tensor(DType::I32, {1}, "DFlash2 window length");
+        const auto record_shape = {dimension(c.draft->attention.key_width()), width, batch,
+                                   dimension(c.draft->num_hidden_layers)};
+        d.pending_key = tensor(DType::BF16, record_shape, "pending DFlash2 keys");
+        d.pending_value = tensor(DType::FP16, record_shape, "pending DFlash2 values");
     }
     out.prefill_sample = tensor(
         DType::BF16, {hidden, scoring ? sequence.partition(dimension(chunk), 0).padded : batch},
@@ -276,6 +280,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
                    "head logits");
         out.sampled_ids   = tensor(DType::I32, {width, batch}, "generated IDs");
         out.output_counts = rows();
+        if (out.dflash)
+            out.dflash->nonfinite_columns = tensor(DType::I32, {width, batch}, "DFlash2 state flags");
         if (out.speculative) {
             out.top1_probabilities = tensor(DType::FP32, {batch}, "target top-1 probabilities");
             out.draft_confidences  = tensor(DType::FP32, {batch, width - 1}, "draft confidences");
@@ -394,6 +400,8 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
         ControlLayout result(backing.sampled_ids->region.offset);
         out.sampled_ids   = result.plane(DType::I32, {dimension(width), n});
         out.output_counts = result.plane(DType::I32, {n});
+        if (out.dflash)
+            out.dflash->nonfinite_columns = result.plane(DType::I32, {dimension(width), n});
         if (out.speculative) {
             out.top1_probabilities = result.plane(DType::FP32, {n});
             out.draft_confidences  = result.plane(DType::FP32, {n, dimension(width - 1)});

@@ -60,11 +60,14 @@ void Vocabulary::sample(const Tensor& logits, const ops::SamplingConfig* configs
 }
 
 void Vocabulary::propose_greedy(const Tensor& logits, const Tensor& valid, Tensor& ids,
-                                Tensor& confidences) const {
+                                Tensor& confidences, bool check_numerics) const {
     auto scope          = workspace.scope();
     const auto combined = collect(logits, nullptr, valid, {}, greedy_candidates,
                                   ops::CandidateFormat::KeysWithLse);
-    ops::sample_vocabulary_candidates(combined, nullptr, {}, 0, ids, confidences, valid, cuda);
+    if (check_numerics)
+        ops::propose_vocabulary_candidates(combined, ids, confidences, valid, cuda);
+    else
+        ops::sample_vocabulary_candidates(combined, nullptr, {}, 0, ids, confidences, valid, cuda);
 }
 
 void Vocabulary::accept(const Tensor& logits, const ops::SamplingConfig* configs,

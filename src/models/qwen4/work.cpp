@@ -10,6 +10,21 @@
 
 namespace ninfer::models::qwen4 {
 
+std::optional<RequestErrorKind> RowResult::generation_failure(std::uint32_t public_tokens) const {
+    const auto invalid_token = [public_tokens](TokenId token) {
+        return token < 0 || static_cast<std::uint32_t>(token) >= public_tokens;
+    };
+    const auto probability = [](float value) { return value >= 0.0f && value <= 1.0f; };
+    if (nonfinite_state || finite_draft_prefix == 0 || std::ranges::any_of(tokens, invalid_token) ||
+        !std::ranges::all_of(draft_confidences, probability) ||
+        (target_top1_probability && !probability(*target_top1_probability)))
+        return RequestErrorKind::NumericalFailure;
+    const auto reached =
+        tokens.size() < 32 ? (std::uint32_t{1} << tokens.size()) - 1 : UINT32_MAX;
+    if (dead_positions & reached) return RequestErrorKind::ConstraintDeadEnd;
+    return std::nullopt;
+}
+
 std::shared_ptr<const speculative::DecodeGraphRoutes>
 make_decode_routes(const ExecutionShape& shape, const BatchExecutionPlan& batches) {
     if (batches.graph_shapes().empty()) return {};
@@ -158,7 +173,7 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
             commit,
             context_rows + actions_storage,
             context_rows + rank_count * actions_storage,
-            9 + batch * (33 + 4 * width + 4 * shape.draft_tokens)};
+            9 + batch * (38 + 4 * width + 4 * shape.draft_tokens)};
 }
 
 void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
@@ -486,11 +501,8 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
             const auto drafts  = proposal ? proposal->draft_extents[b] : 0U;
             const bool top1 =
                 forward && forward->sample == SampleKind::NextToken && shape.draft_tokens;
-            const auto valid = [](float p) { return p >= 0.0f && p <= 1.0f; };
             if (output.drafts != drafts || output.draft_confidences.size() != drafts ||
-                !std::ranges::all_of(output.draft_confidences, valid) ||
-                output.target_top1_probability.has_value() != top1 ||
-                (top1 && !valid(*output.target_top1_probability)))
+                output.target_top1_probability.has_value() != top1)
                 throw std::invalid_argument("Qwen4 result probabilities differ from its work");
         }
         if (proposal && (results[b].accepted_drafts > results[b].drafts ||
@@ -501,9 +513,10 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
         if (prefill ? source.sample : sampled) {
             const auto& output  = results[b];
             const auto produced = output.tokens.size();
-            const auto reached  = produced < 32 ? (std::uint32_t(1) << produced) - 1 : UINT32_MAX;
-            const bool failed   = (output.dead_positions & reached) != 0;
-            if ((row.cancelled && row.failed) || (row.failed && !failed) ||
+            const bool failed   = output.generation_failure(public_tokens).has_value();
+            if ((row.cancelled && row.failed) ||
+                (row.failed && !failed && output.finite_draft_prefix >= produced) ||
+                row.accepted > output.finite_draft_prefix ||
                 ((row.cancelled || row.failed)
                      ? (!row.terminal || row.accepted != 0)
                      : (!row.accepted || row.accepted > produced ||
@@ -511,8 +524,10 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
                 throw std::invalid_argument("invalid Qwen4 generated-prefix commit");
         } else {
             const auto processed = scoring ? source.ids.size() : results[b].processed;
-            if (row.failed ||
-                (row.cancelled ? (!row.terminal || row.accepted != 0) : row.accepted != processed))
+            const bool failed = !scoring && results[b].nonfinite_state;
+            if ((row.cancelled && row.failed) || (!row.cancelled && row.failed != failed) ||
+                ((row.cancelled || row.failed) ? (!row.terminal || row.accepted != 0)
+                                               : row.accepted != processed))
                 throw std::invalid_argument("invalid Qwen4 processed-input commit");
         }
         for (const auto& [rank, offsets] : row.states) {

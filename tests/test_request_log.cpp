@@ -1,3 +1,4 @@
+#include "serve/generation_service.h"
 #include "serve/operational_log.h"
 #include "serve/request_log.h"
 
@@ -199,7 +200,7 @@ int main() {
     const auto status = Json::parse(format_status_json(options, engine_options, "deployment-alias",
         description, load, status_runtime, false));
     failures += check(status.at("schema_version") == 2 && status.at("status") == "unavailable" &&
-        status.at("identity") == server.at("identity") && server.at("schema_version") == 34 &&
+        status.at("identity") == server.at("identity") && server.at("schema_version") == 35 &&
         status.at("identity").at("binary_sha256") == options.binary_sha256 &&
         status.at("identity").at("model_id") == "deployment-alias" &&
         status.at("effective_weights") == server.at("artifact").at("effective_weights"), "status identity diverges from server start");
@@ -871,11 +872,19 @@ int main() {
             fallback_warning->message == "req#7 tool markup returned as text | undeclared tool",
         "tool-call text fallback warning is absent or exposes raw content");
 
-    const Json error =
-        Json::parse(format_request_error_json("serve-test", 4000, context, "generation failed"));
-    failures += check(error.at("event") == "request_error", "request error event mismatch");
-    failures += check(error.at("error").at("message") == "generation failed",
-                      "request error message missing");
+    const auto generation_failure =
+        make_generation_request_failure(request_error_to_api_error(ninfer::RequestError(
+            ninfer::RequestErrorKind::NumericalFailure, "invalid generated token")));
+    const Json error = Json::parse(format_request_error_json("serve-test", 4000, context,
+                                                             generation_failure));
+    failures += check(
+        generation_failure.phase == RequestFailurePhase::Generation &&
+            generation_failure.classification == RequestFailureClass::Internal &&
+            error.at("event") == "request_error" && error.at("schema_version") == 35 &&
+            error.at("error") == Json{{"status", 500}, {"type", "server_error"},
+                                     {"code", "numerical_failure"}, {"param", nullptr},
+                                     {"message", "invalid generated token"}},
+        "numerical failure did not retain its request-level status and code in schema 35");
 
     const OperationalRecord internal_failure = render_request_failure(
         context,
@@ -1085,7 +1094,7 @@ int main() {
     {
         JsonlRequestLog writer("test-instance", log_path.string());
         writer.write_request_rejected(rejected_context);
-        writer.write_request_error(context, "generation failed");
+        writer.write_request_error(context, generation_failure);
     }
     std::ifstream input(log_path);
     std::string first_line;
@@ -1104,8 +1113,8 @@ int main() {
                           "first appended event mismatch");
         failures += check(Json::parse(second_line).at("event") == "request_rejected",
                           "second appended event mismatch");
-        failures += check(Json::parse(third_line).at("event") == "request_error",
-                          "third appended event mismatch");
+        failures += check(Json::parse(third_line).at("error") == error.at("error"),
+                          "appended request error lost its structured classification");
     }
     input.close();
     std::filesystem::remove(log_path);

@@ -285,14 +285,13 @@ Json rejected_request_json(const RequestRejectionLogContext& context) {
                  requested_reasoning_effort_json(context.requested_reasoning_effort)}};
 }
 
-Json error_json(const ApiError& error) {
-    Json code  = error.code.empty() ? Json(nullptr) : Json(error.code);
-    Json param = error.param.empty() ? Json(nullptr) : Json(error.param);
-    return Json{{"status", error.status},
-                {"type", error.type},
-                {"code", std::move(code)},
-                {"param", std::move(param)},
-                {"message", error.message}};
+Json error_json(int status, std::string_view type, std::string_view code, std::string_view param,
+                std::string_view message) {
+    return Json{{"status", status},
+                {"type", type},
+                {"code", code.empty() ? Json(nullptr) : Json(code)},
+                {"param", param.empty() ? Json(nullptr) : Json(param)},
+                {"message", message}};
 }
 
 Json speculative_json(const RequestStats& metrics) {
@@ -719,7 +718,8 @@ std::string format_request_rejected_json(const std::string& server_instance_id,
     Json record       = event_base(server_instance_id, timestamp, "request_rejected");
     record["phase"]   = "prepare";
     record["request"] = rejected_request_json(context);
-    record["error"]   = error_json(context.error);
+    const auto& error = context.error;
+    record["error"]   = error_json(error.status, error.type, error.code, error.param, error.message);
     return record.dump();
 }
 
@@ -773,10 +773,11 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
 
 std::string format_request_error_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp, const RequestLogContext& context,
-                                      const std::string& message) {
+                                      const RequestFailure& failure) {
     Json record       = event_base(server_instance_id, timestamp, "request_error");
     record["request"] = request_json(context);
-    record["error"]   = Json{{"message", message}};
+    record["error"]   = error_json(failure.http_status, failure.error_type, failure.error_code,
+                                   failure.param, failure.machine_message);
     return record.dump();
 }
 
@@ -1020,9 +1021,9 @@ void JsonlRequestLog::write_request_done(const RequestLogContext& context,
 }
 
 void JsonlRequestLog::write_request_error(const RequestLogContext& context,
-                                          const std::string& message) {
+                                          const RequestFailure& failure) {
     if (!enabled()) { return; }
-    append(format_request_error_json(server_instance_id_, unix_time_ms(), context, message));
+    append(format_request_error_json(server_instance_id_, unix_time_ms(), context, failure));
 }
 
 void JsonlRequestLog::write_throughput(const ThroughputReport& report) {

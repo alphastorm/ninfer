@@ -2,6 +2,7 @@
 #include "core/transfer.h"
 #include "core/nvtx.h"
 #include "ninfer/ops/indexing.h"
+#include "ninfer/ops/nonfinite.h"
 
 #include <algorithm>
 #include <cstring>
@@ -29,7 +30,8 @@ ops::SamplingConfig sampling_config(const ResolvedSamplingParameters& p) {
             .presence_penalty  = p.presence_penalty,
             .frequency_penalty = p.frequency_penalty,
             .seed              = p.seed,
-            .mask              = {}};
+            .mask              = {},
+            .check_numerics    = true};
 }
 
 void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::uint32_t tokens) {
@@ -458,6 +460,42 @@ void RankProgramImpl::after_main() {
         }
     }
     if (f.timer_started) prefill_timer.record_stop();
+    if (source && (source->kind == ForwardKind::Prefill ||
+                   (parameters.draft && (source->kind == ForwardKind::Control ||
+                                         source->kind == ForwardKind::Replay)))) {
+        // Check the actual stored frontier before the Session can adopt or share it.
+        // These forward kinds have no speculative output counts.
+        const auto& io = resources.buffers();
+        const auto check = [&](std::size_t b) {
+            return f.rows[b].check_prefill_state(bool(parameters.draft));
+        };
+        for (std::size_t b = 0; b < f.rows.size();) {
+            if (!check(b)) {
+                ++b;
+                continue;
+            }
+            const auto first = b;
+            while (b < f.rows.size() && check(b)) ++b;
+            const auto count = b - first;
+            auto flags = device_tensor(*io.output_counts).slice(0, first, count);
+            const auto columns =
+                f.sample.view({f.sample.ne[0], dimension(f.sample.numel() / f.sample.ne[0])});
+            ops::nonfinite_columns(columns.slice(1, first, count), flags, cuda);
+            if (parameters.draft) {
+                for (auto i = first; i < b; ++i) {
+                    const auto& row = f.rows[i];
+                    const auto dest = row.states.at(parameters.profile->local.rank).destination;
+                    ops::check_draft_window(resources.states->draft(), dest,
+                                            row.main_frontier + row.ids.size(),
+                                            flags.slice(0, i - first, 1), cuda);
+                }
+            }
+            const auto offset = io.output_counts->region.offset - io.sampled_ids->region.offset +
+                                first * sizeof(std::int32_t);
+            copy_bytes_async(resources.egress().subspan(offset, flags.bytes()),
+                             {flags.data, flags.bytes(), cuda.device()}, cuda);
+        }
+    }
     if (f.target_replay.decision || (source && source->sample == SampleKind::None)) {
         gpu_timer.record_result();
         compute_done.record(cuda.stream());
@@ -639,6 +677,7 @@ void RankProgramImpl::prepare_decision() {
             }
             sample_forward(batch, f.first_sample);
         }
+        if (parameters.draft && !f.first_sample) stage_dflash_records(f.batch, f.verify.has_value());
         copy_sample_result(batch, f.verify.has_value(), f.first_sample);
     }
     gpu_timer.record_result();

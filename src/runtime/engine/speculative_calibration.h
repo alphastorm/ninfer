@@ -64,6 +64,7 @@ public:
         const SpeculativeCalibrationResult result{static_cast<std::uint32_t>(anchors_.size()),
                                                   contexts_, elapsed_ms() * 1e-3};
         phase.complete();
+        if (anchors_.empty()) return {};
         return result;
     }
 
@@ -98,13 +99,23 @@ private:
         }
     }
 
-    void commit(PendingBatch&& pending, bool terminal = false) {
+    bool commit(PendingBatch&& pending, std::span<const Sequence> members, bool terminal = false) {
         std::vector<CommitDecision> decisions;
         decisions.reserve(pending.row_count());
-        for (const auto count : pending.row_counts())
-            decisions.push_back(
-                {.accepted_tokens = static_cast<std::uint32_t>(count), .terminal = terminal});
+        bool valid = true;
+        for (std::size_t b = 0; b < pending.row_count(); ++b) {
+            const auto count = static_cast<std::uint32_t>(pending.row_counts()[b]);
+            if (pending_numerical_failure(pending, b) ||
+                pending_cache_update_failed(pending, b, count)) {
+                decisions.push_back({.terminal = true, .failed = true});
+                failed_members_.push_back(members[b]); // Released by commit retirement.
+                valid = false;
+            } else {
+                decisions.push_back({.accepted_tokens = count, .terminal = terminal});
+            }
+        }
         (void)session_.commit(std::move(pending), decisions);
+        return valid;
     }
 
     std::optional<Sequence> bind(const typename Model::RequestBasePlan& plan, std::uint32_t lane,
@@ -128,9 +139,12 @@ private:
             if (result.rows.size() != 1)
                 throw std::logic_error("speculative calibration prefill changed membership");
             if (result.rows.front().capture_ready) session_.skip_capture(sequence);
-            if (result.pending) commit(std::move(*result.pending), terminal);
+            if (result.pending) {
+                const bool valid = commit(std::move(*result.pending), {&sequence, 1}, terminal);
+                drain();
+                return valid;
+            }
             drain();
-            if (result.pending) return true;
         }
         return false;
     }
@@ -155,13 +169,15 @@ private:
         }
         const auto query = session_.decode_cost_query(*ticket);
         if (!query) throw std::logic_error("speculative calibration probe has no cost geometry");
-        commit(wait<PendingBatch>(*ticket));
+        const bool valid = commit(wait<PendingBatch>(*ticket), members);
         const auto event = wait<ExecutionComplete>(*ticket);
+        if (!valid) return false;
         if (timed) anchors_.push_back({*query, double(event.sample.latency.total_ns) * 1.0e-6});
         return true;
     }
 
     void release(Sequence member) {
+        if (std::erase(failed_members_, member)) return;
         if (session_.abort(member).status != ConsumeStatus::Consumed)
             throw std::logic_error("speculative calibration sequence did not release");
     }
@@ -267,6 +283,7 @@ private:
     Executor<typename Model::ExecutionTypes>& executor_;
     models::speculative::CalibrationConstraints constraints_;
     std::vector<models::speculative::TimedCostAnchor> anchors_;
+    std::vector<Sequence> failed_members_;
     std::uint32_t contexts_ = 0;
 };
 

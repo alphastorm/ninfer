@@ -83,7 +83,7 @@ struct Epilogue {
                             const int token = token_begin + tp + local;
                             if (!live(token)) continue;
                             const int physical = physical_column(token);
-                            store_key_head(scores + local * 128, layer, positions, layer.offsets,
+                            store_key_head(scores + local * 128, layer, positions,
                                            physical, request_row(token), first_row / 128,
                                            layers->epsilon, layers->frequencies);
                         }
@@ -93,7 +93,7 @@ struct Epilogue {
                             if (!live(token)) continue;
                             const int physical = physical_column(token);
                             store_value(first_row + item % R - 512, physical,
-                                        layer.offsets[request_row(token)], positions, layer,
+                                        request_row(token), positions, layer,
                                         scores[item]);
                         }
                     }
@@ -107,7 +107,7 @@ struct Epilogue {
                                 scores[item];
                         else {
                             const int physical = physical_column(token);
-                            store_value(row - 512, physical, layer.offsets[request_row(token)],
+                            store_value(row - 512, physical, request_row(token),
                                         positions, layer, scores[item]);
                         }
                     }
@@ -263,8 +263,7 @@ __global__ __launch_bounds__(640) void key_post_kernel(const float* input, const
     u *= inverse * __bfloat162float(layer.key_norm[j + 64]);
     v *= inverse * __bfloat162float(layer.key_norm[j + 65]);
     __syncthreads();
-    const auto dst = layer.offsets[request] / 2 +
-                     kv::cyclic_offset<128, 2048>(positions[physical], head, layer.padded_capacity);
+    const auto dst = layer.destination(physical, positions[physical], request, head);
     auto* out = reinterpret_cast<__nv_bfloat162*>(layer.cache_k + dst);
     out[lane] =
         __floats2bfloat162_rn(x * cosine[j] - u * sine[j], y * cosine[j + 1] - v * sine[j + 1]);

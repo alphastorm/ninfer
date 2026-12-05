@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/kv_cache/context_materialize/dispatch.h"
+#include "ops/kv_cache/context_materialize/representation.h"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/host/operands.h"
 #include "ops/kv_cache/kernels/layout.cuh"
@@ -27,6 +28,14 @@ struct DeviceLayerView {
     __half* cache_v;
     std::int32_t padded_capacity;
     const std::int64_t* offsets;
+    int pending_stride;
+
+    __device__ std::int64_t destination(int column, int position, int request, int head) const {
+        if (pending_stride)
+            return std::int64_t(column) * pending_stride + head * kHeadDim;
+        return offsets[request] / 2 +
+               kv::cyclic_offset<kHeadDim, kCapacity>(position, head, padded_capacity);
+    }
 };
 
 struct DeviceLayers {
@@ -49,16 +58,19 @@ inline DeviceLayers make_device_layers(
             static_cast<const std::uint8_t*>(source.value_weight.qdata),
             static_cast<const std::uint8_t*>(source.value_weight.scales),
             static_cast<const __nv_bfloat16*>(source.key_norm_weight.data),
-            common::operand::state_field_base<__nv_bfloat16>(source.cache.k),
-            common::operand::state_field_base<__half>(source.cache.v),
+            source.pending_key.data ? static_cast<__nv_bfloat16*>(source.pending_key.data)
+                                    : common::operand::state_field_base<__nv_bfloat16>(source.cache.k),
+            source.pending_value.data ? static_cast<__half*>(source.pending_value.data)
+                                      : common::operand::state_field_base<__half>(source.cache.v),
             std::int32_t(source.cache.padded_capacity),
-            static_cast<const std::int64_t*>(source.cache.k.records.byte_offsets.data)};
+            static_cast<const std::int64_t*>(source.cache.k.records.byte_offsets.data),
+            source.pending_key.data ? source.pending_key.ne[0] : 0};
     }
     return result;
 }
 
 __device__ __forceinline__ void store_key_head(const float* input, DeviceLayerView layer,
-                                               const int* positions, const std::int64_t* offsets,
+                                               const int* positions,
                                                int column, int request, int head, float epsilon,
                                                const RopeD128Frequencies& frequencies) {
     const int lane = threadIdx.x & 31;
@@ -73,21 +85,18 @@ __device__ __forceinline__ void store_key_head(const float* input, DeviceLayerVi
     float sin0, cos0, sin1, cos1;
     rope_d128_sincos(frequencies, positions[column], j, &sin0, &cos0);
     rope_d128_sincos(frequencies, positions[column], j + 1, &sin1, &cos1);
-    const auto dst =
-        offsets[request] / sizeof(__nv_bfloat16) +
-        kv::cyclic_offset<kHeadDim, kCapacity>(positions[column], head, layer.padded_capacity);
+    const auto dst = layer.destination(column, positions[column], request, head);
     auto* out      = reinterpret_cast<__nv_bfloat162*>(layer.cache_k + dst);
     out[lane]      = __floats2bfloat162_rn(x0 * cos0 - y0 * sin0, x1 * cos1 - y1 * sin1);
     out[lane + 32] = __floats2bfloat162_rn(y0 * cos0 + x0 * sin0, y1 * cos1 + x1 * sin1);
 }
 
-__device__ __forceinline__ void store_value(int row, int column, std::int64_t offset,
+__device__ __forceinline__ void store_value(int row, int column, int request,
                                             const int* positions, DeviceLayerView layer,
                                             float result) {
-    const auto dst = offset / sizeof(__half) +
-                     kv::cyclic_offset<kHeadDim, kCapacity>(positions[column], row / kHeadDim,
-                                                            layer.padded_capacity, row % kHeadDim);
-    layer.cache_v[dst] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(result)));
+    const auto dst = layer.destination(column, positions[column], request, row / kHeadDim) +
+                     row % kHeadDim;
+    layer.cache_v[dst] = stored_value(result);
 }
 
 template <int KVHeads>
@@ -102,7 +111,6 @@ struct MaterializeProjectionEpilogue {
     const int* positions;
     const int* counts;
     const int* token_to_seq;
-    const std::int64_t* offsets;
     float* scratch;
     int layer_index, width, batch, min_count, max_count;
     bool value;
@@ -119,7 +127,7 @@ struct MaterializeProjectionEpilogue {
         if (!value)
             scratch[row + key_scratch_column<KVHeads>(packed_column, max_count, batch,
                                                       layer_index)] = result;
-        else { store_value(row, column, offsets[request], positions, layer, result); }
+        else { store_value(row, column, request, positions, layer, result); }
     }
 
     template <class Output>

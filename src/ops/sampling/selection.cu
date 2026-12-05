@@ -164,12 +164,11 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                         load_mask8(mask_row, origin + chunk_base, avail);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        if (mask_bits & (1U << j)) {
-                            best = max(best,
-                                       sampling_bf16_tile_sort_key<Compact>(vals[j], chunk_base + j));
-                            if constexpr (RelativeLse)
-                                mass.add(__bfloat162float(vals[j]), temperature);
-                        }
+                        const bool included = (mask_bits & (1U << j)) != 0;
+                        best = max(best, sampling_bf16_tile_sort_key<Compact>(
+                                             __bfloat16_as_ushort(vals[j]), chunk_base + j, included));
+                        if constexpr (RelativeLse)
+                            if (included) mass.add(__bfloat162float(vals[j]), temperature);
                     }
                 }
             }
@@ -198,7 +197,8 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     for (int j = 0; j < 8; ++j) {
                         const bool ok  = (mask_bits & (1U << j)) != 0;
                         keys[v * 8 + j] =
-                            ok ? sampling_bf16_tile_sort_key<Compact>(vals[j], chunk_base + j) : 0U;
+                            sampling_bf16_tile_sort_key<Compact>(__bfloat16_as_ushort(vals[j]),
+                                                                 chunk_base + j, ok);
                         if constexpr (RelativeLse)
                             if (ok) mass.add(__bfloat162float(vals[j]), temperature);
                     }
@@ -240,6 +240,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (mask_bits & (1U << j)) {
+                            const float raw = __bfloat162float(vals[j]);
                             const int local = chunk_base + j;
                             const int token = origin + local;
                             int count       = cnts[j];
@@ -249,8 +250,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                                 else
                                     for (int d = 0; d < t; ++d) count += drafts_row[d] == token;
                             }
-                            const float score =
-                                sampling_penalized_logit(__bfloat162float(vals[j]), cfg, count);
+                            const float score = sampling_penalized_logit(raw, cfg, count);
                             best = max(best, static_cast<unsigned long long>(
                                                  score_id_order_key(score, token)));
                             if constexpr (RelativeLse) mass.add(score, temperature);
@@ -280,6 +280,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (mask_bits & (1U << j)) {
+                            const float raw = __bfloat162float(vals[j]);
                             const int local = chunk_base + j;
                             const int token = origin + local;
                             int count       = cnts[j];
@@ -289,8 +290,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                                 else
                                     for (int d = 0; d < t; ++d) count += drafts_row[d] == token;
                             }
-                            const float score =
-                                sampling_penalized_logit(__bfloat162float(vals[j]), cfg, count);
+                            const float score = sampling_penalized_logit(raw, cfg, count);
                             keys[v * 8 + j] = score_id_order_key(score, token);
                             if constexpr (RelativeLse) mass.add(score, temperature);
                         } else {

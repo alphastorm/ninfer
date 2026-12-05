@@ -349,7 +349,7 @@ secret in public evidence.
    native hit. Check wrong key/session, failed restore, stored siblings, replay-only DELETE
    restart, pointer/receipt agreement, staleness race, pressure-success-and-proof vs intentional
    loss/abandonment and Stop. Exercise 131,072 context and two requests in flight, DFlash2 K=7,
-   under the actual chosen Host/staging budget. Capture status schema 2, log schema 34,
+   under the actual chosen Host/staging budget. Capture status schema 2, log schema 35,
    fsync receipt and memory peaks alongside the on-disk fingerprint. Test blocked `io_uring`
    policy as refusal; do not silently change filesystem/read mode for a green run.
 

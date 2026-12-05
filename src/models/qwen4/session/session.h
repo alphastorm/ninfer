@@ -165,7 +165,17 @@ public:
         return sampled_.empty() ? counts_.at(row) > 0 : sampled_.at(row);
     }
 
-    [[nodiscard]] bool constraint_failed(std::size_t row) const { return failed_.at(row); }
+    [[nodiscard]] bool constraint_failed(std::size_t row) const {
+        return failures_.at(row) == RequestErrorKind::ConstraintDeadEnd;
+    }
+
+    [[nodiscard]] bool numerical_failed(std::size_t row) const {
+        return failures_.at(row) == RequestErrorKind::NumericalFailure;
+    }
+
+    [[nodiscard]] bool cache_update_failed(std::size_t row, std::uint32_t accepted) const {
+        return !finite_prefixes_.empty() && accepted > finite_prefixes_.at(row);
+    }
 
     [[nodiscard]] const ExecutionSample& execution_sample() const noexcept { return execution_; }
 private:
@@ -176,7 +186,9 @@ private:
     std::vector<std::int32_t> counts_;
     std::uint32_t stride_ = 1;
     bool decode_          = false;
-    std::vector<std::uint8_t> failed_, sampled_;
+    std::vector<std::optional<RequestErrorKind>> failures_;
+    std::vector<std::uint32_t> finite_prefixes_;
+    std::vector<std::uint8_t> sampled_;
     ExecutionSample execution_;
     friend class detail::SessionImpl;
     friend class Session;
@@ -225,6 +237,7 @@ struct ReplayProgress {
     std::uint32_t processed_tokens = 0;
     bool complete                  = false;
     std::uint32_t frontier         = 0;
+    bool numerical_failure         = false;
 };
 
 struct CapturePreparation {
@@ -253,7 +266,9 @@ struct ContextProgress {
 
 using PhysicalUsageSnapshot = context::ContextUsage;
 
-struct ControlComplete {};
+struct ControlComplete {
+    std::vector<std::uint8_t> numerical_failures;
+};
 
 struct ScoreComplete {
     std::vector<float> logprobs;

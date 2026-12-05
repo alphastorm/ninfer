@@ -1029,7 +1029,8 @@ file. The parent directory must already exist. Failure to open the file aborts s
 is also rejected if it resolves to the model artifact.
 
 Every line is one `ninfer_serve_request_log` JSON object with a `schema_version` identifying its
-field contract. The current version is 33. See [request_log.h](../src/serve/request_log.h).
+field contract. Version 35 adds the logical HTTP status and OpenAI error fields to `request_error`.
+See [request_log.h](../src/serve/request_log.h).
 All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Successful request-start records include request-scoped acquisition,
@@ -1044,11 +1045,18 @@ they do not infer request behavior from process-global counter deltas.
 | `request_rejected` | parsed request shape, requested reasoning effort, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, tool-call parse diagnostics, preemption/recovery counters, thinking-budget application counters, unrounded request-stage seconds, per-request Engine Host exposure, and complete speculative-decoding counters |
 | `request_scheduling` | request identity, pause/restore/recovery transitions, Snapshot revocation, Engine observation time and cumulative global/request work counters |
-| `request_error` | the resolved request configuration and the generation, cancellation, or pre-outcome transport terminal message |
+| `request_error` | the resolved request configuration and the status, type, code, parameter and message of the generation, cancellation, or pre-outcome transport error |
 | `throughput` | interval token/decode/context-cache pressure counter deltas, authoritative worker Host-work deltas, current scheduler/resource gauges, and decode-round batch statistics |
 
 `requested_reasoning_effort` and `preserve_thinking` record the explicit options, or `null` when
 unspecified. `enable_thinking` records whether the response starts in thinking mode.
+
+Qwen4 checks the retained prefill hidden state and live DFlash2 cache before sharing a prefix.
+A non-finite frontier, non-finite winning score or invalid generated token fails only the affected request with HTTP 500
+(a stream error if headers have already been sent). The OpenAI error code and request-log code
+are `numerical_failure`. The failed generation cannot be continued or checkpointed. Other
+requests in the batch and later requests continue on the same Engine. Internal execution or
+device failures are not request-local.
 
 `request_done.result.tool_call_parse` records whether a complete marker was seen, the structured
 call count, schema-mismatched arguments

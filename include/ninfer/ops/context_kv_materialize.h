@@ -31,6 +31,9 @@ struct ContextKVMaterializeLayerView {
     Weight value_weight;
     Tensor key_norm_weight;
     CyclicKVCacheLayerView cache;
+    // Batched decode may stage the represented K/V instead of modifying the ring.
+    // Contiguous [head_dim*kv_heads,width,batch]; positions still drive RoPE.
+    Tensor pending_key, pending_value;
 };
 
 /** Host resource promise; Device counts determine the exact committed prefix. */
