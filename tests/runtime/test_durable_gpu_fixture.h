@@ -43,7 +43,7 @@ inline RequestOptions generation(std::uint32_t tokens) {
     r.output.raw = true;
     return r;
 }
-inline PreparedPrompt named(Engine& engine, std::string_view suffix = {}) {
+inline PromptInput named_input(std::string_view suffix = {}) {
     PromptInput input;
     input.options.enable_thinking = false;
     input.context_cache.reuse_scope = "http:" + digest;
@@ -55,7 +55,10 @@ inline PreparedPrompt named(Engine& engine, std::string_view suffix = {}) {
         input.messages.push_back({.role = ChatRole::Assistant, .parts = {{.text = "2, 3, 5."}}});
         input.messages.push_back({.role = ChatRole::User, .parts = {{.text = std::string(suffix)}}});
     }
-    return engine.prepare(std::move(input));
+    return input;
+}
+inline PreparedPrompt named(Engine& engine, std::string_view suffix = {}) {
+    return engine.prepare(named_input(suffix));
 }
 inline void seed(Engine& engine) {
     auto prompt = named(engine);

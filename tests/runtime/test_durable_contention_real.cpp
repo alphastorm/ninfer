@@ -84,19 +84,46 @@ Reference run(const fs::path& root, std::uint64_t host_bytes) {
 
 void restore(const fs::path& root, std::uint64_t host_bytes, const Reference& ref) {
     Engine engine(options(host_bytes));
-    Reader reader(root);
-    auto prepared = Access::prepare_import(engine, {digest, std::string(seed_tag),
-        Access::session_epoch(engine, digest), "principal:" + std::string(64, 'c'), true, true},
-        reader, ref.fingerprint, ref.stats, {});
-    require(prepared.state == DurablePrepareState::Prepared, "fresh engine failed native prepare");
-    require(prepared.prepared->commit().state == DurableImportState::Imported,
-            "fresh engine did not commit the complete native owner");
+    {
+        Reader reader(root);
+        auto prepared = Access::prepare_import(engine, {digest, std::string(seed_tag),
+            Access::session_epoch(engine, digest), "principal:" + std::string(64, 'c'), true, true},
+            reader, ref.fingerprint, ref.stats, {});
+        require(prepared.state == DurablePrepareState::Prepared, "fresh engine failed native prepare");
+        require(prepared.prepared->commit().state == DurableImportState::Imported,
+                "fresh engine did not commit the complete native owner");
+
+        RoundTripWriter bytes(root);
+        auto exported = Access::export_session(engine, digest, seed_tag, bytes, {}, DurableSaveIntent::Explicit);
+        require(exported.state == DurableExportState::Exported, "immediate re-export of restored owner failed");
+        bytes.require_equal();
+    }
+
+    // Use the short fork alone, without taking over the imported owner or publishing new prefixes.
+    // The long fork can re-prefill across the grouped kernel boundary even in one engine.
+    const auto resume = [&] {
+        auto input = named_input();
+        input.context_cache.update_session_index = false;
+        input.context_cache.allow_engine_automatic_shared_prefixes = false;
+        input.context_cache.markers.clear();
+        auto result = engine.generate(engine.prepare(std::move(input)), generation(20));
+        require(result.stats.reused_prompt_tokens == ref.reused[0] && result.generated_token_ids.size() == 20,
+                "serial continuation did not reuse the restored short fork");
+        return std::move(result.generated_token_ids);
+    };
+    const auto first = resume();
+    require(first == resume(), "restored short fork diverged within one engine");
+
     std::array next{engine.submit(named(engine), generation(20)),
                     engine.submit(named(engine, " Then list the next two."), generation(16))};
+    const bool strict = require_cross_process_determinism();
     for (std::size_t i = 0; i < next.size(); ++i) {
         auto r = next[i].wait();
-        require(r.stats.reused_prompt_tokens == ref.reused[i] && r.generated_token_ids == ref.next_ids[i],
-                "restored request diverged from its uninterrupted fork");
+        require(r.stats.reused_prompt_tokens == ref.reused[i] &&
+                r.generated_token_ids.size() == ref.next_ids[i].size(),
+                "restored request did not reuse or finish its fork");
+        if (strict) require(r.generated_token_ids == ref.next_ids[i],
+                            "restored request diverged from its uninterrupted fork");
     }
 }
 
@@ -131,12 +158,14 @@ void fragment(std::uint64_t host_bytes) {
 } // namespace
 int main(int argc, char** argv) {
     try {
-        require(argc == 3, "usage: durable_contention_real OUTPUT_DIRECTORY HOST_BYTES");
-        if (std::string_view(argv[1]) == "--fragment") fragment(std::stoull(argv[2]));
-        else {
-            auto host = std::stoull(argv[2]);
-            auto reference = run(argv[1], host);
-            if (host) restore(argv[1], host, reference);
+        if (argc == 3 && std::string_view(argv[1]) == "--fragment") {
+            fragment(std::stoull(argv[2]));
+        } else {
+            require(argc == 4, "usage: durable_contention_real OUTPUT_DIRECTORY EXPORT_HOST_BYTES RESTORE_HOST_BYTES"
+                               " | --fragment HOST_BYTES");
+            auto reference = run(argv[1], std::stoull(argv[2]));
+            // Import needs a Host arena even when the canonical export was Device-staged.
+            restore(argv[1], std::stoull(argv[3]), reference);
         }
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

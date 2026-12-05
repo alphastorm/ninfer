@@ -3,6 +3,8 @@
 #include "core/sha256.h"
 #include "runtime/contract/continuation_checkpoint.h"
 #include <nlohmann/json.hpp>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -16,6 +18,11 @@ inline void require(bool ok, const char* message) { if (!ok) throw std::runtime_
 inline Json load(const fs::path& p) { std::ifstream f(p); return Json::parse(f); }
 inline void save(const fs::path& p, const Json& data) {
     std::ofstream f(p); f << data; f.close(); require(f.good(), "writing gate metadata failed");
+}
+
+inline bool require_cross_process_determinism() {
+    const auto* enabled = std::getenv("NINFER_TEST_REQUIRE_CROSS_PROCESS_DETERMINISM");
+    return enabled && std::string_view(enabled) == "1";
 }
 
 class Writer : public ContinuationCheckpointWriter {
@@ -57,6 +64,54 @@ private:
     };
     std::map<std::string, File> files_;
     fs::path root_;
+};
+
+// Re-export through a streaming comparison rather than writing a second checkpoint.
+class RoundTripWriter final : public Writer {
+public:
+    explicit RoundTripWriter(const fs::path& root) : root_(root) {}
+
+    bool write_file(std::string_view name, std::uint64_t offset, std::uint64_t size,
+                    std::span<const std::byte> chunk, std::uint32_t align) override {
+        if (!Writer::write_file(name, offset, size, chunk, align)) return false;
+        if (chunk.empty()) return true;
+        if (name == "engine/index.cbor") {
+            const auto* begin = reinterpret_cast<const std::uint8_t*>(chunk.data());
+            index_.insert(index_.end(), begin, begin + chunk.size());
+        }
+        if (difference_.empty()) {
+            auto it = originals_.find(name);
+            if (it == originals_.end())
+                it = originals_.try_emplace(std::string(name), root_ / name, std::ios::binary).first;
+            if (scratch_.size() < chunk.size()) scratch_.resize(chunk.size());
+            if (!it->second.read(scratch_.data(), chunk.size()) ||
+                std::memcmp(scratch_.data(), chunk.data(), chunk.size()) != 0)
+                difference_ = std::string(name) + " at chunk offset " + std::to_string(offset);
+        }
+        return true;
+    }
+
+    void require_equal() const {
+        std::ifstream canonical(root_ / "engine/index.cbor", std::ios::binary);
+        require(semantic_index(Json::from_cbor(canonical)) == semantic_index(Json::from_cbor(index_)),
+                "restored native index changed");
+        if (!difference_.empty())
+            throw std::runtime_error("restored native file bytes differ: " + difference_);
+        require(inventory == load(root_ / "inventory.json"), "restored native file inventory changed");
+    }
+
+private:
+    static Json semantic_index(Json index) {
+        // Report logical changes separately from differences in the embedded payload digests.
+        for (auto& payload : index.at("payloads")) payload.erase("sha256");
+        return index;
+    }
+
+    fs::path root_;
+    std::map<std::string, std::ifstream, std::less<>> originals_;
+    std::vector<char> scratch_;
+    std::vector<std::uint8_t> index_;
+    std::string difference_;
 };
 
 class Reader : public ContinuationCheckpointReader {
