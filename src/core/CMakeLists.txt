@@ -11,6 +11,9 @@ if(NINFER_TARGET STREQUAL "rtx5090")
   target_link_libraries(ninfer_cpu_executor PUBLIC ninfer_cpu)
 endif()
 
+add_library(ninfer_sha256 STATIC sha256.cpp sha256_x86.cpp)
+ninfer_internal_includes(ninfer_sha256)
+
 add_library(ninfer_core SHARED
   arena.cpp
   buffer.cpp
