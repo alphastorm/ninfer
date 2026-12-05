@@ -1,6 +1,8 @@
 target_sources(ninfer_model_control PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/work.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/session/session.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/session/durable_metadata.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/session/durable.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/session/request.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/session/context.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/session/context_execution.cpp"

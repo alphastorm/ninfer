@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen4/program/planning.h"
+#include "models/qwen4/program/durable_rank.h"
 #include "models/qwen4/execution/parameters.h"
 #include "models/qwen4/execution/batch.h"
 #include "models/common/context/storage.h"
@@ -19,7 +20,8 @@ public:
     Resources(const Resources&)            = delete;
     Resources& operator=(const Resources&) = delete;
 
-    [[nodiscard]] MemorySpan context_backing() { return context_.span(); }
+    [[nodiscard]] MemorySpan context_backing() { return backing_->gpu.span(); }
+    [[nodiscard]] std::weak_ptr<DurableRank> bind_durable_rank();
 
     [[nodiscard]] MemorySpan persistent() { return persistent_.span(); }
 
@@ -74,9 +76,10 @@ private:
     BufferLayout buffers_;
     std::vector<Replay> replay_widths_;
     std::uint32_t selected_rows_ = 0;
-    DeviceBuffer context_, persistent_, workspace_;
+    std::shared_ptr<RankContextBacking> backing_;
+    std::shared_ptr<DurableRank> durable_rank_;
+    DeviceBuffer persistent_, workspace_;
     PinnedHostBuffer ingress_, egress_, sampling_, compute_aux_, context_counts_;
-    PinnedHostBuffer host_context_;
 public:
     std::optional<vision::Storage> vision;
     MemoryArena workspace;

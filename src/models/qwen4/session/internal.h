@@ -59,6 +59,16 @@ struct Checkpoint {
 
 using Checkpoints = context::CheckpointStore<Checkpoint>;
 
+// A worker-turn quote; prepare immediately or quote again after yielding.
+struct CheckpointHostCopy {
+    context::HostWriteRequirements demand;
+    std::vector<Image> images;
+    std::array<std::vector<context::PageId>, 2> pages;
+    static CheckpointHostCopy quote(const context::ContextDirectory&, const Checkpoints&,
+                                    std::span<const CheckpointHandle>);
+    [[nodiscard]] std::optional<context::ContextTransaction> prepare(context::ContextDirectory&) const;
+};
+
 struct PreparedCheckpoint {
     Checkpoints::Reservation record;
     context::PrefixRef identity;
@@ -181,6 +191,7 @@ struct DemoteOperation {
 
 struct MaintenanceOperation {
     static constexpr auto kind = ContextOperationKind::Maintenance;
+    std::vector<Checkpoints::Lease> checkpoint_sources;
 };
 
 struct ContextOperation {
@@ -293,6 +304,8 @@ public:
     void finish_result(ComputeResult);
     void finish_score(ScoreResult);
     [[nodiscard]] ResourceReservation reserve_units(std::span<const ExecutionUnit>);
+    [[nodiscard]] std::uint32_t additional_write_pages(const Sequence&, std::uint32_t pool,
+                                                       std::uint32_t peak) const;
     [[nodiscard]] bool submit_score();
 
     [[nodiscard]] ContextActions actions(const context::ContextTransaction&) const;
@@ -346,6 +359,8 @@ public:
     mutable context::RecoveryIndex<> recovery_index{directory.metadata_budget(),
                                                     &recovery_metadata};
     Checkpoints checkpoints;
+    std::size_t durable_operations = 0;
+    bool checkpoint_cleanup_pending = false;
     context::MetadataAccount count_storage{directory.metadata_budget()};
     TokenCountBuilder count_builder;
     std::vector<std::unique_ptr<Sequence>> sequences;

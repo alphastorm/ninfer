@@ -460,6 +460,17 @@ ContextProgress detail::SessionImpl::complete_context() {
     }
 }
 
+std::uint32_t detail::SessionImpl::additional_write_pages(const Sequence& s, std::uint32_t pool,
+                                                          std::uint32_t peak) const {
+    const auto& histories = directory.pool(pool).histories();
+    const auto history = s.histories[pool].handle();
+    const auto& m = s.continuation.metadata;
+    const auto pages = histories.write_pages(history, pool ? m.mtp_frontier.value() : m.main_frontier,
+                                              pool ? mtp_history_frontier(peak) : peak);
+    const auto held = histories.reserved_growth_pages(history);
+    return pages > held ? pages - held : 0;
+}
+
 ResourceReservation detail::SessionImpl::reserve_units(std::span<const ExecutionUnit> units) {
     auto& p = *this;
     if (p.directory.maintenance_pending())
@@ -492,12 +503,7 @@ ResourceReservation detail::SessionImpl::reserve_units(std::span<const Execution
         for (std::uint32_t pool = 0; pool < p.pool_count(); ++pool) {
             const auto& histories = p.directory.pool(pool).histories();
             const auto history    = sequence.histories[pool].handle();
-            const auto begin      = pool ? sequence.continuation.metadata.mtp_frontier.value()
-                                         : sequence.continuation.metadata.main_frontier;
-            const auto end        = pool ? mtp_history_frontier(need.end) : need.end;
-            const auto pages      = histories.write_pages(history, begin, end);
-            const auto held       = histories.reserved_growth_pages(history);
-            need.additional[pool] = pages > held ? pages - held : 0;
+            need.additional[pool] = additional_write_pages(sequence, pool, need.end);
             need.targets[pool]    = demand.add_growth(histories, history, need.additional[pool]);
         }
         needed.push_back(std::move(need));

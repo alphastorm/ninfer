@@ -13,6 +13,10 @@
 #include <iostream>
 #include <numeric>
 
+void durable_admission(std::string_view, const char*, std::shared_ptr<const ninfer::models::qwen4::ModelDefinition>,
+                      const ninfer::models::qwen4::WorkContract&,
+                      ninfer::runtime::Executor<ninfer::models::qwen4::ExecutionTypes>&);
+
 namespace {
 using namespace ninfer;
 namespace q4 = models::qwen4;
@@ -158,7 +162,7 @@ void work_contract() {
 class Executor final : public rt::Executor<q4::ExecutionTypes> {
 public:
     explicit Executor(q4::WorkContract contract)
-        : rt::Executor<q4::ExecutionTypes>(batch), contract_(std::move(contract)) {}
+        : rt::Executor<q4::ExecutionTypes>(contract.shape.max_concurrency), contract_(std::move(contract)) {}
 
     void bind_to_current_thread() override {}
 
@@ -341,6 +345,17 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 4) {
+            auto spec = contract();
+            spec.shape.max_context = spec.shape.prefill_chunk = 384;
+            spec.shape.max_concurrency = 2;
+            spec.batches = std::make_shared<const models::BatchExecutionPlan>(
+                models::make_batch_execution_spec(2, 1, false));
+            Executor executor(spec);
+            durable_admission(argv[2], argv[3], q4::read_definition(artifact::Reader(argv[1])),
+                              spec, executor);
+            return 0;
+        }
         require(argc == 2, "expected a synthetic definition path");
         work_contract();
         const artifact::Reader reader(argv[1]);

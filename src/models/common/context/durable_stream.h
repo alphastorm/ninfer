@@ -17,7 +17,8 @@ struct Streams {
 };
 using Bindings = std::vector<std::vector<ContextRecordBinding>>;
 void read_payloads(const runtime::DurableCheckpointSet&, const Streams&, const runtime::ContinuationCheckpointReader&,
-                   std::span<std::byte> window, RecordTransfer* = nullptr, const Bindings* = nullptr);
+                   std::span<std::byte> window, RecordTransfer* = nullptr, const Bindings* = nullptr,
+                   std::stop_token = {});
 void write_payloads(runtime::DurableCheckpointSet&, const Streams&, runtime::ContinuationCheckpointWriter&,
                     std::span<std::byte> window, RecordTransfer&, const Bindings&);
 } // namespace ninfer::models::context::durable

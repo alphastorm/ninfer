@@ -12,6 +12,7 @@ target_sources(ninfer_model_execution PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/state/state_image.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/state/kv_cache.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/session/planning.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/session/durable_layout.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/buffers.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/ple_pipeline.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/ple_driver.cpp"
@@ -31,7 +32,8 @@ target_sources(ninfer_model_execution PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/context.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/scoring.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/planning.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/program/resources.cpp")
+  "${CMAKE_CURRENT_LIST_DIR}/program/resources.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/durable_rank.cpp")
 
 if(NINFER_ENABLE_DISTRIBUTED)
   target_sources(ninfer_model_execution PRIVATE "${CMAKE_CURRENT_LIST_DIR}/parallel/startup.cpp")

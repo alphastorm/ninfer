@@ -167,7 +167,10 @@ void SessionImpl::cleanup() noexcept {
             if (s) clear(*s);
             s.reset();
         }
-        checkpoints.clear();
+        if (durable_operations)
+            checkpoint_cleanup_pending = true;
+        else
+            checkpoints.clear();
         events.clear();
         releases.clear();
         release_ticket.reset();
@@ -350,7 +353,11 @@ Session::Session(PreparedSession&& prepared, runtime::Executor<ExecutionTypes>& 
     impl_->identity_generation = executor.epoch().value;
 }
 
-Session::~Session() = default;
+Session::~Session() {
+    impl_->cleanup();
+    // An outstanding I/O operation owns directory lifetime, never executor lifetime.
+    impl_->executor = nullptr;
+}
 
 std::span<const runtime::KvPoolDescriptor> Session::kv_pools() const noexcept {
     return impl_->pools;
@@ -457,7 +464,7 @@ void Session::supply(runtime::ExecutionTicket ticket, runtime::DecisionInput&& i
     impl_->executor->supply(ticket, std::move(input));
 }
 
-std::optional<SessionEvent> Session::poll() {
+std::optional<SessionEvent> Session::poll(bool admit_new_maintenance) {
     try {
         auto& p = *impl_;
         for (;;) {
@@ -466,8 +473,9 @@ std::optional<SessionEvent> Session::poll() {
                 p.events.pop_front();
                 return event;
             }
-            if (p.pending_maintenance) (void)p.try_pending_maintenance();
-            p.submit_releases();
+            if (admit_new_maintenance && p.pending_maintenance) (void)p.try_pending_maintenance();
+            if (admit_new_maintenance || (p.scoring && p.scoring->finishing))
+                p.submit_releases();
             auto event = p.executor->poll();
             if (!event) return {};
             std::visit(

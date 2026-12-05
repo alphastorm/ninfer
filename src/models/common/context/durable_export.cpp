@@ -6,8 +6,8 @@
 namespace ninfer::models::context::durable {
 using namespace runtime;
 struct ExportPlan::Impl {
-    explicit Impl(ContextDirectory& d) : addresses(d.begin_transaction()) {}
-    ContextTransaction addresses;
+    explicit Impl(ContextDirectory& d) : addresses(d.pin_addresses()) {}
+    ContextDirectory::AddressPin addresses;
     std::vector<HistoryPrefix> prefixes;
     std::vector<StateDirectory::ReadLease> state_pins;
     std::vector<PageDirectory::ReadLease> page_pins;

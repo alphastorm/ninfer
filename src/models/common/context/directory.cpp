@@ -668,6 +668,8 @@ ContextAssessment ContextDirectory::assess_impl(const ContextDemand& demand,
             break;
         }
     }
+    if (address_pins_ && result.requires_maintenance())
+        result.status = ContextAvailability::Waiting;
     return result;
 }
 
@@ -962,10 +964,13 @@ CaptureWriter adopt_capture_writer(StateDirectory& states, StateId source,
     return {destination.release(), {}};
 }
 
+void ContextDirectory::require_stable_addresses() const {
+    if (failed_) throw std::logic_error("context directory failed during execution");
+    if (maintenance_active_) throw std::logic_error("context addresses are closed for maintenance");
+}
+
 ContextTransaction::ContextTransaction(ContextDirectory& directory) : directory_(&directory) {
-    if (directory.failed_) throw std::logic_error("context directory failed during execution");
-    if (directory.maintenance_active_)
-        throw std::logic_error("context addresses are closed for maintenance");
+    directory.require_stable_addresses();
     ++directory.address_borrows_;
 }
 
@@ -1441,11 +1446,16 @@ std::uint32_t ContextTransaction::tail_copy_page_groups() const noexcept {
     return count;
 }
 
+ContextDirectory::AddressPin ContextDirectory::pin_addresses() {
+    require_stable_addresses();
+    return AddressPin(*this);
+}
+
 std::optional<ContextTransaction>
 ContextDirectory::prepare_maintenance(const ContextAssessment& assessment) {
     if (maintenance_active_) return {};
     maintenance_requested_ = false;
-    if (!assessment.requires_maintenance() || address_borrows_) return {};
+    if (!assessment.requires_maintenance() || address_borrows_ || address_pins_) return {};
     auto reserved = reserve(assessment.demand);
     if (!reserved.reservation) return {};
     if (reserved.reservation->ready()) return {};
@@ -1454,7 +1464,7 @@ ContextDirectory::prepare_maintenance(const ContextAssessment& assessment) {
 
 ContextTransaction ContextDirectory::prepare_maintenance(ContextReservation reservation,
                                                          const ContextAssessment& assessment) {
-    if (maintenance_active_ || address_borrows_ || reservation.ready())
+    if (maintenance_active_ || address_borrows_ || address_pins_ || reservation.ready())
         throw std::logic_error("context maintenance has no pending placement");
     ContextTransaction transaction(*this);
     transaction.release_address_borrow();

@@ -230,6 +230,17 @@ public:
     [[nodiscard]] ContextAssessment plan_host(const HostWriteRequirements&,
                                               const ContextReleaseSet& = {}) const;
     [[nodiscard]] std::uint32_t available_host_pages(std::uint32_t pool, std::uint32_t limit) const;
+    // Off-worker I/O cannot relinquish its addresses to execute a placement's relocation.
+    class AddressPin {
+    public:
+        AddressPin(const AddressPin&) = delete;
+        ~AddressPin() { --directory_.address_pins_; }
+    private:
+        friend class ContextDirectory;
+        explicit AddressPin(ContextDirectory& d) : directory_(d) { ++d.address_pins_; }
+        ContextDirectory& directory_;
+    };
+    [[nodiscard]] AddressPin pin_addresses();
     [[nodiscard]] ContextTransaction begin_transaction();
     [[nodiscard]] std::optional<ContextTransaction> prepare_maintenance(const ContextAssessment&);
     [[nodiscard]] ContextTransaction prepare_maintenance(ContextReservation,
@@ -246,6 +257,7 @@ public:
     [[nodiscard]] ContextUsage usage() const;
 
 private:
+    void require_stable_addresses() const;
     ContextAssessment assess_impl(const ContextDemand&, const ContextReleaseSet&,
                                   OptionalAdmissionWork*,
                                   ProtectedMetadataSegments* = nullptr) const;
@@ -260,6 +272,7 @@ private:
     StateDirectory states_;
     std::vector<std::unique_ptr<KVPoolDirectory>> pools_;
     std::size_t address_borrows_ = 0;
+    std::size_t address_pins_ = 0;
     bool failed_                 = false;
     bool maintenance_active_     = false;
     bool maintenance_requested_  = false;

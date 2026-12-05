@@ -11,6 +11,7 @@
 #include "models/common/context/release_inventory.h"
 #include "models/common/qwen/frontend/prepared_prompt.h"
 #include "models/qwen4/session/planning.h"
+#include "models/qwen4/session/durable.h"
 #include "models/qwen4/work.h"
 #include "runtime/executor/executor.h"
 #include "runtime/contract/execution.h"
@@ -334,6 +335,16 @@ public:
     Session& operator=(const Session&) = delete;
 
     [[nodiscard]] std::span<const runtime::KvPoolDescriptor> kv_pools() const noexcept;
+    [[nodiscard]] const runtime::DurableNativeLayout* checkpoint_layout() const noexcept;
+    [[nodiscard]] CheckpointExport prepare_checkpoint_export(
+        std::span<const CheckpointHandle>, const runtime::DurableLimits&, context::ContextMemory);
+    void validate_checkpoint_import(const runtime::DurableCheckpointSet&,
+                                    const runtime::ContinuationCheckpointReader&,
+                                    const runtime::DurableLimits&) const;
+    [[nodiscard]] CheckpointImport prepare_checkpoint_import(runtime::DurableCheckpointSet,
+                                                            const runtime::DurableLimits&);
+    // Requires stage(); refuses stale or foreign reservations before publishing anything.
+    [[nodiscard]] bool commit_import(CheckpointImport&) noexcept;
     [[nodiscard]] RequestBasePlan plan_request(qwen::PreparedPrompt&&,
                                                const runtime::ResolvedExecutionOptions&);
     [[nodiscard]] std::vector<PlacementDescriptor> placement_descriptions() const;
@@ -368,6 +379,11 @@ public:
     [[nodiscard]] bool revoke_snapshot(ResumeState&) noexcept;
     [[nodiscard]] std::size_t host_bytes_released(std::span<const CheckpointHandle>) const;
     using HostRequirement = context::HostWriteRequirements;
+    [[nodiscard]] HostRequirement
+    checkpoint_export_host_requirements(std::span<const CheckpointHandle>) const;
+    // Copy missing replicas only. No device eviction, victim selection or compaction.
+    [[nodiscard]] runtime::ContextStart
+    start_checkpoint_export_host_copy(std::span<const CheckpointHandle>);
     [[nodiscard]] runtime::PauseCostQuote
     pause_cost(SequenceHandle, const PauseOption&, std::span<const CheckpointHandle> sources,
                std::span<const CheckpointHandle> victims = {}) const;
@@ -453,7 +469,7 @@ public:
     start_control(std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t stride);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_score(qwen::PreparedPrompt&&,
                                                                       std::uint32_t first_target);
-    [[nodiscard]] std::optional<SessionEvent> poll();
+    [[nodiscard]] std::optional<SessionEvent> poll(bool admit_new_maintenance = true);
     void supply(runtime::ExecutionTicket, runtime::DecisionInput&&);
     [[nodiscard]] CommitResult commit(PendingBatch&&, std::span<const runtime::CommitDecision>);
     [[nodiscard]] DiscardResult discard(PendingBatch&&) noexcept;
@@ -466,7 +482,7 @@ private:
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_decode_round(std::span<const SequenceHandle>, speculative::DecodeRoundRequest,
                        std::span<const std::uint8_t> constrained);
-    std::unique_ptr<detail::SessionImpl> impl_;
+    std::shared_ptr<detail::SessionImpl> impl_;
 };
 
 } // namespace ninfer::models::qwen4

@@ -12,13 +12,13 @@ ImportedPoint::~ImportedPoint() {
 }
 struct ImportPlan::Impl {
     Impl(ContextDirectory& d,DurableCheckpointSet value,const DurableNativeLayout& layout,StateRuns runs,std::uint64_t window)
-        : directory(d), addresses(d.begin_transaction()), set(std::move(value)), streams(set,layout,std::move(runs)), limit(window) {}
+        : directory(d), addresses(d.pin_addresses()), set(std::move(value)), streams(set,layout,std::move(runs)), limit(window) {}
     ~Impl() {
         for(std::size_t i=0;i<pages.size();++i)
             for(auto page:pages[i]) if(!directory.pool(i).pages().release_reference(page)) std::terminate();
     }
     ContextDirectory& directory;
-    ContextTransaction addresses;
+    ContextDirectory::AddressPin addresses;
     DurableCheckpointSet set;
     Streams streams;
     std::uint64_t limit;
@@ -97,9 +97,10 @@ ImportPlan prepare_import(ContextDirectory& d,PrefixStore& store,std::uint32_t d
         return ImportPlan(std::move(plan));
     } catch(const MetadataExhausted&) { throw Error(DurableReason::Capacity,"native import metadata exhausted"); }
 }
-void ImportPlan::fill(const ContinuationCheckpointReader& reader,RecordTransfer& transfer,std::span<std::byte> staging) {
+void ImportPlan::fill(const ContinuationCheckpointReader& reader,RecordTransfer& transfer,std::span<std::byte> staging,
+                      std::stop_token stop) {
     auto& p=*impl_; require(!p.started,"import fill is single pass"); p.started=true;
-    read_payloads(p.set,p.streams,reader,staging.first(std::min<std::uint64_t>(staging.size(),p.limit)),&transfer,&p.bindings);
+    read_payloads(p.set,p.streams,reader,staging.first(std::min<std::uint64_t>(staging.size(),p.limit)),&transfer,&p.bindings,stop);
     p.filled=true;
 }
 std::vector<ImportedPoint> ImportPlan::finish() {
