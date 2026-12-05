@@ -6,7 +6,6 @@
 #include "grammar_builder.h"
 #include "grammar_functor.h"
 #include "json_schema_converter.h"
-#include "json_schema_converter_ext.h"
 #include "json_string_grammar.h"
 
 #include <nlohmann/json.hpp>
@@ -20,7 +19,9 @@ using Contract = ToolCallOutputContract;
 
 xgrammar::Grammar strict_arguments(const Contract::Tool& tool) {
     try {
-        const std::string source = text::prepare_json_schema(tool.schema_json);
+        const std::string source = tool.kind == ToolKind::Custom
+            ? R"({"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false})"
+            : text::prepare_json_schema(tool.schema_json);
         return xgrammar::JSONSchemaToGrammar(
             source, false, std::nullopt, std::pair<std::string, std::string>{", ", ": "}, false,
             std::nullopt, false, xgrammar::JSONFormat::kQwenXML, {});
@@ -47,14 +48,14 @@ xgrammar::Grammar strict_arguments(const Contract::Tool& tool) {
     }
 }
 
-int32_t basic_arguments(xgrammar::GrammarBuilder& builder, const Contract::Tool& tool,
-                        xgrammar::StringDispatch& names, int32_t json) {
-    std::vector<std::pair<std::string, int32_t>> cases;
-    for (const auto& item : tool.parameters)
-        if (valid_parameter_name(item.name) && item.encoding == Contract::Encoding::JsonValue)
-            cases.emplace_back(item.name, json);
-    const auto parameter = builder.AddSequence(
-        {builder.AddByteString(std::string(kParamOpen)), builder.AddRuleRef(names.Add(cases))});
+int32_t basic_arguments(xgrammar::GrammarBuilder& builder) {
+    const auto raw = xgrammar::SubGrammarAdder::Apply(
+        &builder, xgrammar::StringConstraints({}, 0, -1, {std::string(kParameterEnd)}, false));
+    const auto value = builder.AddRuleWithHint("value", builder.AddSequence(
+        {builder.AddRuleRef(raw), builder.AddByteString(std::string(kParameterEnd) + "\n")}));
+    xgrammar::StringDispatch names(builder, ">\n", value, "<>\r\n", true);
+    const auto parameter = builder.AddSequence({builder.AddByteString(std::string(kParamOpen)),
+                                                builder.AddRuleRef(names.Add({}))});
     return builder.AddRuleWithHint("parameters",
                                    builder.AddRepeatFromExpr("parameter", parameter, 0, -1));
 }
@@ -69,30 +70,12 @@ xgrammar::Grammar build(const Contract& contract, const std::optional<OutputCons
         return builder.Get(
             builder.AddRuleWithHint("root", builder.AddTagDispatch({{}, false, {"<tool_call>"}})));
     std::vector<int32_t> choices;
-    std::optional<xgrammar::StringDispatch> names;
-    int32_t json_value = -1;
+    std::optional<int32_t> basic_body;
     for (const auto& tool : contract.tools) {
-        if (!tool.strict && !names) {
-            const auto raw_value = xgrammar::SubGrammarAdder::Apply(
-                &builder,
-                xgrammar::StringConstraints({}, 0, -1, {std::string(kParameterEnd)}, false));
-            xgrammar::XMLToolCallingConverter json_codec(std::nullopt, std::nullopt, true,
-                                                         std::nullopt);
-            const auto json =
-                xgrammar::SubGrammarAdder::Apply(&builder, json_codec.ConvertJSONValue());
-            const auto value = [&](int32_t body) {
-                return builder.AddRuleWithHint(
-                    "parameter_value",
-                    builder.AddSequence(
-                        {builder.AddRuleRef(body),
-                         builder.AddByteString(std::string(kParameterEnd) + "\n")}));
-            };
-            json_value = value(json);
-            names.emplace(builder, ">\n", value(raw_value), "<>\r\n", true);
-        }
+        const bool basic = !tool.strict && tool.kind != ToolKind::Custom;
+        if (basic && !basic_body) basic_body = basic_arguments(builder);
         const auto parameters =
-            tool.strict ? xgrammar::SubGrammarAdder::Apply(&builder, strict_arguments(tool))
-                        : basic_arguments(builder, tool, *names, json_value);
+            basic ? *basic_body : xgrammar::SubGrammarAdder::Apply(&builder, strict_arguments(tool));
         choices.push_back(builder.AddSequence(
             {builder.AddByteString("\n<function=" + tool.name + ">\n"),
              builder.AddRuleRef(parameters), builder.AddByteString("</function>\n</tool_call>")}));
@@ -131,17 +114,12 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
                            "JSON constraints do not accept literal alternatives");
     if (body) identity["body"] = {{"kind", static_cast<int>(body->kind)}, {"source", body->source}};
     for (const auto& tool : contract.tools) {
-        Json entry{{"name", tool.name}, {"strict", tool.strict}};
+        Json entry{{"name", tool.name}, {"strict", tool.strict},
+                   {"kind", static_cast<int>(tool.kind)}};
         if (tool.strict) {
             entry["schema"] = Json::parse(tool.schema_json);
             // Failed compilations are cached too, including their declaration error location.
             entry["source_index"] = tool.declaration_index;
-        } else {
-            entry["encodings"] = Json::array();
-            for (const auto& parameter : tool.parameters)
-                if (valid_parameter_name(parameter.name))
-                    entry["encodings"].push_back(
-                        {parameter.name, static_cast<int>(parameter.encoding)});
         }
         identity["qwen_tools"].push_back(std::move(entry));
     }

@@ -156,6 +156,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::PendingTimeout:
             value = std::uint64_t{e.pending_timeout_ms};
             break;
+        case Field::GpuKeepWarm:
+            value = std::uint64_t{e.gpu_keep_warm_ms};
+            break;
         case Field::PrefixReuse:
             value = e.context_cache.enabled;
             break;
@@ -235,7 +238,12 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
             value = static_cast<std::uint64_t>(server->port);
             break;
         case Field::ApiKey:
+            if (launch.provenance.fields.contains("server.api_key_file")) continue;
             value = std::string(server->api_key.empty() ? "disabled" : "configured");
+            break;
+        case Field::ApiKeyFile:
+            if (!launch.provenance.fields.contains(spec.key)) continue;
+            value = std::string("configured");
             break;
         case Field::ModelId:
             value = server->model_id_override.value_or("artifact name");
@@ -246,12 +254,37 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::MaxRequestSize:
             value = std::uint64_t{server->max_request_bytes};
             break;
+        case Field::BinarySha256:
+            value = server->binary_sha256;
+            break;
+        case Field::ArtifactSha256:
+            value = server->artifact_sha256;
+            break;
+        case Field::ConfigSha256:
+            value = server->config_sha256;
+            break;
+        case Field::DeploymentProfile:
+            value = server->deployment_profile;
+            break;
+        case Field::StopEvent:
+            value = server->stop_event;
+            break;
         case Field::ResponseRecords:
             value = std::uint64_t{server->response_store_max_records};
             break;
         case Field::ResponseSize:
             value = std::uint64_t{server->response_store_max_bytes};
             break;
+        case Field::CheckpointDirectory:
+        case Field::CheckpointQuota:
+        case Field::CheckpointStagingCapacity:
+        case Field::CheckpointWriteBufferCapacity:
+        case Field::CheckpointMinTokens:
+        case Field::CheckpointAutosave:
+        case Field::CheckpointRequireOriginAuth:
+        case Field::CheckpointPressureSave:
+        case Field::ShutdownReport:
+            continue;
         case Field::LogLevel:
             value = std::string(log_level_name(launch.logging.level));
             break;

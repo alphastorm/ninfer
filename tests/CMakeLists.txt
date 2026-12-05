@@ -1,6 +1,11 @@
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 include(cmake/NinferTests.cmake)
+add_test(NAME ninfer_runtime_infra_test
+  COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s tests -p test_runtime_infra.py
+  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+ninfer_bounded_host_test(ninfer_runtime_infra_test)
+
 include(cmake/CoreTests.cmake)
 include(artifact/tests.cmake)
 include(cmake/BenchSupportTests.cmake)

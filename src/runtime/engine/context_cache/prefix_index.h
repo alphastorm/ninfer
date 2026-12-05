@@ -54,13 +54,16 @@ public:
         value.reused_tokens += tokens;
     }
 
-    [[nodiscard]] std::vector<Handle> matches(const Session& session, const Base& base) const {
+    // The catalog owns scope and may move references without changing native prefix identity.
+    template <class Visible>
+    [[nodiscard]] std::vector<Handle> matches(const Session& session, const Base& base,
+                                               Visible&& visible) const {
         std::vector<Handle> result;
         for (const auto prefix : session.matching_prefixes(base)) {
             const auto found = prefixes_.find(prefix);
             if (found == prefixes_.end()) continue;
             for (auto entry = found->second.rbegin(); entry != found->second.rend(); ++entry)
-                result.push_back(entry->handle);
+                if (visible(entry->handle)) result.push_back(entry->handle);
         }
         return result;
     }

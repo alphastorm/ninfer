@@ -1,9 +1,10 @@
+#include "ninfer/build_info.h"
+#include "product/config/options.h"
 #include "product/logging/logging.h"
 #include "product/logging/configuration.h"
 #include "product/logging/startup_log.h"
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
-#include "product/config/options.h"
 
 #include <spdlog/logger.h>
 
@@ -15,6 +16,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -28,6 +30,11 @@ void handle_signal(int) { g_stop_requested.store(true, std::memory_order_relaxed
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--version") {
+        std::cout << ninfer::format_build_info("ninfer-serve") << '\n';
+        return 0;
+    }
+
     ninfer::product::ServeOptions options;
     try {
         options = ninfer::product::parse_serve_options(argc, argv);
@@ -57,6 +64,8 @@ int main(int argc, char** argv) {
 
     try {
         ninfer::product::log_configuration(*logger, ninfer::product::configuration_view(options));
+        if (!options.stop_event.empty())
+            logger->info("Named stop events are not used on Linux; use SIGTERM for graceful shutdown");
         ninfer::serve::HttpServer server(options, logger);
         if (!server.bind()) {
             operational_log.bind_failure(options.host, options.port);

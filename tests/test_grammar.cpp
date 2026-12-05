@@ -140,7 +140,7 @@ void check_mid_token_exclusion() {
         bool accepted = true;
         try {
             session->accept(item.token);
-        } catch (const std::logic_error&) { accepted = false; }
+        } catch (const ninfer::text::GrammarMatcherRejection&) { accepted = false; }
         require(accepted == item.accepted, "mid-token matcher disagrees with its mask");
         session->discard();
         require(mask(*session) == before, "mid-token rollback changed the legal token set");
@@ -377,6 +377,19 @@ int main() {
         for (auto& task : concurrent) { task.get(); }
         ninfer::text::GrammarCompiler limited({"a", ""}, {1}, 1024 * 1024);
         auto dead = compile(limited, "root ::= \"ab\"", {}, {});
+        {
+            auto rejected = compile(compiler, "root ::= \"ab\"", {}, {});
+            auto sibling  = compile(compiler, "root ::= \"ab\"", {}, {});
+            try {
+                rejected->accept(std::array<std::int32_t, 2>{'a', 'x'});
+                throw std::runtime_error("mismatched candidate accepted");
+            } catch (const ninfer::text::GrammarMatcherRejection&) {
+                rejected->discard();
+            }
+            consume(*sibling, "ab");
+            require(allows(mask(*sibling), 256) && allows(mask(*rejected), 'a'),
+                    "one grammar rejection advanced a shared matcher or its discarded prefix");
+        }
         std::vector<std::uint32_t> dead_words(2 * dead->mask_words());
         require(dead->masks(std::array<std::int32_t, 1>{0}, dead_words) == 2,
                 "reachable dead end was not assigned to its prediction position");

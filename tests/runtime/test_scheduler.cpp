@@ -296,6 +296,30 @@ void test_batch_completion_preserves_service_order() {
             "batch completion reordered surviving requests");
 }
 
+void test_two_admitted_requests_alternate_under_pressure() {
+    Scheduler scheduler;
+    Slots slots(2);
+    for (unsigned lane = 0; lane < 2; ++lane) {
+        slots[lane] = request(lane + 1, Request::Phase::Decode);
+        admit(scheduler, slots[lane]);
+    }
+    scheduler.require_progress(2);
+    require(victim(scheduler, slots) == 0, "younger blocked request could not acquire a lane");
+    scheduler.served(2, Scheduler::service_quantum_ns);
+    require(scheduler.advance_service(true, false) && scheduler.progress_owner() == 1,
+            "pressure relief never reached the paused sibling");
+    scheduler.recovery_work(1, 2 * Scheduler::service_quantum_ns);
+    scheduler.served(1, Scheduler::service_quantum_ns);
+    require(!scheduler.advance_service(true, false), "recovery discarded its service allowance");
+    scheduler.served(1, Scheduler::service_quantum_ns);
+    require(scheduler.advance_service(true, false) && scheduler.progress_owner() == 2,
+            "recovery allowed an unbounded service turn");
+    scheduler.finished(2);
+    scheduler.served(1, 1);
+    require(scheduler.advance_service(false, false) && !scheduler.progress_owner() &&
+                scheduler.admission_scan_pending(), "pressure outlived its last competitor");
+}
+
 void test_recovery_cost_has_a_bounded_service_allowance() {
     Scheduler scheduler;
     auto a = request(1), b = request(2);
@@ -568,6 +592,7 @@ int main() {
         test_scan_keeps_unexamined_candidates();
         test_pressure_handoff_and_fair_service();
         test_batch_completion_preserves_service_order();
+        test_two_admitted_requests_alternate_under_pressure();
         test_bounded_service_under_continuous_contention();
         test_recovery_cost_has_a_bounded_service_allowance();
         test_prefill_replay_round_robin();

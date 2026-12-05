@@ -27,7 +27,7 @@ models::frontend::OutputSession create_output_session(
     if (!prompt.starts_in_reasoning || prompt.enable_thinking == false) thinking.budget.reset();
     StopPolicy policy = resources.text.stop_policy(caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
-    auto tool_contract = select_tool_call_contract(prompt.tools, tool_choice);
+    auto tool_contract = select_tool_call_contract(prompt.tools, tool_choice, constraint.has_value());
     if (constraint && tool_contract && tool_contract->tools.empty()) tool_contract.reset();
     const bool combined = constraint && tool_contract && !tool_contract->tools.empty();
     if (combined) {
@@ -35,11 +35,6 @@ models::frontend::OutputSession create_output_session(
             constraint->kind != OutputConstraintKind::JsonSchema)
             throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
                                "active tools can be combined with JSON output constraints");
-        if (!tool_contract->constrained) {
-            auto structured         = std::make_shared<ToolCallOutputContract>(*tool_contract);
-            structured->constrained = true;
-            tool_contract           = std::move(structured);
-        }
     }
     const bool tool_constraint = tool_contract && tool_contract->constrained;
     std::unique_ptr<text::GrammarSession> matcher;

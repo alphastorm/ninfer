@@ -1,4 +1,5 @@
 #include "serve/metrics.h"
+#include "serve/cache_observations.h"
 
 #include "product/speculative_options.h"
 #include "product/statistics.h"
@@ -147,6 +148,10 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
             "Speculative decode row-steps with a draft grant and no verified drafts.");
     COUNTER(speculative_fallback_steps, "spec_decode_fallback_steps_total",
             "Speculative decode row-steps without a draft grant.");
+    const auto occupancy = cache_resource_occupancy(stats);
+    gauge("device_state_used_slots", occupancy.device_states, "Materialized device State records.");
+    gauge("host_state_images", occupancy.host_states, "Materialized Host State records.");
+    gauge("host_kv_used_bytes", occupancy.host_history_bytes, "Bytes in materialized Host KV records.");
     GAUGE(state_objects, "context_state_objects", "Live logical State objects.");
     GAUGE(history_objects, "context_history_objects", "Live logical histories.");
     header("context_pool_bytes", "gauge",
@@ -159,7 +164,17 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
            "Live Context storage by purpose; request use and cache are disjoint.");
     header("context_pool_peak_bytes", "gauge",
            "Lifetime peak physical Context occupancy by rank and domain.");
+    std::uint64_t host_capacity = 0, host_reserved = 0, host_used = 0;
+    const ContextPoolUsage* last_host = nullptr;
+    std::size_t host_pools = 0;
     for (const auto& pool : stats.context_pools) {
+        if (pool.domain == ContextMemoryDomain::Host) {
+            ++host_pools;
+            last_host = &pool;
+            host_capacity += pool.capacity_bytes;
+            host_reserved += pool.reserved_bytes;
+            host_used += pool.live_bytes + pool.reserved_bytes + pool.pending_retirement_bytes;
+        }
         const auto emit = [&](const char* metric, const char* kind, std::uint64_t bytes) {
             out << "ninfer_" << metric << "{rank=\"" << pool.rank << "\",domain=\""
                 << product::context_domain_name(pool.domain) << "\",kind=\"" << kind << "\"} "
@@ -181,6 +196,11 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
             << product::context_domain_name(pool.domain) << "\"} " << pool.peak_occupied_bytes
             << '\n';
     }
+    gauge("host_context_capacity_bytes", host_capacity, "Total Host Context pool capacity.");
+    gauge("host_context_reserved_bytes", host_reserved, "Physically reserved Host Context bytes.");
+    gauge("host_context_used_bytes", host_used, "Live, reserved and retiring Host Context records.");
+    // Maxima from distinct pools need not have occurred at the same instant.
+    if (host_pools == 1) gauge("host_context_peak_bytes", last_host->peak_occupied_bytes, "Peak Host Context record occupancy.");
     gauge("context_metadata_budget_bytes", stats.context_metadata.budget_bytes,
           "Coordinator budget for Context metadata.");
     gauge("context_metadata_allocated_bytes", stats.context_metadata.allocated_bytes,

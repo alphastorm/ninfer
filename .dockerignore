@@ -1,16 +1,14 @@
 .agent-tmp
-.git
 .cache
 .claude
-.codex
 .idea
+.p26
 .pytest_cache
 .vscode
 
 build
 build-*
 cmake-build-*
-dashboard
 eval/runs
 eval/server-logs
 out
@@ -19,6 +17,7 @@ logs
 models
 
 **/__pycache__
+**/node_modules
 **/.venv
 **/venv
 

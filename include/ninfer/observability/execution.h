@@ -386,6 +386,10 @@ struct ConstraintObservation {
 enum class PrefixReusePath : std::uint8_t {
     Root,
     Checkpoint,
+    PrivateEndpoint,
+    PrivateInputReplay,
+    PrivateLongAnchor,
+    SharedStablePrefix,
 };
 
 enum class AdmissionFallbackReason : std::uint8_t {

@@ -14,12 +14,6 @@
 #include <vector>
 
 namespace ninfer::models::qwen::frontend {
-struct ToolCall {
-    std::string id;
-    std::string name;
-    std::string arguments_json;
-};
-
 enum class ChatPartKind {
     Text,
     Image,

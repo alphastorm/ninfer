@@ -164,9 +164,12 @@ ninfer::PromptInput qwen4_case_input(const nlohmann::ordered_json& test) {
         if (value.contains("tool_calls")) {
             for (const auto& call : value.at("tool_calls")) {
                 const auto& function = call.at("function");
+                const bool custom = call.value("type", "function") == "custom";
                 message.tool_calls.push_back({.id   = call.at("id").get<std::string>(),
                                               .name = function.at("name").get<std::string>(),
-                                              .arguments_json = function.at("arguments").dump()});
+                                              .arguments_json = custom ? function.at("arguments").get<std::string>()
+                                                                       : function.at("arguments").dump(),
+                                              .kind = custom ? ToolKind::Custom : ToolKind::Function});
             }
         }
         if (value.contains("content")) {
@@ -257,7 +260,7 @@ int test_qwen4_golden_ids() {
                                             .reasoning_content = m.reasoning_content,
                                             .tool_call_id      = m.tool_call_id};
                     for (const auto& call : m.tool_calls)
-                        message.tool_calls.push_back({call.id, call.name, call.arguments_json});
+                        message.tool_calls.push_back(call);
                     for (const auto& part : m.parts) {
                         if (part.kind == ninfer::MessagePartKind::Text)
                             message.parts.push_back(fi::ChatPart::text_part(part.text));
@@ -589,15 +592,38 @@ int test_chat_options(const qwen::Frontend& frontend, const text::Tokenizer& tok
 
     auto malformed = tool_history();
     auto& args     = malformed.messages[1].tool_calls.front().arguments_json;
-    args           = "{invalid}";
-    failures += check(
-        rejects([&] { (void)frontend.prepare(malformed); },
-                "messages[1].tool_calls[0] ('lookup'): arguments contain invalid JSON at byte"),
-        "tool-history parse errors lost the call location or JSON diagnostics");
-    args = "null";
-    failures +=
-        check(rejects([&] { (void)frontend.prepare(malformed); }, "object or an array of objects"),
-              "Qwen4 accepted a JSON null tool-argument string");
+    for (const auto raw : {" {invalid}\n", "null", R"([{"x":1}])"}) {
+        args = raw;
+        const auto rendered = tokenizer.decode(inspect(frontend.prepare(malformed)).token_ids);
+        failures += check(rendered.find("<parameter=input>\n" + args + "\n</parameter>") !=
+                              rendered.npos, "Qwen4 lost non-object history bytes");
+    }
+    malformed.messages[1].tool_calls.front().kind = ToolKind::Custom;
+    args = "{\"z\":1}\n";
+    malformed.options.tool_jsons = {
+        R"({"function":{"name":"lookup","parameters":{"properties":{"input":{"type":"string"}},"type":"object"},"strict":false},"type":"function","x-ninfer-tool-kind":"custom"})"};
+    const auto bytes = tokenizer.decode(inspect(frontend.prepare(malformed)).token_ids);
+    failures += check(bytes.find("<tools>\n{\"function\": {\"name\": \"lookup\", \"parameters\": {\"properties\": {\"input\": {\"type\": \"string\"}}, \"type\": \"object\"}, \"strict\": false}, \"type\": \"function\"}\n</tools>") != bytes.npos &&
+                          bytes.find("</think><tool_call>\n<function=lookup>\n<parameter=input>\n{\"z\":1}\n\n</parameter>\n</function>\n</tool_call>") != bytes.npos,
+                      "Qwen4 changed canonical declaration bytes or reparsed custom history");
+    const auto& identity = frontend.loaded_identity();
+    failures += check(identity.parser_codec == "qwen4-parser/1" &&
+                          identity.identity_codec == "qwen4-identity/1",
+                      "Qwen4 frontend advertised the wrong restore codecs");
+    malformed.context_cache.reuse_scope = std::string("p\0a", 3);
+    malformed.context_cache.shared_reuse_scope = std::string(256, 's');
+    const auto scoped = frontend.prepare(malformed);
+    const auto& cache = inspect(scoped).context_cache;
+    failures += check(cache.reuse_scope && cache.reuse_scope->view() == *malformed.context_cache.reuse_scope &&
+                          cache.shared_reuse_scope && cache.shared_reuse_scope->view() == *malformed.context_cache.shared_reuse_scope &&
+                          !cache.session_key, "scope keys were truncated or conflated with session identity");
+    for (auto field : {&ContextCacheHints::reuse_scope, &ContextCacheHints::shared_reuse_scope})
+        for (auto size : {0, 257}) {
+            auto invalid = malformed;
+            invalid.context_cache.*field = std::string(size, 'x');
+            failures += check(rejects([&] { (void)frontend.prepare(invalid); }, "scope"),
+                              "frontend accepted an invalid scope");
+        }
     return failures;
 }
 

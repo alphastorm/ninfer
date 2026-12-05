@@ -14,9 +14,11 @@ struct ToolDeclaration {
     std::string schema_json;
     std::size_t declaration_index = 0;
     bool strict                   = false;
+    ToolKind kind                 = ToolKind::Function;
 };
 
-std::vector<ToolDeclaration> parse_tool_declarations(std::span<const std::string> tool_jsons);
+std::vector<ToolDeclaration> parse_tool_declarations(std::span<const std::string> tool_jsons,
+                                                    bool supports_custom = false);
 
 struct ToolSelection {
     std::vector<std::size_t> indices;

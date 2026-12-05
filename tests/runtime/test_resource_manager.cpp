@@ -84,6 +84,7 @@ struct Base {
     struct Advice {
         bool update_session_index = true;
         std::optional<std::uint64_t> session_key;
+        std::optional<std::uint64_t> reuse_scope, shared_reuse_scope;
     };
 
     Key tokens;
@@ -1006,6 +1007,58 @@ void test_shared_publication_deduplicates_complete_snapshots() {
     require(after.retained == 0 && after.published == 1 && after.released == 1 &&
                 after.reclaimed == 1,
             "checkpoint reclamation did not settle its advertised role");
+}
+
+void test_scoped_catalog_selection_and_capture() {
+    Fixture f(0);
+    using Path = ninfer::PrefixReusePath;
+    const Base a{{1, 2, 3}, {.session_key = 7, .reuse_scope = 11, .shared_reuse_scope = 101}};
+    auto b = a, sibling = a, anonymous = a;
+    b.advice.shared_reuse_scope = 202;
+    sibling.advice.reuse_scope = 12;
+    anonymous.advice = {};
+    const auto owner = f.begin(a);
+    ninfer::RuntimeStats stats;
+    f.cache.observe_catalog(f.program, stats);
+    require(stats.private_catalog_occupied == 1 && stats.shared_catalog_occupied == 0,
+            "live owner without its first capture was invisible");
+    const auto point = f.program.add({1, 2}, {}, Role::InputReplay);
+    const auto shared = f.program.add({1});
+    f.cache.publish(f.program, owner, point);
+    f.cache.publish(f.program, owner, shared);
+    f.cache.finish(f.program, owner, a, 1);
+    const auto paths = [&](const Base& base) {
+        std::vector<Path> result;
+        for (const auto& choice : f.cache.candidates(f.program, base))
+            result.push_back(choice.reuse_path());
+        return result;
+    };
+    require(paths(a) == std::vector{Path::PrivateInputReplay, Path::SharedStablePrefix, Path::Root} &&
+                paths(sibling) == std::vector{Path::SharedStablePrefix, Path::Root} &&
+                paths(b) == std::vector{Path::Root} && paths(anonymous) == paths(b),
+            "identical tokens matched a checkpoint outside its publication scope");
+    require(!f.cache.capture_source(f.program, b, 2, {}) &&
+                !f.cache.capture_source(f.program, b, 1, {}) &&
+                !f.cache.retain_shared_checkpoint(f.program, b, 1) &&
+                f.cache.capture_source(f.program, sibling, 1, {}) == shared,
+            "capture shortcut bypassed source visibility");
+    auto read_only = a;
+    read_only.advice.update_session_index = false;
+    require(!f.source(read_only, point).take_over,
+            "read-only branch consumed the named continuation");
+    const auto other_owner = f.begin(b);
+    const auto other = f.program.add({1});
+    f.cache.publish(f.program, other_owner, other);
+    f.cache.finish(f.program, other_owner, b, 2);
+    require(f.source(a, shared).source.checkpoint == shared && f.source(b, other).source.checkpoint == other &&
+                f.source(a, point).session_hint,
+            "a new principal displaced another principal's checkpoint or named session");
+    f.cache.observe_catalog(f.program, stats);
+    require(stats.private_catalog_occupied == 1 && stats.shared_catalog_occupied == 2,
+            "catalog counted physical aliases instead of scoped owners and entries");
+    require(f.program.release_checkpoint(point), "fixture could not retire private point");
+    f.cache.observe_catalog(f.program, stats);
+    require(!stats.private_catalog_occupied, "stale private record remained in sampled occupancy");
 }
 
 void test_shared_publication_preserves_distinct_placements() {
@@ -3091,6 +3144,27 @@ void test_required_target_keeps_proved_retired_ancestors() {
     }
 }
 
+void test_removed_ancestor_charges_each_recovery_branch() {
+    Fixture f(0);
+    Key root(100, 1), left(root), right(root);
+    left.resize(200, 2);
+    right.resize(200, 3);
+    const std::array removed{f.program.add(root), f.program.add(left), f.program.add(right)};
+    left.resize(150);
+    right.resize(150);
+    const auto x = f.program.add(left), y = f.program.add(right);
+    for (auto h : removed) f.publish(h);
+    f.publish(x);
+    f.publish(y);
+    auto cursor = f.cache.begin_reclaim(f.program);
+    require(f.cache.quote_release(f.program, removed, cursor).loss_after == 200,
+            "retained children hid their shared ancestor's loss on one branch");
+    require(f.cache.erase(f.program, y), "fixture could not remove the right fallback");
+    cursor = f.cache.begin_reclaim(f.program);
+    require(f.cache.quote_release(f.program, removed, cursor).loss_after == 300,
+            "left fallback was incorrectly credited on the right branch");
+}
+
 void test_weighted_loss_against_independent_oracle() {
     namespace rt = ninfer::runtime;
     Fixture f(64);
@@ -3544,12 +3618,14 @@ int main() {
         test_required_target_keeps_proved_retired_ancestors();
         test_recycled_slot_keeps_distinct_decision_identity();
         test_weighted_loss_against_independent_oracle();
+        test_removed_ancestor_charges_each_recovery_branch();
         test_semantic_loss_and_joint_decision_budget();
         test_demotion_prices_copy_and_future_restore();
         test_unpriced_cost_does_not_create_admission_credit();
         test_unpriced_unchanged_component_is_not_a_loss();
         test_shared_publication_deduplicates_complete_snapshots();
         test_shared_publication_preserves_distinct_placements();
+        test_scoped_catalog_selection_and_capture();
         test_candidates_expand_sources_and_target_placements();
         test_private_resume_snapshot_uses_committed_recovery_target();
         test_resume_waiting_retains_private_points_but_borrows_snapshot();

@@ -77,8 +77,20 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
                 continue;
             }
             if (!sampled[row]) continue;
-            const OutputDecision decision = request->output.preview_model(
-                row_tokens, request->budget->remaining(), request->budget->limit_reason());
+            OutputDecision decision;
+            try {
+                decision = request->output.preview_model(
+                    row_tokens, request->budget->remaining(), request->budget->limit_reason());
+            } catch (const text::GrammarMatcherRejection& error) {
+                request->output.discard_preview();
+                request->terminal_error = std::make_exception_ptr(
+                    RequestError(RequestErrorKind::ConstraintDeadEnd, error.what()));
+                // The sampled row was valid on the device. Release it without adoption, as
+                // for cancellation; failed is a device mask result, not a frontend decision.
+                preview[row].failed = true;
+                decisions[row] = CommitDecision{.terminal = true, .cancelled = true};
+                continue;
+            }
             if (decision.accepted_tokens == 0 || decision.accepted_tokens > count ||
                 (!decision.finished() && decision.accepted_tokens != count) ||
                 (decision.finished() && decision.continuation != ContinuationAction::Decode)) {
@@ -134,8 +146,8 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
         throw std::logic_error("Runtime commit result is not row aligned");
     }
     for (std::size_t row = 0; row < row_count; ++row) {
-        const CommitDisposition expected = preview[row].failed ? CommitDisposition::FailedReleased
-                                           : preview[row].cancelled
+        const CommitDisposition expected = decisions[row].failed ? CommitDisposition::FailedReleased
+                                           : decisions[row].cancelled
                                                ? CommitDisposition::CancelledReleased
                                            : decisions[row].terminal ? CommitDisposition::Finishable
                                                                      : CommitDisposition::Active;
@@ -196,11 +208,12 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
         const std::uint32_t lane     = lane_indices[row];
         const auto& request          = flight.requests[row];
         const std::uint32_t accepted = decisions[row].accepted_tokens;
-        if (!decode_round && flight.progressed[row] && !preview[row].cancelled)
+        if (!decode_round && flight.progressed[row] && !preview[row].cancelled && !preview[row].failed)
             publish_prompt_progress(request);
         if (preview[row].failed) {
-            request->terminal_error     = std::make_exception_ptr(RequestError(
-                RequestErrorKind::ConstraintDeadEnd, "grammar has no valid next token"));
+            if (!request->terminal_error)
+                request->terminal_error = std::make_exception_ptr(RequestError(
+                    RequestErrorKind::ConstraintDeadEnd, "grammar has no valid next token"));
             request->consumed_by_commit = true;
             request->model_state        = EngineRequestState::ModelFinished;
             continue;
@@ -427,8 +440,20 @@ template <class Instance>
             const auto& request = flight.requests[row];
             const auto tokens   = std::span<const TokenId>(flight.control_tokens)
                                     .subspan(row * flight.control_stride, flight.control_stride);
-            const auto decision =
-                request->output.preview_control(tokens, request->budget->remaining());
+            OutputDecision decision;
+            try {
+                decision = request->output.preview_control(tokens, request->budget->remaining());
+            } catch (const text::GrammarMatcherRejection& error) {
+                // No control work was submitted. Undo even earlier rows' staged tokens; the
+                // scheduler rebuilds control membership without the terminal row.
+                discard_control_preview(flight);
+                request->terminal_error = std::make_exception_ptr(
+                    RequestError(RequestErrorKind::ConstraintDeadEnd, error.what()));
+                request->model_state = EngineRequestState::ModelFinished;
+                instance_.session->release_units({&*request->sequence, 1});
+                reserved_units_[flight.lanes[row]].reset();
+                return false;
+            }
             if (decision.accepted_tokens != flight.control_stride || decision.finished() ||
                 decision.continuation != ContinuationAction::Decode) {
                 throw std::logic_error("target control preview returned an invalid decision");
@@ -627,6 +652,7 @@ template <class Instance>
         request_admission_check();
         progressed = true;
     }
+    if (progressed && idle_gpu_) warm_window_.executed();
     return progressed;
 }
 

@@ -311,6 +311,7 @@ void EngineCore<Instance>::publish_runtime_stats() {
     snapshot.context_pools     = physical.pools;
     snapshot.context_resources = physical.resources;
     snapshot.prefix_cache      = resources_.statistics();
+    resources_.observe_catalog(*instance_.session, snapshot);
     snapshot.context_metadata  = physical.metadata;
     snapshot.state_objects     = physical.state_objects;
     snapshot.history_objects   = physical.history_objects;

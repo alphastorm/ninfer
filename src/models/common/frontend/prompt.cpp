@@ -5,16 +5,26 @@
 
 namespace ninfer::models::frontend {
 namespace {
-void validate_session_key(const std::optional<std::string>& key) {
+void validate_key(const std::optional<std::string>& key, const char* field) {
     if (key && (key->empty() || key->size() > kPreparedSessionKeyCapacity))
-        throw std::invalid_argument("context cache session_key must contain 1 to 256 bytes");
+        throw std::invalid_argument(std::string("context cache ") + field + " must contain 1 to 256 bytes");
+}
+void prepare_key(std::optional<PreparedSessionKey>& out, const std::optional<std::string>& key,
+                 const char* field) {
+    if (!key) return;
+    validate_key(key, field);
+    auto& result = out.emplace();
+    result.size = static_cast<std::uint16_t>(key->size());
+    std::copy(key->begin(), key->end(), result.bytes.begin());
 }
 } // namespace
 
 void validate_context_cache_hints(const ContextCacheHints& hints, std::size_t message_count) {
     if (hints.markers.size() > kMaximumExplicitPromptCacheMarkers)
         throw std::invalid_argument("PromptInput supports at most four explicit cache markers");
-    validate_session_key(hints.session_key);
+    validate_key(hints.session_key, "session_key");
+    validate_key(hints.reuse_scope, "reuse_scope");
+    validate_key(hints.shared_reuse_scope, "shared_reuse_scope");
     for (const auto marker : hints.markers) {
         if (marker.kind != PromptCacheMarkerKind::SharedStablePrefix &&
             marker.kind != PromptCacheMarkerKind::PrivateLongAnchor)
@@ -69,13 +79,9 @@ prepare_context_cache(const ContextCacheHints& hints,
     PreparedContextCache result;
     result.automatic_checkpoints = hints.allow_engine_automatic_shared_prefixes;
     result.update_session_index  = hints.update_session_index;
-    if (hints.session_key) {
-        validate_session_key(hints.session_key);
-        PreparedSessionKey key;
-        key.size = static_cast<std::uint16_t>(hints.session_key->size());
-        std::copy(hints.session_key->begin(), hints.session_key->end(), key.bytes.begin());
-        result.session_key = key;
-    }
+    prepare_key(result.session_key, hints.session_key, "session_key");
+    prepare_key(result.reuse_scope, hints.reuse_scope, "reuse_scope");
+    prepare_key(result.shared_reuse_scope, hints.shared_reuse_scope, "shared_reuse_scope");
     const auto add = [&](PromptCacheMarkerKind kind, SharedCandidateEvidence evidence,
                          std::uint32_t frontier, std::uint32_t order) {
         if (!frontier) return;

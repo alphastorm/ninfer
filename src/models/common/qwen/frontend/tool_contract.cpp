@@ -66,10 +66,14 @@ void prepare_strict_parameters(Contract::Tool& tool) {
 } // namespace
 
 std::shared_ptr<const ToolCallOutputContract>
-build_tool_call_output_contract(std::span<const std::string> tool_jsons) {
-    if (tool_jsons.empty()) return {};
+build_tool_call_output_contract(std::span<const std::string> tool_jsons,
+                                std::span<const ninfer::ChatMessage> history) {
+    if (tool_jsons.empty() && std::ranges::none_of(history, [](const auto& m) {
+            return !m.tool_calls.empty();
+        })) return {};
     auto result = std::make_shared<Contract>();
-    for (auto& declaration : models::frontend::parse_tool_declarations(tool_jsons)) {
+    result->declaration_count = tool_jsons.size();
+    for (auto& declaration : models::frontend::parse_tool_declarations(tool_jsons, true)) {
         Contract::Tool tool{std::move(declaration), {}};
         const auto schema = Json::parse(tool.schema_json);
         // Encoding is selected before generation, never guessed from a value prefix.
@@ -78,27 +82,58 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons) {
             for (const auto& [name, property] : schema["properties"].items()) {
                 Contract::Parameter parameter;
                 parameter.name = name;
-                if (text::read_schema_types(property, schema, parameter.types)) {
+                if (text::read_explicit_schema_types(property, parameter.types)) {
                     parameter.policy = NormalizationPolicy::DeclaredTypes;
                     // The established non-strict normalization of a string union is raw text.
                     parameter.encoding = parameter.types.bits & type_bit(SchemaType::String)
                                              ? Contract::Encoding::RawString
                                              : Contract::Encoding::JsonValue;
+                } else if (text::read_schema_types(property, schema, parameter.types) &&
+                           (parameter.types.bits & type_bit(SchemaType::String))) {
+                    // Keep upstream's string codec for local references and enums, without
+                    // promoting an inferred type to a declaration that can reject a call.
+                    parameter.encoding = Contract::Encoding::RawString;
                 }
                 tool.parameters.push_back(std::move(parameter));
             }
         }
         result->tools.push_back(std::move(tool));
     }
+    for (const auto& message : history) {
+        for (const auto& call : message.tool_calls) {
+            auto it = std::ranges::find(result->tools, call.name, &Contract::Tool::name);
+            if (it == result->tools.end()) {
+                auto& historical = result->tools.emplace_back();
+                historical.name = call.name;
+                historical.kind = call.kind;
+            } else if (it->kind != call.kind) {
+                it->unambiguous = false;
+            }
+        }
+    }
     return result;
 }
 
 std::shared_ptr<const ToolCallOutputContract>
 select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& declarations,
-                          const ToolChoice& choice) {
+                          const ToolChoice& choice, bool require_grammar) {
     const auto tools = declarations ? std::span<const Contract::Tool>(declarations->tools)
                                     : std::span<const Contract::Tool>{};
-    auto selection   = models::frontend::select_tools(tools, choice);
+    const auto declared = tools.first(declarations ? declarations->declaration_count : 0);
+    if (!require_grammar && declarations && choice.mode == ToolChoiceMode::Auto && !choice.allowed_names &&
+        choice.parallel && (declared.empty() ||
+            (choice.constraints == ToolConstraintMode::Automatic &&
+             std::ranges::none_of(declared, &Contract::Tool::strict)))) return declarations;
+    auto selection = models::frontend::select_tools(declared, choice);
+    selection.constrained |= require_grammar;
+    if (choice.allowed_names)
+        for (auto i : selection.indices)
+            if (!tools[i].unambiguous) fail("tool choice refers to an ambiguous tool: " + tools[i].name);
+    std::erase_if(selection.indices, [&](auto i) { return !tools[i].unambiguous; });
+    if (selection.indices.empty() && !tools.empty()) {
+        if (selection.required) fail("required tool choice has no callable tools");
+        selection.constrained = true;
+    }
     if (!selection.constrained && declarations && selection.indices.size() == tools.size())
         return declarations;
     if (tools.empty()) return {};
@@ -108,6 +143,7 @@ select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& d
     selected->constrained = selection.constrained;
     selected->tools.reserve(selection.indices.size());
     for (auto i : selection.indices) selected->tools.push_back(tools[i]);
+    selected->declaration_count = selected->tools.size();
     if (selected->constrained) {
         for (auto& tool : selected->tools) {
             if (!tool.strict) continue;

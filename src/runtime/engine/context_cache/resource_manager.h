@@ -109,6 +109,18 @@ public:
         bool session_hint               = false;
         std::uint64_t publication_order = 0;
         std::uint64_t ordinal           = 0;
+
+        [[nodiscard]] PrefixReusePath reuse_path() const {
+            if (!source.reused_tokens) return PrefixReusePath::Root;
+            if (!source_role) return PrefixReusePath::Checkpoint;
+            switch (*source_role) {
+            case CheckpointRole::Continuation: return PrefixReusePath::PrivateEndpoint;
+            case CheckpointRole::InputReplay: return PrefixReusePath::PrivateInputReplay;
+            case CheckpointRole::LongAnchor: return PrefixReusePath::PrivateLongAnchor;
+            case CheckpointRole::SharedPrefix: return PrefixReusePath::SharedStablePrefix;
+            }
+            throw std::logic_error("unknown checkpoint role");
+        }
     };
 
     explicit ResourceManager(bool enabled, ContextMachineCostModel costs)
@@ -123,6 +135,22 @@ public:
         return index_.statistics();
     }
 
+    void observe_catalog(const Session& session, RuntimeStats& stats) const {
+        if (!references_dirty_ && pruned_revision_ == session.checkpoint_catalog_revision()) {
+            stats.private_catalog_occupied = owners_.size();
+            stats.shared_catalog_occupied  = shared_.size();
+            return;
+        }
+        stats.private_catalog_occupied = std::ranges::count_if(owners_, [&](const auto& owner) {
+            return owner.active || std::ranges::any_of(owner.points, [&](const auto& point) {
+                return session.valid_checkpoint(point.handle);
+            });
+        });
+        stats.shared_catalog_occupied = std::ranges::count_if(shared_, [&](const auto& e) {
+            return session.valid_checkpoint(e.handle);
+        });
+    }
+
     [[nodiscard]] std::vector<SourceChoice>
     candidates(Session& session, const Base& base, std::uint32_t maximum_frontier = UINT32_MAX,
                std::optional<OwnerToken> own_resume = std::nullopt, std::uint64_t request = 0,
@@ -130,17 +158,19 @@ public:
         prune(session);
         std::vector<SourceChoice> result;
         if (enabled_) {
-            for (const auto handle : index_.matches(session, base)) {
+            for (const auto handle : visible_matches(session, base)) {
                 if (session.checkpoint_metadata(handle).frontier > maximum_frontier) { continue; }
                 const auto found = references_.find(handle);
                 if (found == references_.end()) continue;
                 for (const auto token : found->second.owners) {
                     const auto& owner  = *find_owner(token);
                     const auto& advice = base.context_cache();
+                    if (!owner.visible(advice)) continue;
                     const bool take =
                         own_resume
                             ? *own_resume == owner.token
                             : !owner.active && owner.publication_order <= publication_order &&
+                                  (!owner.reuse_scope || advice.update_session_index) &&
                                   (!owner.session || (advice.update_session_index &&
                                                       advice.session_key == owner.session));
                     result.push_back(
@@ -152,11 +182,14 @@ public:
                          .publication_order = owner.publication_order,
                          .ordinal           = owner.token});
                 }
-                for (const auto ordinal : found->second.shared)
+                for (const auto ordinal : found->second.shared) {
+                    if (find_shared(ordinal)->scope != base.context_cache().shared_reuse_scope)
+                        continue;
                     result.push_back({.source       = Source{.checkpoint = handle},
                                       .shared_entry = ordinal,
                                       .resume_owner = own_resume,
                                       .ordinal      = ordinal});
+                }
             }
         }
         if (own_resume) {
@@ -281,6 +314,9 @@ public:
         const auto selected = choice.source.checkpoint;
         if (selected && !session.valid_checkpoint(*selected)) { return false; }
         auto* owner = find_owner(choice.owner);
+        if (owner && !owner->visible(base.context_cache())) return false;
+        if (const auto* shared = find_shared(choice.shared_entry);
+            shared && shared->scope != base.context_cache().shared_reuse_scope) return false;
         if (choice.take_over && (!owner || owner->publication_order != choice.publication_order ||
                                  (owner->active && choice.resume_owner != choice.owner))) {
             choice.take_over = false;
@@ -419,7 +455,9 @@ public:
         std::uint32_t proven_frontier = 0;
         if (choice.resume_owner) {
             token = *choice.resume_owner;
-            if (!find_owner(token)) { throw std::logic_error("resume lost continuation owner"); }
+            const auto* owner = find_owner(token);
+            if (!owner || !owner->visible(base.context_cache()))
+                throw std::logic_error("resume lost its scoped continuation owner");
         } else {
             if (!resuming && choice.source.reused_tokens) {
                 const auto used_at = request_epoch_;
@@ -446,7 +484,9 @@ public:
                 owners_.push_back({.token           = token,
                                    .priority        = priority,
                                    .proven_frontier = proven_frontier,
-                                   .retained_at     = ++retention_clock_});
+                                   .retained_at     = ++retention_clock_,
+                                   .reuse_scope     = base.context_cache().reuse_scope,
+                                   .shared_scope    = base.context_cache().shared_reuse_scope});
                 owner_lookup_.emplace(token, std::prev(owners_.end()));
             }
         }
@@ -469,9 +509,17 @@ public:
             release_unreferenced(session, handle);
             return;
         }
+        // Re-publication of the identical handle is idempotent, even after its original
+        // private publisher has retired. Never extend its visibility to a second principal.
+        if (summary.role == CheckpointRole::SharedPrefix) {
+            const auto refs = references_.find(handle);
+            if (refs != references_.end() && !refs->second.shared.empty()) return;
+        }
+        auto* owner = find_owner(token);
+        if (!owner) throw std::logic_error("checkpoint publication lost continuation owner");
         if (summary.role == CheckpointRole::SharedPrefix) {
             for (auto& entry : shared_) {
-                if (entry.handle == handle) return;
+                if (entry.scope != owner->shared_scope) continue;
                 const auto prior = session.checkpoint_metadata(entry.handle);
                 if (prior.placement != summary.placement || prior.frontier != summary.frontier ||
                     session.checkpoint_prefix(entry.handle) != session.checkpoint_prefix(handle))
@@ -496,15 +544,12 @@ public:
                                .ordinal     = ++ordinal_,
                                .priority    = demand_priority(session.checkpoint_key(handle)),
                                .retained_at = ++retention_clock_,
-                               .evidence    = summary.evidence});
+                               .evidence    = summary.evidence,
+                               .scope       = owner->shared_scope});
             shared_lookup_.emplace(shared_.back().ordinal, std::prev(shared_.end()));
             add_reference(handle, &References::shared, shared_.back().ordinal);
             index_.insert(session, handle, summary.role);
         } else {
-            auto* owner = find_owner(token);
-            if (!owner) {
-                throw std::logic_error("checkpoint publication lost continuation owner");
-            }
             const auto observed = demand_priority(session.checkpoint_key(handle));
             if (summary.role == CheckpointRole::InputReplay && observed.reused() &&
                 (!owner->priority.reused() || observed.last_demand > owner->priority.last_demand)) {
@@ -548,7 +593,8 @@ public:
                              const CaptureCostQuote* candidate = nullptr) {
         prune(session);
         for (auto& entry : shared_) {
-            if (session.checkpoint_metadata(entry.handle).placement == placement &&
+            if (entry.scope == base.context_cache().shared_reuse_scope &&
+                session.checkpoint_metadata(entry.handle).placement == placement &&
                 session.checkpoint_metadata(entry.handle).frontier == frontier &&
                 session.checkpoint_recovery_frontier(entry.handle, base, frontier) == frontier) {
                 if (candidate && capture_improves(session, entry.handle, *candidate)) continue;
@@ -566,7 +612,7 @@ public:
         prune(session);
         std::optional<Handle> best;
         std::uint64_t cost = UINT64_MAX;
-        for (const auto handle : index_.matches(session, base)) {
+        for (const auto handle : visible_matches(session, base)) {
             const auto metadata = session.checkpoint_metadata(handle);
             if (metadata.frontier != frontier || metadata.placement != placement) continue;
             if (session.checkpoint_recovery_frontier(handle, base, frontier) != frontier) continue;
@@ -591,12 +637,13 @@ public:
         const auto& advice       = base.context_cache();
         if (advice.update_session_index && advice.session_key) {
             const auto newer = std::any_of(owners_.begin(), owners_.end(), [&](const auto& other) {
-                return other.token != token && other.session == advice.session_key &&
-                       other.publication_order > publication_order;
+                return other.token != token && other.visible(advice) &&
+                       other.session == advice.session_key && other.publication_order > publication_order;
             });
             if (!newer) {
                 for (auto& other : owners_) {
-                    if (other.session == advice.session_key) { other.session.reset(); }
+                    if (other.visible(advice) && other.session == advice.session_key)
+                        other.session.reset();
                 }
                 owner->session = advice.session_key;
             }
@@ -1358,7 +1405,12 @@ private:
         std::uint64_t publication_order = 0;
         bool active                     = false;
         std::optional<SessionKey> session;
+        std::optional<SessionKey> reuse_scope, shared_scope;
         std::vector<Point> points;
+
+        bool visible(const auto& advice) const {
+            return reuse_scope == advice.reuse_scope && shared_scope == advice.shared_reuse_scope;
+        }
     };
 
     struct Shared {
@@ -1367,7 +1419,20 @@ private:
         CacheRetentionPriority priority;
         std::uint64_t retained_at;
         SharedCandidateEvidence evidence = SharedCandidateEvidence::None;
+        std::optional<SessionKey> scope;
     };
+
+    std::vector<Handle> visible_matches(const Session& session, const Base& base) const {
+        const auto& advice = base.context_cache();
+        return index_.matches(session, base, [&](Handle handle) {
+            const auto& refs = references_.at(handle);
+            return std::ranges::any_of(refs.owners, [&](auto id) {
+                       return find_owner(id)->visible(advice);
+                   }) || std::ranges::any_of(refs.shared, [&](auto id) {
+                       return shared_lookup_.at(id)->scope == advice.shared_reuse_scope;
+                   });
+        });
+    }
 
     static bool contains(std::span<const Handle> handles, Handle handle) {
         return std::find(handles.begin(), handles.end(), handle) != handles.end();

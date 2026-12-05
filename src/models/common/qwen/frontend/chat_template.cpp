@@ -41,19 +41,17 @@ struct ContentSource {
     std::uint32_t reasoning_tag = 0;
 };
 
-Json tool_arguments(const ToolCall& call, std::size_t message, std::size_t index,
-                    ChatProtocol protocol) {
-    if (protocol == ChatProtocol::Legacy)
-        return models::frontend::parse_tool_history_arguments(call.arguments_json, call.name,
-                                                              message, index);
-    const auto argument_bytes = text::unicode_internal::trim_utf8(
-        call.arguments_json, true, true, text::unicode_internal::is_python_whitespace,
-        "tool call arguments");
-    const auto arguments =
-        std::string_view(call.arguments_json)
-            .substr(argument_bytes.begin, argument_bytes.end - argument_bytes.begin);
-    return models::frontend::parse_tool_history_arguments(arguments, call.name, message, index,
-                                                          /*allow_ordered_pairs=*/true);
+Json tool_arguments(const ToolCall& call) {
+    if (call.kind == ToolKind::Function) {
+        if (call.arguments_json.empty()) return Json::object();
+        try {
+            auto object = Json::parse(call.arguments_json, nullptr, false);
+            if (object.is_object()) return object;
+        } catch (const Json::out_of_range&) {
+            // Well-formed numbers outside the supported domain also need lossless replay.
+        }
+    }
+    return Json{{"input", call.arguments_json}};
 }
 
 std::string_view qwen4_effort(std::string_view effort) {
@@ -340,9 +338,8 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         }
         if (!message.tool_calls.empty()) {
             value["tool_calls"] = Json::array();
-            for (std::size_t j = 0; j < message.tool_calls.size(); ++j) {
-                const auto& call = message.tool_calls[j];
-                auto arguments   = tool_arguments(call, i, j, protocol_);
+            for (const auto& call : message.tool_calls) {
+                auto arguments = tool_arguments(call);
                 Json entry{
                     {"type", "function"},
                     {"function", {{"name", call.name}, {"arguments", std::move(arguments)}}}};
@@ -357,7 +354,9 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     if (!options.tool_jsons.empty()) {
         context["tools"] = Json::array();
         for (std::size_t i = 0; i < options.tool_jsons.size(); ++i) {
-            context["tools"].push_back(Json::parse(options.tool_jsons[i]));
+            auto declaration = Json::parse(options.tool_jsons[i]);
+            declaration.erase("x-ninfer-tool-kind");
+            context["tools"].push_back(std::move(declaration));
             tool_tags.push_back(tag("/tools/" + std::to_string(i)));
         }
     }

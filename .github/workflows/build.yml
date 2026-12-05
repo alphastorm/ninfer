@@ -1,0 +1,67 @@
+name: Build and host contracts
+
+on:
+  push:
+    branches: ['rebase/**']
+  pull_request:
+    branches: [main, 'rebase/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux CUDA 13.1 / host tests / sm_120a
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CUDA_PATH: /usr/local/cuda-13.1
+      CUDA_VISIBLE_DEVICES: ''
+      CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 2G
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install CUDA toolkit from NVIDIA apt repository
+        run: |
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/cuda-keyring.deb" \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends cuda-toolkit-13-1 \
+            cmake ninja-build ccache pkg-config libhwloc-dev liburing-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libjpeg-dev libcurl4-openssl-dev \
+            python3-jinja2 python3-jsonschema
+          echo "$CUDA_PATH/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-rtx5090-${{ runner.os }}-cuda13.1-${{ github.sha }}
+          restore-keys: ccache-rtx5090-${{ runner.os }}-cuda13.1-
+      - name: Configure RTX 5090 with ccache
+        run: |
+          cmake --preset rtx5090-dev -B build/ci \
+            -DCMAKE_CUDA_COMPILER="$CUDA_PATH/bin/nvcc" -DPython3_EXECUTABLE=/usr/bin/python3 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DNINFER_BUILD_BENCHMARKS=OFF \
+            -DNINFER_BUILD_PROFILE=ci-rtx5090
+      - name: Build and run GPU-free CTest contracts
+        run: |
+          cmake --build build/ci --parallel 2 --target ninfer_host_tests
+          ctest --test-dir build/ci --output-on-failure --no-tests=error -L '^host-bounded$'
+      - name: Compile bounded Qwen4 NVFP4 MoE, FP8 mix and QSA objects
+        run: |
+          cmake --build build/ci --parallel 2 --target \
+            src/ops/CMakeFiles/ninfer_ops_non_rdc.dir/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_i512_e256_k8.cu.o \
+            src/ops/CMakeFiles/ninfer_ops.dir/gated_residual/mix/fp8/rtx5090/shapes/h2048.cu.o \
+            src/ops/CMakeFiles/ninfer_ops.dir/softmax_attention/qsa/indexer/rtx5090/launch.cu.o
+      - name: Cache statistics
+        if: always()
+        run: ccache --show-stats

@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,6 +19,12 @@ class Grammar;
 namespace ninfer::text {
 
 [[nodiscard]] RequestErrorKind constraint_error_kind(OutputConstraintKind kind);
+
+// A sampled token disagrees with this request's grammar, not with shared execution state.
+class GrammarMatcherRejection final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 // Shared raw token bytes and lazily built byte indexes. A session may outlive its compiler.
 class GrammarVocabulary {

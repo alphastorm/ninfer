@@ -16,7 +16,7 @@ public:
         if (event.index != calls_.size() ||
             (!calls_.empty() && calls_.back().status == ToolCallStatus::InProgress))
             throw std::logic_error("invalid tool start order");
-        calls_.push_back({event.name, {}, ToolCallStatus::InProgress});
+        calls_.push_back({event.name, {}, ToolCallStatus::InProgress, event.kind});
     }
 
     void append(const ToolArgumentsDelta& event) {
