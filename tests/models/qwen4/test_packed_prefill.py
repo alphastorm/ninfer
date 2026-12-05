@@ -29,12 +29,12 @@ def text_resources():
         model=dict(type="BPE", vocab=alphabet, merges=[]),
         pre_tokenizer=dict(type="Sequence", pretokenizers=[split, byte_level]),
         decoder=byte_level,
-        added_tokens=[dict(id=256, content="<eos>", single_word=False, lstrip=False,
+        added_tokens=[dict(id=256, content="<|endoftext|>", single_word=False, lstrip=False,
                            rstrip=False, normalized=False, special=True)],
     )
     return {
         "tokenizer.json": json.dumps(tokenizer).encode(),
-        "tokenizer_config.json": b"{}",
+        "tokenizer_config.json": b'{"add_bos_token":false,"add_prefix_space":false,"pad_token":"<|endoftext|>"}',
         "generation_config.json": b'{"eos_token_id": 256}',
         "chat_template.jinja": b"{{ messages }}",
     }
