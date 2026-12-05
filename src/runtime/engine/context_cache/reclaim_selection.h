@@ -121,6 +121,7 @@ public:
                 if (index_.contains(h)) groups_[component(h)].private_proof = true;
         }
         candidates_.reserve(releases.size());
+        const bool allow_named = evaluation.external_proof || policy.can_prove_named();
         for (const auto& release : releases) {
             Candidate candidate;
             candidate.allowed =
@@ -129,6 +130,14 @@ public:
                     return Policy::contains(excluded, h) ||
                            Policy::contains(cursor.protected_points, h);
                 });
+            if (candidate.allowed && !allow_named && policy.touches_named(release.sources)) {
+                candidate.allowed = false;
+                if (!evaluation.protected_named) {
+                    auto probe = measured_.probe(release.sources);
+                    const auto& contribution = measured_.released();
+                    evaluation.protected_named = contribution.total_bytes() || contribution.metadata_objects;
+                }
+            }
             if (candidate.allowed) {
                 candidate.replaces_input =
                     cursor.admission && cursor.admission->replacement &&

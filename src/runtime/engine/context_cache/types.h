@@ -19,7 +19,7 @@ struct CacheRetentionPriority {
     }
 };
 
-enum class ReclaimProgress : std::uint8_t { Blocked, Changed, Transferring, Deferred, Retry };
+enum class ReclaimProgress : std::uint8_t { Blocked, Protected, Changed, Transferring, Deferred, Retry };
 
 enum class ReclaimPurpose : std::uint8_t { Execution, FreshAdmission, OptionalWrite };
 

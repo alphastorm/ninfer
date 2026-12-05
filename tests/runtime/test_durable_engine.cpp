@@ -316,14 +316,15 @@ void destructive_plans() {
     f.cache.resolve_candidate(gate->digest, "endpoint", true);
     require(!f.cache.erase(f.program, host) && f.program.valid_checkpoint(host),
             "direct removal bypassed named victim proof");
-    require(f.cache.reclaim(f.program, f.program.pressure(1)) == ReclaimProgress::Deferred &&
-            f.program.released.empty() && f.program.demoted.empty(),
+    require(f.cache.reclaim(f.program, f.program.pressure(1)) == ReclaimProgress::Protected &&
+            !f.cache.waiting_for_checkpoint && f.program.released.empty() && f.program.demoted.empty(),
             "Host victim of a Device demotion vanished before proof");
     Fixture isolated(0);
     auto h = isolated.program.add({3}, {}, Role::Continuation);
     isolated.cache.finished_candidate(isolated.publish(h), gate, "pending");
-    require(isolated.cache.reclaim(isolated.program, isolated.program.pressure(1)) == ReclaimProgress::Deferred &&
-            isolated.program.valid_checkpoint(h), "isolated release consumed a publication waiter");
+    require(isolated.cache.reclaim(isolated.program, isolated.program.pressure(1)) == ReclaimProgress::Protected &&
+            !isolated.cache.waiting_for_checkpoint && isolated.program.valid_checkpoint(h),
+            "isolated release consumed a publication waiter or waited for a missing verifier");
 
     enum class Plan { DeviceCapture, HostCapture, Pause };
     for (auto plan_type : {Plan::DeviceCapture, Plan::HostCapture, Plan::Pause}) {
@@ -331,19 +332,19 @@ void destructive_plans() {
         auto pin = capture.program.add({19}, {capture.program.host_block(16)}, Role::Continuation);
         auto token = capture.publish(pin);
         auto name = std::make_shared<CheckpointGate>(std::string(64, 'e'));
-        capture.cache.finished_candidate(token, name, "pending");
         auto cursor = capture.cache.begin_reclaim(capture.program);
         auto need = capture.program.pressure(1);
         auto group = plan_type == Plan::DeviceCapture ? capture.cache.capture_victims(capture.program, need, cursor) :
             plan_type == Plan::HostCapture ? capture.cache.host_victims(capture.program, 16, {}, {}, {}, {}, &cursor) :
                              capture.cache.pause_victims(capture.program, need.demand, cursor);
-        require(group && *group == std::vector{pin}, "fixture did not select the named physical closure");
+        require(group && *group == std::vector{pin}, "fixture did not select the physical closure");
+        capture.cache.finished_candidate(token, name, "pending");
         auto prepare_native = [&] {
             return capture.cache.try_destructive(*group, [&] {
                 return capture.program.release_checkpoint(pin);
             });
         };
-        require(!prepare_native() && capture.program.valid_checkpoint(pin),
+        require(prepare_native() == false && !capture.cache.waiting_for_checkpoint && capture.program.valid_checkpoint(pin),
                 "capture or pause consumed its named victim before HTTP settlement");
         capture.cache.resolve_candidate(name->digest, "pending", false);
         require(prepare_native() == true && !capture.program.valid_checkpoint(pin),
@@ -501,14 +502,14 @@ void rejected_proof_releases_quota_before_retry() {
     pressure.oracle(store);
     CheckpointPressure::Selection selecting(&pressure, 1, CheckpointPressure::Purpose::Execution);
     const std::vector<CheckpointVictim> names{{"a","one"}, {"b","two"}};
-    require(!pressure.permit(names).granted && ready.try_acquire_for(2s), "initial generation not verified");
+    require(!pressure.permit(names) && ready.try_acquire_for(2s), "initial generation not verified");
     store->generation->current = false; // invalidate the second guard on an already Ready plan
-    require(!pressure.permit(names).granted && store->retried.try_acquire_for(2s) && store->replaced,
+    require(!pressure.permit(names) && store->retried.try_acquire_for(2s) && store->replaced,
             "quota retry ran with readers from the rejected plan");
     pressure.notified();
     for (;;) {
         auto permission = pressure.permit(names);
-        if (permission.granted) {
+        if (permission) {
             require(permission.guards.size() == 2, "replacement authorized unguarded release");
             break;
         }
@@ -659,22 +660,22 @@ void guarded_pressure() {
     pressure.oracle(oracle);
     CheckpointPressure::Selection selecting(&pressure, 1, CheckpointPressure::Purpose::Execution);
     const std::vector<CheckpointVictim> plan{{"b","two"}, {"a","one"}};
-    require(!pressure.permit(plan).granted && handler->called.try_acquire_for(2s), "no pressure consultation");
-    require(!pressure.permit(plan).granted && !oracle->evidence->held, "partial settlement admitted plan");
+    require(!pressure.permit(plan) && handler->called.try_acquire_for(2s), "no pressure consultation");
+    require(!pressure.permit(plan) && !oracle->evidence->held, "partial settlement admitted plan");
     handler->pending = false;
     pressure.handler(handler);
-    require(!pressure.permit(plan).granted && handler->called.try_acquire_for(2s),
+    require(!pressure.permit(plan) && handler->called.try_acquire_for(2s),
             "no consultation after pressure provider change");
     require(wake.try_acquire_for(2s), "no wake after settlement");
     // Both proofs have passed byte validation; replace B before trying the guards.
     oracle->evidence->current = false;
     oracle->evidence->valid = false;
-    require(!pressure.permit(plan).granted && !oracle->evidence->held,
+    require(!pressure.permit(plan) && !oracle->evidence->held,
             "stale second proof admitted the plan or leaked the first guard");
     require(handler->invalidated.try_acquire_for(2s), "stale proof was reused without validation");
     require(handler->invalid == 1, "obsolete proof was not invalidated");
     const int calls = handler->calls;
-    for (int i = 0; i < 20; ++i) require(!pressure.permit(plan).granted, "invalid proof was consumed");
+    for (int i = 0; i < 20; ++i) require(!pressure.permit(plan), "invalid proof was consumed");
     require(handler->calls == calls, "failed validation triggered another store consultation");
     while (wake.try_acquire()) {}
     oracle->evidence->current = true;
@@ -685,7 +686,7 @@ void guarded_pressure() {
     oracle->evidence->order.clear();
     {
         auto permission = pressure.permit(plan);
-        require(permission.granted && oracle->evidence->held == 2 &&
+        require(permission && oracle->evidence->held == 2 &&
                 oracle->evidence->order == std::vector<std::string>{"a","b"},
                 "guards not held in digest order for the destructive turn");
     }
@@ -708,10 +709,18 @@ void guarded_pressure() {
             "verified whole-plan release reconsulted peers or leaked current-generation guards");
     pressure.oracle({});
     handler->settled_loss = true;
-    require(!pressure.permit(plan).granted && wake.try_acquire_for(2s) && pressure.permit(plan).granted,
+    require(!pressure.permit(plan) && wake.try_acquire_for(2s) && pressure.permit(plan),
             "acknowledged K7 loss stranded the pressure plan");
     std::vector<std::unique_ptr<ReclaimableSessionProof>> proofs;
     require(!pressure.prove(plan, {}, proofs), "terminal pressure loss authorized unrelated export reclaim");
+    pressure.handler({});
+    require(pressure.permit(plan).access == CheckpointAccess::Protected,
+            "a detached verifier deferred a protected plan");
+    oracle->evidence->valid = false;
+    pressure.oracle(oracle);
+    require(pressure.permit(plan).access == CheckpointAccess::Pending && wake.try_acquire_for(2s) &&
+            pressure.permit(plan).access == CheckpointAccess::Protected,
+            "an unsuccessful oracle-only consultation deferred without a save producer");
 }
 } // namespace
 

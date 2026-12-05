@@ -400,7 +400,11 @@ private:
     std::unique_ptr<CheckpointPressure> checkpoint_pressure_;
     std::once_flag pressure_init_;
     std::atomic<CheckpointPressure*> pressure_view_{nullptr};
-    bool pause_deferred_ = false;
+    ReclaimProgress pause_block_ = ReclaimProgress::Blocked;
+    static std::exception_ptr protected_capacity_error() {
+        return std::make_exception_ptr(RequestError(RequestErrorKind::Overloaded,
+            "required context capacity is held by protected checkpoints"));
+    }
     struct MeasurementRequest {
         MeasurementCommand command{};
         std::promise<EngineSnapshot> completion;
@@ -649,6 +653,7 @@ private:
         std::vector<typename ResourceManagement::SourceChoice> sources;
         std::size_t current = 0;
         std::optional<typename ResourceManagement::ReclaimCursor> reclaim;
+        bool protected_capacity = false;
     };
 
     struct ExecutionDecision {

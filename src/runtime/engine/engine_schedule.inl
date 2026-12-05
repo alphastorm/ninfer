@@ -412,12 +412,13 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
                                     std::max<std::uint32_t>(1, active_lanes))
                : resources_.reclaim(*instance_.session, assessment, excluded,
                                     std::max<std::uint32_t>(1, active_lanes));
-    if (progress != ReclaimProgress::Blocked) {
+    if (progress != ReclaimProgress::Blocked && progress != ReclaimProgress::Protected) {
         if (progress == ReclaimProgress::Changed) { request_admission_check(); }
         return progress;
     }
     if (cursor && cursor->rights.purpose != ReclaimPurpose::Execution)
-        return ReclaimProgress::Blocked;
+        return progress;
+    auto blocked = progress;
     std::vector<Checkpoint> paused_sources;
     for (auto it = paused_.rbegin(); it != paused_.rend(); ++it) {
         const auto& request = **it;
@@ -437,7 +438,11 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
             continue;
         }
         auto permission = resources_.permit(release.sources);
-        if (!permission.granted) return ReclaimProgress::Deferred;
+        if (!permission) {
+            if (permission.access == CheckpointAccess::Pending) return ReclaimProgress::Deferred;
+            blocked = ReclaimProgress::Protected;
+            continue;
+        }
         bool changed = false;
         for (const auto handle : release.sources) {
             const auto owner =
@@ -459,11 +464,11 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
             return ReclaimProgress::Changed;
         }
     }
-    pause_deferred_ = false;
+    pause_block_ = blocked;
     if (allow_pause && pause_reclaim_victim(assessment, cursor))
         return instance_.session->has_context_operation() ? ReclaimProgress::Transferring
                                                           : ReclaimProgress::Changed;
-    return pause_deferred_ ? ReclaimProgress::Deferred : ReclaimProgress::Blocked;
+    return pause_block_;
 }
 
 template <class Instance>
@@ -479,7 +484,7 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
                                           const ContextAssessment* pressure,
                                           typename ResourceManagement::ReclaimCursor* parent) {
     if (instance_.session->has_context_operation()) { return false; }
-    if (checkpoint_boundary()) { pause_deferred_ = true; return false; }
+    if (checkpoint_boundary()) { pause_block_ = ReclaimProgress::Deferred; return false; }
     auto request = slots_[lane];
     if (!request || !request->sequence || instance_.session->execution_pending(*request->sequence))
         return false;
@@ -533,9 +538,14 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
                         if ((*it)->id > request->id && (*it)->suspended &&
                             (*it)->suspended->has_snapshot())
                             later.push_back(*(*it)->suspended->snapshot_handle());
+                bool protected_named = false;
                 auto candidate = resources_.pause_victims(*instance_.session, option.demand,
-                                                          *reclaim, option.sources, later);
-                if (!candidate) continue;
+                                                          *reclaim, option.sources, later, &protected_named);
+                if (!candidate) {
+                    if (protected_named && pause_block_ != ReclaimProgress::Deferred)
+                        pause_block_ = ReclaimProgress::Protected;
+                    continue;
+                }
                 victims = std::move(*candidate);
             }
             auto quote =
@@ -562,7 +572,7 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
                 : (reclaim ? std::optional{resources_.quote_pause_action(
                                  *instance_.session, best->native_quote, option, victims, *reclaim)}
                            : std::nullopt);
-        const auto prepared = resources_.try_destructive(victims, [&] {
+        const auto prepare = [&] {
             if (!instance_.session->prepare_pause(*request->sequence, option.action, victims))
                 return false;
             for (auto handle : victims) {
@@ -576,9 +586,15 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
                 observe_scheduling(*owner, GenerationSchedulingTransition::SnapshotRevoked);
             }
             return true;
-        });
-        if (!prepared) { pause_deferred_ = true; return false; }
-        if (!*prepared) {
+        };
+        auto permission = resources_.permit(victims);
+        if (permission.access == CheckpointAccess::Pending) {
+            pause_block_ = ReclaimProgress::Deferred;
+            return false;
+        }
+        if (!permission && pause_block_ != ReclaimProgress::Deferred)
+            pause_block_ = ReclaimProgress::Protected;
+        if (!permission || !prepare()) {
             unavailable.push_back(option.action);
             // Native may discard unused preparation on a failed attempt. Reprice the
             // remaining alternatives against the current resources before choosing again.
@@ -735,8 +751,18 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
     if (!lane && restoring) {
         CheckpointPressure::Selection selecting(resources_.pressure, (*suspended)->id,
                                                 CheckpointPressure::Purpose::Admission);
-        const auto victims = scheduler_.preemption_candidates(slots_);
-        if (!victims.empty()) return pause_resident(victims.front());
+        pause_block_ = ReclaimProgress::Blocked;
+        for (const auto victim : scheduler_.preemption_candidates(slots_)) {
+            if (pause_resident(victim)) return true;
+            if (pause_block_ != ReclaimProgress::Protected) return false;
+        }
+        if (pause_block_ == ReclaimProgress::Protected && !execution_outstanding() &&
+            !wait_for_checkpoint_retirement()) {
+            auto request = *suspended;
+            paused_.erase(suspended);
+            complete_error(request, protected_capacity_error());
+            return true;
+        }
         return false;
     }
     if (admission_decision_ && (admission_decision_->restoring != restoring ||
@@ -887,6 +913,7 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                 }
                 if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry)
                     continue;
+                decision.protected_capacity |= reclaimed == ReclaimProgress::Protected;
                 // Another waiting reference may be the only obstacle to a Move.
                 // Grant its revocation only when the resulting complete bind succeeds.
                 {
@@ -912,7 +939,8 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                     // A checkpoint borrow can hide the only useful physical closure,
                     // even with no resident rows. Retirement starts a new admission scan.
                     if (reservation.capacity_possible &&
-                        (!resident_empty() || (!restoring && !paused_.empty()) ||
+                        ((!resident_empty() && !(restoring && reclaimed == ReclaimProgress::Protected)) ||
+                         (!restoring && !paused_.empty()) ||
                          wait_for_checkpoint_retirement())) {
                         if (!waiting_choice) { waiting_choice = choice; }
                         deferred = true;
@@ -972,10 +1000,20 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                                       restoring ? &*request->suspended : nullptr)) {
             retain_admission_source(request, *waiting_choice, restoring);
         }
+        const bool protected_capacity = decision.protected_capacity;
         admission_decision_.reset();
         if (deferred) {
             if (restoring) { return false; }
             continue;
+        }
+        if (protected_capacity) {
+            if (restoring) std::erase(paused_, request);
+            else {
+                std::lock_guard lock(queue_mutex_);
+                std::erase(pending_, request);
+            }
+            complete_error(request, protected_capacity_error());
+            return true;
         }
         if (admission_check_pending_.load(std::memory_order_acquire)) { return true; }
         if (resident_empty()) {
@@ -1110,14 +1148,21 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
             scheduler_.require_progress(request->id);
             return ResidentReservation::Unavailable;
         }
+        pause_block_ = reclaimed;
+        if (!request->recovery_pending) {
+            scheduler_.require_progress(request->id);
+            if (pause_resident(lane, PauseGoal::RelocateOnly, &result.assessment, &decision->reclaim) ||
+                pause_reclaim_victim(result.assessment, &decision->reclaim) ||
+                pause_block_ == ReclaimProgress::Deferred)
+                return ResidentReservation::Pending;
+        }
+        if (pause_block_ == ReclaimProgress::Protected) {
+            request->terminal_error = protected_capacity_error();
+            request->model_state = EngineRequestState::ModelFinished;
+            return ResidentReservation::Unavailable;
+        }
         if (request->recovery_pending)
             throw std::logic_error("protected recovery exceeded its Native reservation");
-        scheduler_.require_progress(request->id);
-        pause_deferred_ = false;
-        if (pause_resident(lane, PauseGoal::RelocateOnly, &result.assessment, &decision->reclaim) ||
-            pause_reclaim_victim(result.assessment, &decision->reclaim))
-            return ResidentReservation::Pending;
-        if (pause_deferred_) return ResidentReservation::Pending;
         throw std::logic_error("progress owner cannot obtain its legal unit");
     }
 }

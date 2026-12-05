@@ -79,7 +79,8 @@ public:
                            (owner.gate && !prove_named);
                 })) excluded.push_back(h);
         }
-        auto victims = host_victims(session, demand, {}, {}, excluded, {}, &cursor);
+        Evaluation eval{.cursor = &cursor, .external_proof = prove_named};
+        auto victims = host_victims(session, demand, {}, {}, excluded, {}, &cursor, {}, &eval);
         if (!victims || victims->empty()) return {};
         SpaceQuote quote{std::move(*victims)};
         quote.bytes = session.host_bytes_released(quote.handles);
@@ -102,24 +103,25 @@ public:
             for (auto id : refs->second.owners) {
                 const auto& o = *find_owner(id);
                 if (!o.gate) continue;
-                if (o.awaiting_store || !pressure) {
+                if (!can_prove_named()) return {CheckpointAccess::Protected};
+                if (o.awaiting_store) {
                     waiting_for_checkpoint = true;
-                    return {false};
+                    return {CheckpointAccess::Pending};
                 }
                 names.push_back({o.gate->digest, o.tag});
             }
         }
         auto permission = names.empty() ? CheckpointPermission{} : pressure->permit(std::move(names));
-        if (!permission.granted) waiting_for_checkpoint = true;
+        if (permission.access == CheckpointAccess::Pending) waiting_for_checkpoint = true;
         return permission;
     }
-    // Nullopt means the selected whole plan is waiting. False is a real Native refusal;
-    // it may select another option. Never translate one into the other.
+    // Only a live proof producer can defer. An unavailable plan, like a Native
+    // placement refusal, permits another alternative, never a partial retirement.
     template<class NativeAction>
     std::optional<bool> try_destructive(std::span<const Handle> victims, NativeAction action) const {
         auto permission = permit(victims);
-        if (!permission.granted) return std::nullopt;
-        return action();
+        if (permission.access == CheckpointAccess::Pending) return std::nullopt;
+        return permission && action();
     }
 
     void finished_candidate(OwnerToken token, std::shared_ptr<CheckpointGate> gate,
@@ -283,6 +285,8 @@ public:
     // directory/catalog mutation or scheduling yield so MetadataBudget bounds hold.
     struct Evaluation {
         const ReclaimCursor* cursor = nullptr;
+        bool external_proof = false; // checkpoint_space supplies its own off-worker guards
+        bool protected_named = false;
         std::optional<std::vector<Handle>> retained;
         std::optional<Recovery> recovery;
 
@@ -330,6 +334,7 @@ public:
 
         void reset(const ReclaimCursor* next_cursor = nullptr) noexcept {
             cursor = next_cursor;
+            protected_named = false;
             retained.reset();
             recovery.reset();
             host.reset();
@@ -1195,7 +1200,8 @@ public:
     [[nodiscard]] std::optional<std::vector<Handle>>
     pause_victims(Session& session, const ContextDemand& demand, const ReclaimCursor& cursor,
                   std::span<const Handle> excluded        = {},
-                  std::span<const Handle> later_snapshots = {}) const {
+                  std::span<const Handle> later_snapshots = {},
+                  bool* protected_named = nullptr) const {
         const auto assessment = session.assess(demand);
         if (assessment.feasible()) return std::vector<Handle>{};
         if (assessment.impossible() || assessment.waiting()) return {};
@@ -1216,7 +1222,10 @@ public:
                                                     excluded, later_snapshots);
         while (!session.assess(demand, selection.released()).feasible()) {
             const auto next = selection.best();
-            if (!next) return {};
+            if (!next) {
+                if (protected_named) *protected_named = evaluation.protected_named;
+                return {};
+            }
             selection.commit(*next);
         }
         return std::vector<Handle>(selection.handles().begin(), selection.handles().end());
@@ -1368,6 +1377,7 @@ public:
             for (const auto owner_id : found->second.owners) {
                 const auto* owner = find_owner(owner_id);
                 if (!owner) continue;
+                if (owner->gate && !can_prove_named()) return true;
                 const bool own_replacement = owner->token == admission.owner &&
                                              admission.replacement && h == *admission.replacement;
                 if (!own_replacement && owner->priority.at(request_epoch_).reused()) return true;
@@ -1598,7 +1608,7 @@ public:
 
     bool erase(Session& session, Handle handle, ReclaimRights rights = {}) {
         auto permission = permit({&handle, 1});
-        return permission.granted && erase_permitted(session, handle, rights);
+        return permission && erase_permitted(session, handle, rights);
     }
 
     // The caller holds permission for the entire selected closure, not just this handle.
@@ -1670,13 +1680,6 @@ public:
             }
         }
 
-        // Extra headroom alone must not request permission to retire a named checkpoint.
-        const auto touches_named = [&](std::span<const Handle> victims) {
-            return std::ranges::any_of(victims, [&](Handle h) {
-                return std::ranges::any_of(references_.at(h).owners,
-                                           [&](auto id) { return bool(find_owner(id)->gate); });
-            });
-        };
         for (int pass = 0; pass < 2; ++pass) {
             const bool use_watermark      = (pass == 0) && watermark_assessment.has_value();
             const auto& target_assessment = use_watermark ? *watermark_assessment : current;
@@ -2097,7 +2100,9 @@ public:
                     const auto quote   = quote_demotion(session, plan, action.host_victims, cursor,
                                                         evaluation, current);
                     auto permission = permit(action.host_victims);
-                    if (!permission.granted) return ReclaimProgress::Deferred;
+                    if (!permission)
+                        return permission.access == CheckpointAccess::Pending ? ReclaimProgress::Deferred
+                                                                              : ReclaimProgress::Protected;
                     const auto started = session.start_demote(plan, action.host_victims);
                     if (started == ContextStart::Started) {
                         for (const auto victim : action.host_victims) {
@@ -2123,7 +2128,8 @@ public:
                         fallback_to_minimal = true;
                         break;
                     }
-                    return projected.waiting() ? ReclaimProgress::Deferred : ReclaimProgress::Blocked;
+                    if (projected.waiting()) return ReclaimProgress::Deferred;
+                    return evaluation.protected_named ? ReclaimProgress::Protected : ReclaimProgress::Blocked;
                 }
                 if (use_watermark &&
                     (next_release->rank.priority.reused() || next_release->rank.waiting != 0)) {
@@ -2135,7 +2141,9 @@ public:
             if (fallback_to_minimal || (use_watermark && touches_named(selection.handles())))
                 continue;
             auto permission = permit(selection.handles());
-            if (!permission.granted) return ReclaimProgress::Deferred;
+            if (!permission)
+                return permission.access == CheckpointAccess::Pending ? ReclaimProgress::Deferred
+                                                                      : ReclaimProgress::Protected;
             commit_release(session, selection.handles(), cursor, selection.loss());
             return ReclaimProgress::Changed;
         }
@@ -2213,6 +2221,16 @@ private:
             for (auto id : found->second.waiting) oldest = oldest ? std::min(oldest, id) : id;
         }
         return oldest;
+    }
+
+    bool can_prove_named() const noexcept { return pressure && pressure->configured(); }
+
+    bool touches_named(std::span<const Handle> handles) const {
+        return std::ranges::any_of(handles, [&](Handle h) {
+            const auto refs = references_.find(h);
+            return refs != references_.end() && std::ranges::any_of(refs->second.owners,
+                [&](auto id) { return bool(find_owner(id)->gate); });
+        });
     }
 
     bool may_revoke(std::span<const Handle> handles, ReclaimRights rights) const {

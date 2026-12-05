@@ -15,15 +15,17 @@ struct CheckpointVictim {
 struct CheckpointProofPins {
     std::shared_ptr<CheckpointProofPins> next;
 };
+enum class CheckpointAccess { Granted, Pending, Protected };
 struct CheckpointPermission {
-    CheckpointPermission(bool allowed = true) : granted(allowed) {}
+    CheckpointPermission(CheckpointAccess access = CheckpointAccess::Granted) : access(access) {}
+    explicit operator bool() const noexcept { return access == CheckpointAccess::Granted; }
     CheckpointPermission(CheckpointPermission&&) noexcept = default;
     CheckpointPermission(const CheckpointPermission&) = delete;
     ~CheckpointPermission() {
         guards.clear();
         if (pins) retire(owner, std::move(pins));
     }
-    bool granted;
+    CheckpointAccess access;
     std::shared_ptr<CheckpointProofPins> pins;
     void* owner = nullptr;
     void (*retire)(void*, std::shared_ptr<CheckpointProofPins>) noexcept = nullptr;
@@ -93,13 +95,16 @@ public:
     void handler(std::shared_ptr<PressureCheckpointHandler> value) {
         std::lock_guard lock(mutex_);
         handler_.swap(value);
+        configured_ = handler_ || oracle_;
         retire_jobs();
     }
     void oracle(std::shared_ptr<const ReclaimableSessionOracle> value) {
         std::lock_guard lock(mutex_);
         oracle_.swap(value);
+        configured_ = handler_ || oracle_;
         retire_jobs();
     }
+    bool configured() const noexcept { return configured_.load(); }
     void notified() {
         std::lock_guard lock(mutex_);
         ++revision_;
@@ -124,10 +129,11 @@ public:
 
     CheckpointPermission permit(Names names) {
         if (names.empty()) return {};
-        if (!selection_) return {false};
+        if (!selection_) return {CheckpointAccess::Protected};
         std::sort(names.begin(), names.end());
         names.erase(std::unique(names.begin(), names.end()), names.end());
         std::lock_guard lock(mutex_);
+        if (!handler_ && !oracle_) return {CheckpointAccess::Protected};
         auto it = std::ranges::find_if(jobs_, [&](const auto& j) { return j->names == names; });
         if (it == jobs_.end()) {
             // Old plans cannot keep generations pinned after the owning RAM name disappears.
@@ -149,7 +155,9 @@ public:
             job.state = State::Queued;
             cv_.notify_one();
         }
-        if (job.state != State::Ready) return {false};
+        if (job.state != State::Ready)
+            return {job.state == State::Pending && !handler_ ? CheckpointAccess::Protected
+                                                             : CheckpointAccess::Pending};
         CheckpointPermission result;
         result.guards.reserve(job.proofs.size());
         for (const auto& proof : job.proofs) {
@@ -165,7 +173,8 @@ public:
                     job.state = State::Queued;
                     cv_.notify_one();
                 }
-                return {false};
+                return {job.state == State::Pending && !handler_ ? CheckpointAccess::Protected
+                                                                 : CheckpointAccess::Pending};
             }
             result.guards.push_back(std::move(guard));
         }
@@ -289,7 +298,9 @@ private:
                 job->proofs.swap(proofs);
                 job->state = ready ? State::Ready : State::Pending;
             }
-            const bool wake = live && (ready || job->revision != revision_);
+            // With only an oracle, a missing generation has no save producer.
+            // Wake the worker to reject this plan instead of awaiting a save.
+            const bool wake = live && (ready || !handler || job->revision != revision_);
             lock.unlock();
             if (wake) wake_();
             proofs.clear();
@@ -305,6 +316,7 @@ private:
     std::condition_variable cv_;
     std::vector<std::shared_ptr<Job>> jobs_;
     std::atomic<bool> has_jobs_{false};
+    std::atomic<bool> configured_{false};
     const Demand* selection_ = nullptr; // worker-only, never read by verifier or I/O callers
     std::uint64_t pass_ = 0;
     std::shared_ptr<CheckpointProofPins> retired_;

@@ -89,7 +89,8 @@ foreach(case IN ITEMS capture draft-capture draft-terminal calibration-prefill c
   ninfer_bounded_host_test(${test} ninfer_qwen4_packed_prefill_test)
 endforeach()
 foreach(case IN ITEMS shared_tail_permit export_compaction import_compaction import_cancel address_pin codec_cancel cancel_capture_retry
-                      leased_root leased_growth release_then_compact superseded_writer_forks import_nonfinite_draft)
+                      leased_root leased_growth release_then_compact superseded_writer_forks import_nonfinite_draft
+                      dormant_cold_capture dormant_growth)
   set(test ninfer_qwen4_durable_${case}_test)
   add_test(NAME ${test} COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
     $<TARGET_FILE:ninfer_qwen4_packed_prefill_test> ${case})
