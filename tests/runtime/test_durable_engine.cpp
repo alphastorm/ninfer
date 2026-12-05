@@ -338,10 +338,29 @@ void promotion_enables_host_victim() {
             f.cache.waiting_for_checkpoint && f.program.released.empty() && f.program.demoted.empty() &&
             f.cache.export_points(*gate) == std::vector{old},
             "promotion was not quoted through a read-only Host-victim demotion");
+
+    // Two disjoint moves can also share that destination. The abandoned endpoint
+    // has room for only one move; charging its eight bytes twice is not legal.
+    const auto second = f.program.add({7, 8, 9}, {}, Role::Continuation);
+    const auto other_gate = std::make_shared<CheckpointGate>(std::string(64, 'c'));
+    f.program.contents[second.index].demotion_bytes = 12;
+    f.program.contents[gpu.index].demotion_bytes = 8;
+    f.cache.finished_candidate(f.publish(second), other_gate, "second");
+    f.cache.resolve_candidate(other_gate->digest, "second", true);
+    const auto both = f.program.pressure(2);
+    f.cache.waiting_for_checkpoint = false;
+    require(f.cache.reclaim(f.program, both) == ReclaimProgress::Protected &&
+            !f.cache.waiting_for_checkpoint, "two moves spent the same Host bytes twice");
+    f.program.contents[second.index].demotion_bytes = 8;
+    require(f.cache.reclaim(f.program, both) == ReclaimProgress::Deferred &&
+            f.program.demoted.empty() && f.program.released.empty(),
+            "promotion did not quote the joint Host destination");
     f.cache.resolve_candidate(gate->digest, "new", true);
-    require(f.cache.reclaim(f.program, demand) == ReclaimProgress::Changed &&
-            f.program.assess(demand.demand).feasible() && !f.program.valid_checkpoint(old) &&
-            f.program.demoted == std::vector{gpu} && f.cache.export_points(*gate) == std::vector{newer},
+    for (unsigned move = 0; move < 2 && !f.program.assess(both.demand).feasible(); ++move)
+        require(f.cache.reclaim(f.program, both) == ReclaimProgress::Changed, "real demotion did not start");
+    require(f.program.assess(both.demand).feasible() && !f.program.valid_checkpoint(old) &&
+            f.program.valid_checkpoint(gpu) && f.program.valid_checkpoint(second) &&
+            f.cache.export_points(*gate) == std::vector{newer},
             "settled replacement did not admit the real lossless demotion");
 }
 

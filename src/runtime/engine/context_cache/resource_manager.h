@@ -1973,6 +1973,30 @@ public:
                 actions.insert(pos, std::move(action));
             };
 
+            // A hypothetical move must leave room for its Host writes as well as the
+            // request. Direct releases cannot sell its sources or count its victims twice.
+            const auto projected_demotion_fits = [&](const Demotion& plan, std::span<const Handle> victims,
+                                                      const ContextReleaseSet& host_released) {
+                auto demand = current.demand;
+                demand.add_host(session.demotion_host_requirements(plan));
+                auto released = plan.released;
+                released.merge(host_released);
+                const auto remaining = session.assess(demand, released);
+                if (remaining.feasible()) return true;
+                if (cursor.admission || remaining.impossible()) return false;
+                auto keep = plan.sources;
+                keep.insert(keep.end(), victims.begin(), victims.end());
+                ReclaimSelection<ResourceManager> rest(*this, session, remaining, cursor, evaluation,
+                    *plans.inventory, plans.releases, admissions, keep);
+                while (const auto next = rest.best()) {
+                    rest.commit(*next);
+                    auto combined = rest.released();
+                    combined.merge(released);
+                    if (session.assess(demand, combined).feasible()) return true;
+                }
+                return false;
+            };
+            std::optional<Demotion> projected_moves;
             bool retry_plan = false;
             for (;;) {
                 const auto projected = session.assess(target_demand, selection.released());
@@ -2045,6 +2069,36 @@ public:
                         retry_plan = true;
                         break;
                     }
+                    if (evaluation.settlement) {
+                        if (projected_demotion_fits(action.demotion, action.host_victims,
+                                                   action.host_released)) return ReclaimProgress::Deferred;
+                        // Several moves may use space from the same victims. Re-quote their
+                        // joint Host requirement instead of summing overlapping releases.
+                        if (!cursor.admission && projected_moves) {
+                            const std::array parts{*projected_moves, action.demotion};
+                            auto joint = session.combine_demotions(parts);
+                            const auto host = session.demotion_host_requirements(joint);
+                            auto keep = joint.sources;
+                            keep.insert(keep.end(), excluded.begin(), excluded.end());
+                            const auto priority = action_priority(session, joint.sources, cursor, evaluation);
+                            const auto preserve = preservation_admission(session, joint.sources, cursor, priority);
+                            auto victims = host_victims_in_order(session, host, {}, {}, keep, preserve,
+                                                                 cursor, evaluation);
+                            if (victims && (preserve.demand.reused() ||
+                                (!waiting_ticket(*victims) &&
+                                 !action_priority(session, *victims, cursor, evaluation).reused()))) {
+                                const ContextReleaseSet empty;
+                                if (projected_demotion_fits(joint, *victims,
+                                        victims->empty() ? empty : evaluation.host->released))
+                                    return ReclaimProgress::Deferred;
+                                projected_moves = std::move(joint);
+                            }
+                        } else if (!cursor.admission) {
+                            projected_moves = std::move(actions.front().demotion);
+                        }
+                        actions.erase(actions.begin());
+                        continue;
+                    }
                     // Earlier tentative deletions remain uncommitted. A preservation action
                     // uses the current directory, including all of those surviving sources.
                     auto plan = action.demotion;
@@ -2109,30 +2163,6 @@ public:
                     }
                     if (!may_revoke(action.host_victims, cursor.rights))
                         throw std::logic_error("demotion lacks Host victim revocation rights");
-                    if (evaluation.settlement) {
-                        // Both the demotion destination and the original request must fit.
-                        // Direct releases can supplement this move, but never sell its
-                        // preserved sources or count its Host victims a second time.
-                        auto demand = current.demand;
-                        demand.add_host(host);
-                        auto released = plan.released;
-                        released.merge(action.host_released);
-                        if (session.assess(demand, released).feasible()) return ReclaimProgress::Deferred;
-                        if (!cursor.admission) {
-                            auto keep = plan.sources;
-                            keep.insert(keep.end(), action.host_victims.begin(), action.host_victims.end());
-                            ReclaimSelection<ResourceManager> rest(*this, session, current, cursor, evaluation,
-                                *plans.inventory, plans.releases, admissions, keep);
-                            while (const auto next = rest.best()) {
-                                rest.commit(*next);
-                                auto combined = rest.released();
-                                combined.merge(released);
-                                if (session.assess(demand, combined).feasible()) return ReclaimProgress::Deferred;
-                            }
-                        }
-                        actions.erase(actions.begin());
-                        continue;
-                    }
                     const auto host_assessment = session.assess(session.host_demand(host));
                     if (host_assessment.requires_maintenance())
                         return maintain(session, host_assessment, cursor);
