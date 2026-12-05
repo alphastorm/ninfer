@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <map>
 #include <span>
@@ -131,6 +132,11 @@ public:
     [[nodiscard]] std::uint32_t frontier(PrefixId) const;
     [[nodiscard]] std::uint32_t domain(PrefixId) const;
     [[nodiscard]] PrefixKey key(PrefixId) const;
+    // Visit only the retained endpoint's path in logical order under worker serialization.
+    // Media views are borrowed for the call; the visitor must not mutate this store.
+    using Visitor = std::function<void(TokenId, std::uint8_t, std::array<std::int32_t, 3>,
+                                       const MediaIdentityView*)>;
+    void visit(PrefixId, std::uint32_t max_tokens, const Visitor&) const;
     [[nodiscard]] PrefixId parent(PrefixId) const;
     [[nodiscard]] PrefixId ancestor(PrefixId, std::uint32_t frontier) const;
     [[nodiscard]] std::vector<PrefixId> ancestors(PrefixMatch) const;

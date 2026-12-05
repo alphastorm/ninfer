@@ -233,6 +233,8 @@ public:
                          ProtectedMetadataSegments* pins     = nullptr) const;
     void reserve_control(const HistoryMetadataDemand&, RecordReservation&);
     [[nodiscard]] HistoryPrefix retain_prefix(HistoryId history, std::uint32_t frontier);
+    [[nodiscard]] HistoryOwner prepare_host_history(RecordReservation, std::span<const PageId>,
+                                                    std::uint32_t frontier);
     [[nodiscard]] bool valid(HistoryId history) const noexcept;
     [[nodiscard]] bool valid(TableRow row) const noexcept;
 

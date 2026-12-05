@@ -738,6 +738,26 @@ PrefixKey PrefixStore::key(PrefixId h) const {
     return {n.digest, n.depth, n.domain};
 }
 
+void PrefixStore::visit(PrefixId h, std::uint32_t max_tokens, const Visitor& visit) const {
+    if (impl_->require(h).depth > max_tokens) throw std::length_error("prefix exceeds limit");
+    std::vector<const Impl::Node*> path;
+    for (auto* n = &impl_->require(h); n->parent != kNone; n = impl_->slots[n->parent].node.get())
+        path.push_back(n);
+    for (auto it = path.rbegin(); it != path.rend(); ++it) {
+        const auto& n = **it;
+        auto event = n.media.begin();
+        for (std::uint32_t i = 0; i < n.length; ++i) {
+            const auto a = n.at(i);
+            if (event != n.media.end() && event->offset == i) {
+                const auto media = (event++)->value->view();
+                visit(n.tokens[i], a.type, a.position, &media);
+            } else {
+                visit(n.tokens[i], a.type, a.position, nullptr);
+            }
+        }
+    }
+}
+
 std::vector<PrefixId> PrefixStore::ancestors(PrefixMatch match) const {
     if (match.revision != impl_->revision) throw std::logic_error("prefix lookup cursor is stale");
     std::vector<PrefixId> result;

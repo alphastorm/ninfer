@@ -424,6 +424,27 @@ void StateDirectory::complete_initialization(StateId handle) {
     refresh_usage(object);
 }
 
+StateDirectory::Destination StateDirectory::reserve_host_initialization(RecordReservation reserved) {
+    auto records = reserved.materialize();
+    validate_records(records, ContextMemory::Host, 0);
+    for (auto& record : records) records_->classify(record, state_record_layout(0));
+    const auto id = *reserve_logical_destination(reserved);
+    for (auto& record : records)
+        part(require(id), record.domain().rank).host.emplace(std::move(record));
+    ++host_images_;
+    return Destination(*this, id);
+}
+
+void StateDirectory::complete_host_initialization(StateId image) {
+    auto& object = require(image);
+    if (object.role != StateRole::ReservedDestination || object.content_epoch ||
+        residency(image) != StateResidency::HostOnly)
+        throw std::logic_error("not an unpublished Host StateImage");
+    object.content_epoch = next_epoch();
+    object.role = StateRole::CheckpointImmutable;
+    refresh_usage(object);
+}
+
 void StateDirectory::complete_conversion(const ReadLease& source, StateId destination) {
     if (source.directory_ != this || !source.image_.valid())
         throw std::invalid_argument("State conversion source belongs to another directory");

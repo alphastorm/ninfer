@@ -926,6 +926,31 @@ HistoryPrefix HistoryDirectory::retain_prefix(HistoryId h, std::uint32_t frontie
     return HistoryPrefix(*this, h, frontier);
 }
 
+HistoryOwner HistoryDirectory::prepare_host_history(RecordReservation grant,
+                                                    std::span<const PageId> pages,
+                                                    std::uint32_t frontier) {
+    if (pages.size() != page_count(frontier) || pages.size() > page_capacity_)
+        throw std::invalid_argument("Host history exceeds reserved page directory");
+    for (std::size_t i = 0; i < pages.size(); ++i)
+        if (pages_->committed_columns(pages[i]) < coverage(frontier, i) ||
+            !pages_->host_resident(pages[i]))
+            throw std::invalid_argument("Host history exceeds page coverage");
+    auto descriptor = grant.take_metadata_reservation(*this);
+    if (grant.control_) grant.control_->publish(*this, descriptor.last());
+    constexpr std::uint32_t rank = 0;
+    HistoryOwner owner(*this, allocate(std::span(&rank, 1), descriptor));
+    auto& history = require(owner.handle());
+    for (std::uint32_t i = 0; i < pages.size(); ++i) {
+        auto& slot = directory_slot(history, i);
+        pages_->retain_reference(pages[i]);
+        slot = pages[i];
+        ++history.page_count;
+    }
+    update_ranges(history, 0, frontier, 0, 0);
+    history.frontier = frontier;
+    return owner;
+}
+
 void HistoryDirectory::update_request_prefix(HistoryId h, std::uint32_t frontier,
                                              ContextMemory memory, bool add) {
     auto& history     = require(h);
