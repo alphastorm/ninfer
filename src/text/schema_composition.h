@@ -7,6 +7,8 @@
 #include <vector>
 
 namespace ninfer::text {
+// Direct type declarations and unions whose branches all declare types.
+bool read_explicit_schema_types(const nlohmann::ordered_json& schema, SchemaTypes& types);
 // Type hints follow local references and type-bearing assertions without validating a schema
 // or enforcing its value constraints. An unresolved domain returns false.
 bool read_schema_types(const nlohmann::ordered_json& schema, const nlohmann::ordered_json& document,

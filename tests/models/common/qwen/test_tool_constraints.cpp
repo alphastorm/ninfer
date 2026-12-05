@@ -1,4 +1,5 @@
 #include "tool_decoder_test_support.h"
+#include "models/common/frontend/digest.h"
 #include "models/common/qwen/frontend/tool_contract.h"
 #include "models/common/qwen/frontend/tool_grammar.h"
 #include "models/common/qwen/frontend/tool_call_parser.h"
@@ -127,23 +128,21 @@ void basic_contracts(ninfer::text::GrammarCompiler& compiled) {
                 "compiled grammar leaked another request's argument types");
     }
     require(accepts(compiled, *string, call("text")) &&
-                !accepts(compiled, *integer, call("text")) &&
+                accepts(compiled, *integer, call("text")) &&
                 accepts(compiled, *integer, call("\"text\"")) &&
-                !accepts(compiled, *integer, call("{\"a\":1,}")),
-            "basic JSON encoding was relaxed by an open name or cached grammar");
-    for (const auto value : {"1e999", R"("\uD800")"})
-        require(!accepts(compiled, *integer, call(value)),
-                "basic JSON grammar admitted a value the decoder cannot publish");
-    for (const auto value : {"1e308", R"("\uD800\uDC00")", R"({"nested":[true,null,1]})"}) {
-        require(accepts(compiled, *integer, call(value)), "publishable JSON value rejected");
+                accepts(compiled, *integer, call("{\"a\":1,}")),
+            "basic envelope applied strict JSON assertions");
+    for (const auto value : {"1e999", R"("\uD800")", R"("\uD800\uDC00")",
+                             R"({"nested":[true,null,1]})"}) {
+        require(accepts(compiled, *integer, call(value)), "basic envelope rejected mismatch");
         frontend::ToolCallOutputDecoder decoder(integer, 64);
-        (void)feed(decoder, call(value));
-        require(Json::parse(finish(decoder).tool_calls.at(0).arguments_json)["x"] ==
-                    Json::parse(value),
-                "basic JSON value differs from independent decoder");
+        const auto visible = feed(decoder, call(value));
+        const auto result = finish(decoder);
+        require(result.tool_calls.empty() && visible + result.content == call(value),
+                "basic type mismatch did not preserve raw text");
     }
 
-    const auto two = reordered + "\n" + call("later");
+    const auto two = reordered + "\n" + call("2");
     for (std::size_t cut = 0; cut < two.size(); ++cut) {
         frontend::ToolCallOutputDecoder decoder(basic, 64);
         (void)feed(decoder, std::string_view(two).substr(0, cut));
@@ -175,7 +174,7 @@ void parameter_names(ninfer::text::GrammarCompiler& compiled) {
     };
     for (const auto* name : {"n", "name", "键"}) {
         require(accepts(compiled, *bound, wire(name, "1")), "known JSON name rejected");
-        require(!accepts(compiled, *bound, wire(name, "raw")), "known name bypassed JSON encoding");
+        require(accepts(compiled, *bound, wire(name, "raw")), "known name rejected fallback input");
     }
     for (const auto* name : {"na", "names", "named", "键名"})
         require(accepts(compiled, *bound, wire(name, "raw")), "open name prefix rejected");
@@ -207,13 +206,13 @@ void selected_contracts(ninfer::text::GrammarCompiler& compiled) {
             "non-strict sibling relaxed strict values");
     require(!accepts(compiled, *selected, call("2", "excluded")),
             "selection admitted an excluded function");
-    const auto mixed = call("2", "strict") + "\n" + call("\"wrong\"", "loose");
+    const auto mixed = call("2", "strict") + "\n" + call("8", "loose");
     require(accepts(compiled, *selected, mixed), "mixed strict/non-strict calls rejected");
     frontend::ToolCallOutputDecoder decoder(selected, 64);
     (void)feed(decoder, mixed);
     const auto calls = finish(decoder).tool_calls;
     require(calls.size() == 2 && Json::parse(calls[0].arguments_json)["x"] == 2 &&
-                Json::parse(calls[1].arguments_json)["x"] == "wrong",
+                Json::parse(calls[1].arguments_json)["x"] == 8,
             "selected tools used another function's argument codec");
 
     choice.allowed_names = std::vector<std::string>{"loose"};
@@ -375,6 +374,81 @@ void name_transactions() {
     require(allows(words(*json), eos), "literal markup in JSON activated parameter uniqueness");
 }
 
+// Pin the entire admitted vocabulary, not only the target token. The same inputs also exercise
+// cross-delimiter tokens and transactional draft lookahead before and after real eviction.
+void product_mask_identity() {
+    const std::string prefix = "<tool_call>\n<function=call>\n<parameter=input>\n";
+    const std::string close = "\n</parameter>\n</function>\n</tool_call>";
+    std::vector<std::string> vocab;
+    for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
+    vocab.emplace_back(); // EOS
+    for (const auto& token : {prefix, close, close + prefix, close + "\n" + prefix,
+                              std::string("</think>{"), std::string("\"}\n")}) vocab.push_back(token);
+    ninfer::text::GrammarCompiler compiled(vocab, {256}, 1);
+    const std::vector<std::string> definitions{
+        R"({"type":"function","function":{"name":"call","parameters":{}},"x-ninfer-tool-kind":"custom"})"};
+    const auto custom = frontend::select_tool_call_contract(
+        frontend::build_tool_call_output_contract(definitions), {});
+    const auto body = ninfer::OutputConstraint::json_schema(
+        R"({"type":"object","properties":{"x":{"const":"v"}},"required":["x"],"additionalProperties":false})");
+    for (auto protocol : {frontend::ChatProtocol::Legacy, frontend::ChatProtocol::Qwen4}) {
+        for (bool tool : {false, true}) {
+            const auto framing = frontend::reasoning_close(protocol);
+            const auto target = std::string("check") + std::string(framing) +
+                (tool ? prefix + "opaque" + close +
+                        (protocol == frontend::ChatProtocol::Legacy ? "\n" : "") + prefix + "1" + close
+                      : "{\"x\":\"v\"}");
+            std::vector<int32_t> ids;
+            for (std::string_view rest(target); !rest.empty();) {
+                std::size_t id = static_cast<unsigned char>(rest.front());
+                for (std::size_t i = 257; i < vocab.size(); ++i)
+                    if (vocab[i].size() > vocab[id].size() && rest.starts_with(vocab[i])) id = i;
+                ids.push_back(static_cast<int32_t>(id));
+                rest.remove_prefix(vocab[id].size());
+            }
+            ids.push_back(256);
+            std::string first;
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                auto matcher = frontend::compile_tool_grammar(compiled, *custom, framing, {}, body, protocol);
+                require(matcher->observation().cache == ninfer::ConstraintCacheAccess::Built,
+                        "mask comparison did not recompile");
+                const auto words = matcher->mask_words();
+                std::vector<std::uint32_t> masks(3 * words), restored(words);
+                std::vector<std::uint8_t> serialized;
+                for (std::size_t i = 0; i < ids.size(); ++i) {
+                    const auto drafts = std::span(ids).subspan(i, std::min<std::size_t>(2, ids.size() - i));
+                    const auto used = std::span(masks).first((drafts.size() + 1) * words);
+                    (void)matcher->masks(drafts, used);
+                    (void)matcher->masks({}, restored);
+                    require(std::equal(restored.begin(), restored.end(), used.begin()) &&
+                                (restored[ids[i] / 32] & (1u << (ids[i] % 32))),
+                            "draft masks changed the committed language or rejected the product sequence");
+                    for (auto word : used)
+                        for (unsigned shift = 0; shift < 32; shift += 8)
+                            serialized.push_back(static_cast<std::uint8_t>(word >> shift));
+                    matcher->accept(ids[i]);
+                    matcher->confirm();
+                }
+                require(matcher->observation().terminated, "product mask sequence did not terminate");
+                auto hash = ninfer::models::frontend::sha256_hex(ninfer::models::frontend::sha256(serialized));
+                if (!pass) first = hash;
+                else require(hash == first, "cache eviction changed draft or committed masks");
+                (void)compiled.compile(ninfer::OutputConstraint::grammar("root ::= \"evict\""), {}, {});
+            }
+            constexpr std::array<std::array<std::string_view, 2>, 2> expected{{
+                {"95a09fbaaf5564ae4fd9a8d13ff96a14241d8e89574e40d2d5373092c701fe82",
+                 "e85f85542127240bd726a5b021d3184761540d367c111f4fb690ffb0d8959d79"},
+                {"431306b2ddec920dd266834d8f36c72b4ab01f1d3833136242982883b96c543b",
+                 "5c27fe2b0301d7fdf342afaa18a7eaba474fa6df18dbae2a16cdf3a8202296d5"}
+            }};
+            if (first != expected[protocol == frontend::ChatProtocol::Qwen4][tool])
+                throw std::runtime_error("product mask changed for " +
+                    std::string(protocol == frontend::ChatProtocol::Qwen4 ? "Qwen4" : "Legacy") +
+                    (tool ? " custom: " : " JSON: ") + first);
+        }
+    }
+}
+
 void qwen4_tool_contracts(ninfer::text::GrammarCompiler& compiled) {
     using frontend::ChatProtocol;
     const auto bound  = contract(schema({{"type", "integer"}}), true);
@@ -400,7 +474,22 @@ void qwen4_tool_contracts(ninfer::text::GrammarCompiler& compiled) {
 void run() {
     name_transactions();
     auto compiled = compiler();
+    product_mask_identity();
     qwen4_tool_contracts(compiled);
+    {
+        const std::vector<std::string> definitions{
+            R"({"type":"function","x-ninfer-tool-kind":"custom","function":{"name":"call","parameters":{"type":"object","properties":{"input":{"type":"string"}}}}})"};
+        const auto custom = frontend::select_tool_call_contract(
+            frontend::build_tool_call_output_contract(definitions), {});
+        for (auto protocol : {frontend::ChatProtocol::Legacy, frontend::ChatProtocol::Qwen4}) {
+            const std::string raw = "<tool_call>\n<function=call>\n<parameter=input>\n{\"a\":true}\n"
+                                    "</parameter>\n</function>\n</tool_call>";
+            require(accepts(compiled, *custom, raw, {}, protocol) &&
+                        !accepts(compiled, *custom, call("opaque"), {}, protocol) &&
+                        !accepts(compiled, *custom, "<tool_call>\n<function=call>\n</function>\n</tool_call>", {}, protocol),
+                    "custom grammar did not require exactly its opaque input");
+        }
+    }
     basic_contracts(compiled);
     parameter_names(compiled);
     selected_contracts(compiled);
@@ -462,10 +551,26 @@ void run() {
     const auto value = std::string("  你好\n");
     frontend::ToolCallOutputDecoder decoder(automatic, 64);
     const auto text = call(value);
-    for (char c : text)
-        require(feed(decoder, std::string_view(&c, 1)).empty(), "tool bytes leaked");
+    unsigned started = 0, ended = 0;
+    bool argument_before_end = false;
+    std::string streamed;
+    for (const char& c : text) {
+        for (const auto& event : decoder.feed(std::string_view(&c, 1))) {
+            if (std::holds_alternative<ninfer::ToolCallStart>(event)) {
+                require(started++ == 0, "strict call started twice");
+            } else if (const auto* delta = std::get_if<ninfer::ToolArgumentsDelta>(&event)) {
+                require(started == 1 && !ended, "strict delta outside a call");
+                streamed += delta->text;
+                argument_before_end |= !delta->text.empty() && &c != &text.back();
+            } else if (const auto* end = std::get_if<ninfer::ToolCallEnd>(&event)) {
+                require(ended++ == 0 && end->status == ninfer::ToolCallStatus::Complete,
+                        "strict call ended twice or incompletely");
+            } else require(false, "strict tool bytes leaked as assistant content");
+        }
+    }
     auto result = finish(decoder);
-    require(result.tool_calls.size() == 1 &&
+    require(started == 1 && ended == 1 && argument_before_end && result.tool_calls.size() == 1 &&
+                streamed == result.tool_calls[0].arguments_json &&
                 Json::parse(result.tool_calls[0].arguments_json)["x"] == value,
             "raw string changed");
     auto nested           = contract(schema({{"type", "object"},

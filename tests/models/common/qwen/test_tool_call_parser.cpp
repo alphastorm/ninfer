@@ -78,31 +78,16 @@ int check_fallback(const std::string& text, const fi::ToolCallOutputContract& co
                  std::string(message));
 }
 
-int check_invalid(const std::string& text, const fi::ToolCallOutputContract& contract,
-                  std::string_view message) {
-    try {
-        (void)fi::parse_qwen_tool_call_output(text, 64, contract);
-    } catch (const ninfer::RequestError& error) {
-        return check(error.kind() == ninfer::RequestErrorKind::InvalidToolOutput,
-                     std::string(message));
-    }
-    return check(false, std::string(message));
-}
-
 int check_parameter_schema_mismatch(const fi::ToolCallOutputContract& contract,
                                     std::string_view parameter_name, std::string_view value,
-                                    std::string_view expected_json_value,
                                     std::string_view message) {
-    const auto parsed = fi::parse_qwen_tool_call_output(
-        tool_call("configure", {{parameter_name, value}}), 64, contract);
-    const std::string expected_arguments = "{" + Json(std::string(parameter_name)).dump() + ":" +
-                                           std::string(expected_json_value) + "}";
+    const auto wire = tool_call("configure", {{parameter_name, value}});
+    const auto parsed = fi::parse_qwen_tool_call_output(wire, 64, contract);
     return check(
-        parsed.is_tool_call_response && parsed.content.empty() && parsed.tool_calls.size() == 1 &&
-            parsed.tool_calls.front().arguments_json == expected_arguments &&
-            parsed.diagnostics.marker_seen && parsed.diagnostics.structured_call_count == 1 &&
+        !parsed.is_tool_call_response && parsed.content == wire && parsed.tool_calls.empty() &&
+            parsed.diagnostics.marker_seen && parsed.diagnostics.structured_call_count == 0 &&
             parsed.diagnostics.schema_mismatch_arguments == 1 &&
-            parsed.diagnostics.fallback_reason == ninfer::ToolCallParseFallbackReason::None,
+            parsed.diagnostics.fallback_reason == ninfer::ToolCallParseFallbackReason::SchemaMismatch,
         std::string(message));
 }
 
@@ -229,17 +214,41 @@ int test_string_values_preserve_embedded_tool_markup() {
     return failures;
 }
 
-int test_unrepresentable_parameter_delimiters_fail() {
-    const auto contract = contract_for("bash", Json{{"command", Json{{"type", "string"}}}});
-    const std::string unmatched_open =
-        tool_call("bash", {{"command", "echo '<parameter=unterminated>'"}});
-    const std::string standalone_close = tool_call("bash", {{"command", "echo '</parameter>'"}});
-
+int test_literal_delimiters() {
+    const auto contract = output_contract_for("edit", {{"old", {{"type", "string"}}},
+                                                        {"new", {{"type", "string"}}}});
     int failures = 0;
-    failures += check_invalid(unmatched_open, contract,
-                              "unbalanced nested parameter open was silently repaired");
-    failures += check_invalid(standalone_close, contract,
-                              "standalone parameter close was guessed to be string content");
+    for (auto protocol : {fi::ChatProtocol::Qwen4, fi::ChatProtocol::Legacy}) {
+        for (const auto raw : {"echo '<parameter=unbalanced>'", "echo '</parameter>'",
+                               "x\n</parameter>\n</function>\n</tool_call>"}) {
+            const auto bytes = tool_call("edit", {{"old", raw}, {"new", "replacement"}});
+            fi::ToolCallOutputDecoder decoder(contract, 64, false, protocol);
+            for (const auto& c : bytes) (void)decoder.feed(std::string_view(&c, 1));
+            const auto parsed = finish(decoder);
+            failures += check(parsed.tool_calls.size() == 1 &&
+                                  Json::parse(parsed.tool_calls[0].arguments_json) ==
+                                      Json{{"old", raw}, {"new", "replacement"}},
+                              "literal delimiter swallowed value bytes or a sibling");
+            bool refused = false;
+            try {
+                fi::ToolCallOutputDecoder continuation(contract, 64, false, protocol);
+                continuation.initialize_continuation(bytes);
+            } catch (const ninfer::RequestError&) { refused = true; }
+            failures += check(refused, "continuation accepted a complete recovered call");
+        }
+        for (const auto& [wire, reason] : {
+                std::pair{tool_call("edit", {{"old","x\n</parameter>\n<parameter=new>\ny"},
+                                             {"new","z"}}), ninfer::ToolCallParseFallbackReason::DuplicateParameter},
+                std::pair{tool_call("edit", {{"old","echo '</parameter>'"}, {"unexpected","y"}}),
+                          ninfer::ToolCallParseFallbackReason::MalformedStructure},
+                std::pair{tool_call("edit", {{"old","echo '<parameter=unmatched>'"}, {"unexpected","y"}}),
+                          ninfer::ToolCallParseFallbackReason::MalformedStructure}}) {
+            const auto result = fi::parse_qwen_tool_call_output(wire, 64, *contract, protocol);
+            failures += check(result.content == wire && result.tool_calls.empty() &&
+                                  result.diagnostics.fallback_reason == reason,
+                              "ambiguous markup laundered a duplicate or undeclared argument");
+        }
+    }
     return failures;
 }
 
@@ -284,18 +293,14 @@ int test_declared_json_types() {
 int test_boolean_boundary() {
     const auto bound = contract_for("configure", Json{{"flag", Json{{"type", "boolean"}}}});
     int failures     = 0;
-    for (const auto text : {"true", "false", " \ttrue ", "\r\nfalse\r\n"}) {
+    for (const auto text : {"true", "false", " \ttrue ", "\r\nfalse\r\n", "True", "FALSE"}) {
         const auto parsed =
             fi::parse_qwen_tool_call_output(tool_call("configure", {{"flag", text}}), 64, bound);
         failures += check(Json::parse(parsed.tool_calls.at(0).arguments_json)["flag"].is_boolean(),
                           "valid JSON boolean lost its type");
     }
-    for (const auto text : {"True", "FALSE", "yes", "None", ""})
-        failures += check_invalid(tool_call("configure", {{"flag", text}}), bound,
-                                  "JSON codec accepted non-JSON boolean text");
-    for (const auto text : {"1", "0", "\"true\"", "null"})
-        failures += check_parameter_schema_mismatch(bound, "flag", text, text,
-                                                    "valid JSON mismatch was not retained");
+    for (const auto text : {"yes", "None", "1", "0", "\"true\"", "null"})
+        failures += check_parameter_schema_mismatch(bound, "flag", text, "boolean mismatch escaped");
     return failures;
 }
 
@@ -324,12 +329,12 @@ int test_exact_integer_boundary() {
     }
 
     const auto one_integer = contract_for("configure", Json{{"value", Json{{"type", "integer"}}}});
-    failures += check_parameter_schema_mismatch(one_integer, "value", "7.5", "7.5",
-                                                "fractional integer mismatch was not structured");
-    failures += check_parameter_schema_mismatch(one_integer, "value", "1e-1", "1e-1",
-                                                "fractional exponent mismatch was not structured");
+    failures += check_parameter_schema_mismatch(one_integer, "value", "7.5",
+                                                "fractional integer mismatch was executable");
+    failures += check_parameter_schema_mismatch(one_integer, "value", "1e-1",
+                                                "fractional exponent mismatch was executable");
     failures += check_parameter_schema_mismatch(
-        one_integer, "value", "9007199254740992.5", "9007199254740992.5",
+        one_integer, "value", "9007199254740992.5",
         "large fractional integer mismatch lost its exact lexeme");
 
     const auto one_number = contract_for("configure", Json{{"value", Json{{"type", "number"}}}});
@@ -377,21 +382,22 @@ int test_composed_schema_types() {
                           "string-admitting composition did not preserve text");
     }
     failures += check_parameter_schema_mismatch(
-        contract, "count", "7.5", "7.5",
-        "fractional anyOf integer/null mismatch was not structured");
+        contract, "count", "7.5", "fractional anyOf integer/null mismatch was executable");
     return failures;
 }
 
 int test_empty_parameter_encoding() {
     const auto bound = output_contract_for("configure", Json{{"flag", Json{{"type", "boolean"}}}});
     const auto text  = tool_call("configure", {{"flag", ""}});
-    int failures     = check_invalid(text, *bound, "empty JSON value was silently omitted");
+    int failures     = 0;
     for (std::size_t split = 0; split <= text.size(); ++split) {
         fi::ToolCallOutputDecoder decoder(bound, 64);
         (void)feed(decoder, std::string_view(text).substr(0, split));
         (void)feed(decoder, std::string_view(text).substr(split));
-        (void)decoder.finish();
-        failures += check(decoder.error().has_value(), "chunking hid an invalid empty JSON value");
+        const auto result = finish(decoder);
+        failures += check(result.tool_calls.size() == 1 && result.tool_calls.front().arguments_json == "{}" &&
+                              result.diagnostics.empty_arguments_omitted == 1,
+                          "empty non-string parameter was not omitted");
     }
     const auto strings = contract_for("configure", Json{{"label", Json{{"type", "string"}}}});
     const auto empty   = fi::parse_qwen_tool_call_output(
@@ -402,7 +408,7 @@ int test_empty_parameter_encoding() {
     return failures;
 }
 
-int test_schema_mismatches_remain_structured() {
+int test_schema_mismatches_fall_back() {
     const auto contract =
         contract_for("configure", Json{{"integer_value", Json{{"type", "integer"}}},
                                        {"number_value", Json{{"type", "number"}}},
@@ -412,27 +418,12 @@ int test_schema_mismatches_remain_structured() {
                                        {"null_value", Json{{"type", "null"}}}});
 
     int failures = 0;
-    failures += check_parameter_schema_mismatch(contract, "number_value", "\"1\"", "\"1\"",
-                                                "string number mismatch was not structured");
-    failures += check_parameter_schema_mismatch(contract, "boolean_value", "[]", "[]",
-                                                "array boolean mismatch was not structured");
-    failures += check_parameter_schema_mismatch(contract, "object_value", "[]", "[]",
-                                                "array object mismatch was not structured");
-    failures += check_parameter_schema_mismatch(contract, "array_value", "{}", "{}",
-                                                "object array mismatch was not structured");
-    failures += check_parameter_schema_mismatch(contract, "null_value", "false", "false",
-                                                "boolean null mismatch was not structured");
-    for (const auto& [name, value] :
-         {std::pair{"object_value", "{'x': True}"}, {"array_value", "['a', None]"}}) {
-        bool rejected = false;
-        try {
-            (void)fi::parse_qwen_tool_call_output(tool_call("configure", {{name, value}}), 64,
-                                                  contract);
-        } catch (const ninfer::RequestError& error) {
-            rejected = error.kind() == ninfer::RequestErrorKind::InvalidToolOutput;
-        }
-        failures += check(rejected, "started JSON was retroactively converted to a string");
-    }
+    for (const auto& [name, value] : {std::pair{"number_value", "\"1\""}, {"boolean_value", "[]"},
+                                      {"object_value", "[]"}, {"array_value", "{}"},
+                                      {"null_value", "false"}, {"object_value", "{'x': True}"},
+                                      {"array_value", "['a', None]"}})
+        failures += check_parameter_schema_mismatch(contract, name, value,
+                                                    "declared mismatch did not return raw text");
     return failures;
 }
 
@@ -449,21 +440,21 @@ int test_unknown_and_inferred_schema_types() {
     const std::string text = tool_call("configure", {{"missing_type", "7"},
                                                      {"alias", "8"},
                                                      {"invalid_type_array", "9"},
-                                                     {"partial_anyof", "7.5"},
+                                                     {"partial_anyof", "False"},
                                                      {"mixed_composition", "True"},
                                                      {"undeclared", "{\"x\":1}"}});
     const auto parsed      = fi::parse_qwen_tool_call_output(text, 64, contract);
 
     int failures = 0;
     failures += check(parsed.is_tool_call_response && parsed.tool_calls.size() == 1 &&
-                          parsed.diagnostics.schema_mismatch_arguments == 2,
-                      "enum-inferred integer mismatch or undeclared argument was not reported");
+                          parsed.diagnostics.schema_mismatch_arguments == 1,
+                      "undeclared argument was not reported");
     if (parsed.tool_calls.size() != 1) { return failures; }
     const Json args = Json::parse(parsed.tool_calls.front().arguments_json);
     failures += check(args.at("missing_type") == 7 && args.at("alias") == 8 &&
                           args.at("invalid_type_array") == 9,
                       "legacy numeric inference changed");
-    failures += check(args.at("partial_anyof") == 7.5 && args.at("mixed_composition") == "True",
+    failures += check(args.at("partial_anyof") == "False" && args.at("mixed_composition") == "True",
                       "basic type hints changed a value instead of reporting its mismatch");
     failures +=
         check(args.at("undeclared").at("x") == 1, "undeclared parameter legacy inference changed");
@@ -475,19 +466,23 @@ int test_strict_structure_and_active_tool_set() {
     int failures        = 0;
 
     const std::string malformed = "<tool_call>\n<function=configure>\n";
-    failures += check_invalid(malformed, contract, "missing structural tags were accepted");
+    failures += check_fallback(malformed, contract, ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                               "missing structural tags were accepted");
 
     const std::string suffix = tool_call("configure", {{"value", "x"}}) + "\nextra answer";
-    failures += check_invalid(suffix, contract, "non-whitespace suffix was accepted");
+    failures += check_fallback(suffix, contract, ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                               "non-whitespace suffix was accepted");
 
     const std::string missing_parameter_close =
         "<tool_call>\n<function=configure>\n<parameter=value>\nx\n"
         "</function>\n</tool_call>";
     failures +=
-        check_invalid(missing_parameter_close, contract, "missing parameter close was repaired");
+        check_fallback(missing_parameter_close, contract, ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                       "missing parameter close was repaired");
 
     const std::string duplicate = tool_call("configure", {{"value", "first"}, {"value", "second"}});
-    failures += check_invalid(duplicate, contract, "duplicate parameter was silently overwritten");
+    failures += check_fallback(duplicate, contract, ninfer::ToolCallParseFallbackReason::DuplicateParameter,
+                               "duplicate parameter was silently overwritten");
 
     const std::string unknown_tool = tool_call("other", {{"value", "x"}});
     failures +=
@@ -540,12 +535,12 @@ int test_duplicate_tool_contracts_rejected() {
     return check(false, "duplicate declarations were accepted");
 }
 
-int test_malformed_tail_fails_request() {
+int test_malformed_tail_falls_back_atomically() {
     const auto contract    = contract_for("configure", Json{{"flag", Json{{"type", "boolean"}}}});
     const std::string text = tool_call("configure", {{"flag", "true"}}) +
                              "\n<tool_call>\n<function=configure>\n<parameter=flag>\nfalse\n";
-    return check_invalid(text, contract,
-                         "partially valid tool-call region was partially committed");
+    return check_fallback(text, contract, ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                          "partially valid tool-call region was partially committed");
 }
 
 int test_incremental_valid_and_boolean() {
@@ -689,6 +684,91 @@ int test_qwen4_adjacent_calls() {
     return failures;
 }
 
+int test_custom_input() {
+    auto definition = Json::parse(tool_definition("edit", {{"input", {{"type", "string"}}}}));
+    definition["x-ninfer-tool-kind"] = "custom";
+    const auto declared = contract_from_definitions({definition.dump()});
+    std::vector<ninfer::ChatMessage> messages{
+        {.role = ninfer::ChatRole::Assistant,
+         .tool_calls = {{.name = "edit", .arguments_json = "prior", .kind = ninfer::ToolKind::Custom}}}};
+    const auto historical = fi::build_tool_call_output_contract({}, messages);
+    int failures = 0;
+    for (auto protocol : {fi::ChatProtocol::Legacy, fi::ChatProtocol::Qwen4}) {
+        for (const auto& declaration : {declared, historical}) {
+            const auto contract = fi::select_tool_call_contract(declaration, {});
+            const std::string raw = "  {\"s\":\"</parameter> </function> </tool_call>\"}\nπ\t\n";
+            const auto wire = tool_call("edit", {{"input", raw}});
+            fi::ToolCallOutputDecoder decoder(contract, 64, false, protocol);
+            std::string received;
+            unsigned start = 0, end = 0;
+            const auto observe = [&](const auto& events) {
+                for (const auto& event : events) {
+                    if (const auto* opened = std::get_if<ninfer::ToolCallStart>(&event)) {
+                        failures += check(!start++ && opened->kind == ninfer::ToolKind::Custom,
+                                          "custom start lost its kind");
+                    } else if (const auto* delta = std::get_if<ninfer::ToolArgumentsDelta>(&event)) {
+                        failures += check(start == 1 && !end, "custom delta outside a call");
+                        received += delta->text;
+                    } else if (const auto* closed = std::get_if<ninfer::ToolCallEnd>(&event)) {
+                        failures += check(!end++ && closed->status == ninfer::ToolCallStatus::Complete,
+                                          "custom call did not end exactly once");
+                    } else ++failures;
+                }
+            };
+            for (const char& c : wire) observe(decoder.feed(std::string_view(&c, 1)));
+            observe(decoder.finish());
+            const auto calls = decoder.take_tool_calls();
+            failures += check(start == 1 && end == 1 && received == raw && calls.size() == 1 &&
+                                  calls[0].kind == ninfer::ToolKind::Custom && calls[0].arguments_json == raw,
+                              "raw custom input changed in stream or aggregate");
+        }
+    }
+    messages.front().tool_calls.push_back({.name = "edit"});
+    const auto conflicting = fi::build_tool_call_output_contract({}, messages);
+    failures += check_fallback(tool_call("edit", {{"input", "opaque"}}), *conflicting,
+                               ninfer::ToolCallParseFallbackReason::UndeclaredTool,
+                               "ambiguous historical tool kind was guessed");
+    ninfer::ToolChoice none;
+    none.mode = ninfer::ToolChoiceMode::None;
+    failures += check(fi::select_tool_call_contract(historical, none)->tools.empty(),
+                      "history authorized output despite explicit tool_choice=none");
+    return failures;
+}
+
+int test_deferred_events() {
+    const auto declared = output_contract_for("record", {{"n", {{"type", "integer"}}}});
+    const auto good = tool_call("record", {{"n", "7"}});
+    const auto bad = tool_call("record", {{"n", "untyped"}});
+    int failures = 0;
+    for (auto protocol : {fi::ChatProtocol::Legacy, fi::ChatProtocol::Qwen4}) {
+        for (bool fallback : {false, true}) {
+            const auto wire = fallback ? good + "\n" + bad : good;
+            fi::ToolCallOutputDecoder decoder(declared, 64, false, protocol);
+            std::vector<ninfer::OutputEvent> emitted;
+            for (const char& byte : wire) {
+                auto batch = decoder.feed(std::string_view(&byte, 1));
+                emitted.insert(emitted.end(), batch.begin(), batch.end());
+            }
+            const auto terminal = decoder.finish();
+            if (fallback) {
+                emitted.insert(emitted.end(), terminal.begin(), terminal.end());
+                failures += check(std::ranges::all_of(emitted, [](const auto& event) {
+                                      return std::holds_alternative<ninfer::OutputDelta>(event);
+                                  }) && tool_decoder_test::text(emitted) == wire &&
+                                      decoder.take_tool_calls().empty(),
+                                  "fallback leaked an executable event or lost original bytes");
+            } else {
+                failures += check(emitted.empty() && terminal.size() == 3 &&
+                                      std::holds_alternative<ninfer::ToolCallStart>(terminal[0]) &&
+                                      std::get<ninfer::ToolArgumentsDelta>(terminal[1]).text == R"({"n":7})" &&
+                                      std::get<ninfer::ToolCallEnd>(terminal[2]).status == ninfer::ToolCallStatus::Complete,
+                                  "deferred region did not publish exactly one structured call");
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -698,22 +778,24 @@ int main() {
     failures += test_multiple_calls();
     failures += test_declared_strings_preserve_text();
     failures += test_string_values_preserve_embedded_tool_markup();
-    failures += test_unrepresentable_parameter_delimiters_fail();
+    failures += test_literal_delimiters();
     failures += test_declared_json_types();
     failures += test_boolean_boundary();
     failures += test_exact_integer_boundary();
     failures += test_composed_schema_types();
     failures += test_empty_parameter_encoding();
-    failures += test_schema_mismatches_remain_structured();
+    failures += test_schema_mismatches_fall_back();
     failures += test_unknown_and_inferred_schema_types();
     failures += test_strict_structure_and_active_tool_set();
     failures += test_name_limits_and_non_strict_omissions();
     failures += test_duplicate_tool_contracts_rejected();
-    failures += test_malformed_tail_fails_request();
+    failures += test_malformed_tail_falls_back_atomically();
     failures += test_incremental_valid_and_boolean();
     failures += test_incremental_fallback_preserves_bytes();
     failures += test_incremental_embedded_parameter_markup();
     failures += test_qwen4_adjacent_calls();
+    failures += test_custom_input();
+    failures += test_deferred_events();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

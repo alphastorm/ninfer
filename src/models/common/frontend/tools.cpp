@@ -5,7 +5,8 @@
 #include <utility>
 
 namespace ninfer::models::frontend {
-std::vector<ToolDeclaration> parse_tool_declarations(std::span<const std::string> tool_jsons) {
+std::vector<ToolDeclaration> parse_tool_declarations(std::span<const std::string> tool_jsons,
+                                                     bool supports_custom) {
     using Json = nlohmann::ordered_json;
     std::vector<ToolDeclaration> result;
     result.reserve(tool_jsons.size());
@@ -21,6 +22,17 @@ std::vector<ToolDeclaration> parse_tool_declarations(std::span<const std::string
                                    "tool names must be nonempty and unique",
                                    "/" + std::to_string(i));
             tool.strict = function.value("strict", false);
+            if (parsed.value.contains("x-ninfer-tool-kind")) {
+                if (!supports_custom)
+                    throw RequestError(RequestErrorKind::InvalidToolConstraint,
+                                       "this tool protocol does not support custom input",
+                                       "/" + std::to_string(i));
+                if (parsed.value.at("x-ninfer-tool-kind") != "custom" || tool.strict)
+                    throw RequestError(RequestErrorKind::InvalidToolConstraint,
+                                       "custom metadata requires a non-strict custom tool",
+                                       "/" + std::to_string(i));
+                tool.kind = ToolKind::Custom;
+            }
             if (tool.strict) {
                 if (const auto pointer =
                         text::inexact_schema_number(parsed, "/function/parameters"))

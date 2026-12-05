@@ -1,6 +1,7 @@
 #include "models/common/qwen/frontend/frontend.h"
 
 #include "models/common/frontend/media_cache.h"
+#include "models/common/frontend/digest.h"
 #include "models/common/qwen/frontend/chat_template.h"
 #include "models/common/qwen/frontend/output.h"
 #include "models/common/qwen/frontend/prepared_prompt.h"
@@ -32,10 +33,12 @@ using Clock  = std::chrono::steady_clock;
 namespace fi = frontend;
 
 fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resources,
-                                               const std::filesystem::path& override_path) {
+                                               const std::filesystem::path& override_path,
+                                               std::string& selected_sha256) {
     validate_tokenizer_config(resources.text.tokenizer_config_json);
     fi::CompiledChatTemplate compiled(
-        models::frontend::load_chat_template(resources.text, override_path), resources.protocol);
+        models::frontend::load_chat_template(resources.text, override_path, &selected_sha256),
+        resources.protocol);
     try {
         compiled.validate_protocol();
     } catch (const std::invalid_argument& error) {
@@ -44,6 +47,28 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
         throw std::invalid_argument(name + ": " + error.what());
     }
     return compiled;
+}
+
+// Ordered fixed-width SHA-256 slots; absence is the digest of the empty resource. Hash the
+// selected program's source, not its filename. The inventory also binds the embedded template
+// when an override is active.
+void bind_resources(LoadedFrontendIdentity& out, const FrontendResources& resources,
+                    bool overridden, bool vision) {
+    const auto hash = [](std::string_view data) {
+        return models::frontend::sha256_hex(models::frontend::sha256(data));
+    };
+    out.tokenizer_sha256 = hash(resources.text.tokenizer_json);
+    const auto processors = hash(resources.preprocessor_config_json) +
+                            hash(resources.video_preprocessor_config_json);
+    out.vision_preprocessing = vision ? hash("ninfer/qwen/vision/1:" + processors) : "disabled";
+    out.resources_sha256 = hash("ninfer/qwen/resources/1:" + out.tokenizer_sha256 +
+                                hash(resources.text.tokenizer_config_json) +
+                                hash(resources.text.generation_config_json) +
+                                (overridden ? hash(resources.text.chat_template_jinja)
+                                            : out.template_sha256) + processors);
+    const bool q4 = resources.protocol == fi::ChatProtocol::Qwen4;
+    out.parser_codec = q4 ? "qwen4-parser/1" : "qwen-legacy-parser/1";
+    out.identity_codec = q4 ? "qwen4-identity/1" : "qwen-legacy-identity/1";
 }
 
 [[noreturn]] void throw_processor_error(const fi::ProcessorError& error) {
@@ -67,13 +92,7 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
         target.reasoning_content    = std::move(source.reasoning_content);
         target.tool_call_id         = std::move(source.tool_call_id);
         target.tool_result_is_error = source.tool_result_is_error;
-        target.tool_calls.reserve(source.tool_calls.size());
-        for (ToolCall& call : source.tool_calls) {
-            target.tool_calls.push_back(
-                fi::ToolCall{.id             = std::move(call.id),
-                             .name           = std::move(call.name),
-                             .arguments_json = std::move(call.arguments_json)});
-        }
+        target.tool_calls = std::move(source.tool_calls);
         target.parts.reserve(source.parts.size());
         for (MessagePart& part : source.parts) {
             switch (part.kind) {
@@ -211,7 +230,8 @@ class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources, models::frontend::FrontendOptions options,
          ModelSamplingDefaults sampling_defaults)
-        : chat_template(compile_chat_template(resources, options.chat_template_path)),
+        : chat_template(compile_chat_template(resources, options.chat_template_path,
+                                              identity.template_sha256)),
           tokenizer(resources.text.tokenizer),
           processor(options.vision_enabled ? resources.processor.value() : fi::ProcessorOptions{}),
           sampling(sampling_defaults), vision_enabled(options.vision_enabled),
@@ -240,8 +260,10 @@ public:
         }
         output = std::make_shared<fi::OutputResources>(resources.text, options.grammar_cache_bytes,
                                                        resources.protocol);
+        bind_resources(identity, resources, !options.chat_template_path.empty(), vision_enabled);
     }
 
+    LoadedFrontendIdentity identity;
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const text::Tokenizer> tokenizer;
     fi::ProcessorOptions processor;
@@ -298,6 +320,11 @@ const ModelSamplingDefaults& Frontend::sampling_defaults() const noexcept {
 
 std::shared_ptr<const void> Frontend::identity() const noexcept { return impl_; }
 
+const LoadedFrontendIdentity& Frontend::loaded_identity() const {
+    if (!impl_) throw std::logic_error("frontend is empty");
+    return impl_->identity;
+}
+
 SamplingPreset Frontend::sampling_for(const PreparedPrompt& prompt) const {
     if (!prompt.data_) throw std::invalid_argument("prepared prompt is empty");
     return prompt.data_->sampling;
@@ -335,7 +362,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     std::vector<ChatRole> message_roles;
     message_roles.reserve(input.messages.size());
     for (const ChatMessage& message : input.messages) { message_roles.push_back(message.role); }
-    const auto tool_call_output = fi::build_tool_call_output_contract(options.tool_jsons);
+    const auto tool_call_output = fi::build_tool_call_output_contract(options.tool_jsons,
+                                                                      input.messages);
     const std::optional<std::uint32_t> leading_boundary =
         leading_instruction_boundary(message_roles);
     std::vector<PromptCacheMarker> rendered_markers = cache_hints.markers;

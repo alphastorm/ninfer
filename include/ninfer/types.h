@@ -345,10 +345,14 @@ struct OwnedMedia {
     ImageResizePolicy image_resize_policy = ImageResizePolicy::Downsize;
 };
 
+enum class ToolKind : std::uint8_t { Function, Custom };
+
 struct ToolCall {
     std::string id;
     std::string name;
+    // JSON arguments for functions; opaque input bytes for custom tools.
     std::string arguments_json;
+    ToolKind kind = ToolKind::Function;
 };
 
 enum class ToolCallStatus : std::uint8_t { InProgress, Complete, Incomplete };
@@ -359,6 +363,7 @@ struct GeneratedToolCall {
     std::string name;
     std::string arguments_json;
     ToolCallStatus status = ToolCallStatus::Complete;
+    ToolKind kind = ToolKind::Function;
 
     bool operator==(const GeneratedToolCall&) const = default;
 };
@@ -370,6 +375,8 @@ enum class ToolCallParseFallbackReason : std::uint8_t {
     MalformedStructure,
     InvalidToolName,
     UndeclaredTool,
+    SchemaMismatch,
+    DuplicateParameter,
 };
 
 [[nodiscard]] inline constexpr const char*
@@ -383,6 +390,10 @@ tool_call_parse_fallback_reason_name(ToolCallParseFallbackReason reason) noexcep
         return "invalid_tool_name";
     case ToolCallParseFallbackReason::UndeclaredTool:
         return "undeclared_tool";
+    case ToolCallParseFallbackReason::SchemaMismatch:
+        return "schema_mismatch";
+    case ToolCallParseFallbackReason::DuplicateParameter:
+        return "duplicate_parameter";
     }
     return "malformed_structure";
 }
@@ -390,6 +401,7 @@ tool_call_parse_fallback_reason_name(ToolCallParseFallbackReason reason) noexcep
 struct ToolCallParseDiagnostics {
     bool marker_seen                            = false;
     std::uint32_t structured_call_count         = 0;
+    std::uint32_t empty_arguments_omitted       = 0;
     std::uint32_t schema_mismatch_arguments     = 0;
     ToolCallParseFallbackReason fallback_reason = ToolCallParseFallbackReason::None;
 
@@ -538,6 +550,8 @@ struct PromptCacheMarker {
 
 struct ContextCacheHints {
     std::optional<std::string> session_key;
+    std::optional<std::string> reuse_scope;
+    std::optional<std::string> shared_reuse_scope;
     std::vector<PromptCacheMarker> markers;
     // Protocols with their own automatic/explicit write policy disable the Engine's structural
     // candidates. Exact reads from already-published shared prefixes remain enabled.
@@ -638,6 +652,7 @@ struct OutputDelta {
 struct ToolCallStart {
     std::uint32_t index = 0;
     std::string name;
+    ToolKind kind = ToolKind::Function;
 };
 
 struct ToolArgumentsDelta {

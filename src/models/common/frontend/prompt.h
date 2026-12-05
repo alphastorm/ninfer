@@ -55,6 +55,8 @@ struct PreparedCacheOpportunity {
 
 struct PreparedContextCache {
     std::optional<PreparedSessionKey> session_key;
+    std::optional<PreparedSessionKey> reuse_scope;
+    std::optional<PreparedSessionKey> shared_reuse_scope;
     std::vector<PreparedCacheOpportunity> opportunities;
     std::vector<std::uint32_t> semantic_boundaries;
     bool automatic_checkpoints = true;

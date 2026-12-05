@@ -1,4 +1,5 @@
 #include "models/common/frontend/chat_template.h"
+#include "models/common/frontend/digest.h"
 #include <algorithm>
 #include <fstream>
 #include <stdexcept>
@@ -7,7 +8,8 @@ namespace ninfer::models::frontend {
 using Json = nlohmann::ordered_json;
 
 ChatTemplate load_chat_template(const TextResources& resources,
-                                const std::filesystem::path& override_path) {
+                                const std::filesystem::path& override_path,
+                                std::string* selected_sha256) {
     nlohmann::ordered_json tokens = nlohmann::ordered_json::object();
     const auto config             = nlohmann::ordered_json::parse(resources.tokenizer_config_json);
     for (const char* key : {"bos_token", "eos_token", "pad_token", "unk_token", "sep_token",
@@ -38,6 +40,7 @@ ChatTemplate load_chat_template(const TextResources& resources,
             throw std::invalid_argument("cannot read chat template: " + name);
         }
     }
+    if (selected_sha256) *selected_sha256 = sha256_hex(sha256(source));
     return {text::JinjaTemplate(std::move(source), std::move(name)), std::move(tokens)};
 }
 
@@ -58,8 +61,7 @@ Json template_context(std::string_view kwargs, const Json& special_tokens) {
 }
 
 Json parse_tool_history_arguments(std::string_view arguments, std::string_view name,
-                                  std::size_t message_index, std::size_t call_index,
-                                  bool allow_ordered_pairs) {
+                                  std::size_t message_index, std::size_t call_index) {
     if (arguments.empty()) return Json::object();
     const auto invalid = [&](std::string_view reason) {
         return std::invalid_argument("messages[" + std::to_string(message_index) + "].tool_calls[" +
@@ -75,11 +77,7 @@ Json parse_tool_history_arguments(std::string_view arguments, std::string_view n
         throw invalid("cannot be represented as JSON: " + std::string(error.what()));
     }
     if (value.is_object()) return value;
-    if (allow_ordered_pairs && value.is_array() &&
-        std::ranges::all_of(value, [](const auto& item) { return item.is_object(); }))
-        return value;
-    throw invalid(allow_ordered_pairs ? "must contain an object or an array of objects"
-                                      : "must contain a JSON object");
+    throw invalid("must contain a JSON object");
 }
 
 void merge_template_option(Json& context, std::string_view key, const Json& value) {
