@@ -13,6 +13,7 @@ void EngineCore<Instance>::reserve_active_capture(const std::shared_ptr<Request>
         return;
     }
     if (scheduler_.progress_owner()) {
+        CheckpointPressure::Selection skipped(resources_.pressure, request->id, CheckpointPressure::Purpose::Capture);
         instance_.session->skip_capture(*request->sequence);
         request->capture_pending = false;
         capture_decisions_[request->lane->value].reset();
@@ -39,6 +40,7 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
     auto& decision = capture_decisions_[request->lane->value];
     if (decision && decision->sequence != *request->sequence) { decision.reset(); }
     if (checkpoint_boundary()) return false;
+    CheckpointPressure::Selection selecting(resources_.pressure, request->id, CheckpointPressure::Purpose::Capture);
     while (const auto capture = instance_.session->prepare_capture(*request->sequence)) {
         if (scheduler_.progress_owner()) {
             instance_.session->skip_capture(*request->sequence);
@@ -521,6 +523,7 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
     context_owner_ = request;
     capture_decisions_[lane].reset();
     execution_decisions_[lane].reset();
+    if (resources_.pressure) resources_.pressure->withdraw(request->id);
     return true;
 }
 
@@ -649,6 +652,8 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                                      : paused_.end();
     if (restoring && suspended == paused_.end()) return false;
     if (!lane && restoring) {
+        CheckpointPressure::Selection selecting(resources_.pressure, (*suspended)->id,
+                                                CheckpointPressure::Purpose::Admission);
         const auto victims = scheduler_.preemption_candidates(slots_);
         if (!victims.empty()) return pause_resident(victims.front());
         return false;
@@ -720,6 +725,7 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
             admission_decision_.emplace(AdmissionDecision{request, restoring, std::move(sources)});
         }
         auto& decision = *admission_decision_;
+        CheckpointPressure::Selection selecting(resources_.pressure, request->id, CheckpointPressure::Purpose::Admission);
         ContextAssessment assessment;
         bool deferred = false;
         std::optional<typename ResourceManagement::SourceChoice> waiting_choice;
@@ -971,6 +977,7 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
                                             bool allow_reclaim) {
     if (!resident_runnable(lane)) return ResidentReservation::Unavailable;
     const auto& request = slots_[lane];
+    CheckpointPressure::Selection selecting(resources_.pressure, request->id, CheckpointPressure::Purpose::Execution);
     auto& permit        = reserved_units_[lane];
     if ((unit.kind == UnitKind::Prefill || unit.kind == UnitKind::Replay) && unit_runnable(lane) &&
         permit->unit.tokens >= unit.tokens)
@@ -1359,7 +1366,7 @@ bool EngineCore<Instance>::process_measurement() {
     MeasurementCommand command;
     {
         std::lock_guard lock(queue_mutex_);
-        if (!measurement_ || !pending_.empty() || preparing_requests_) return false;
+        if (!measurement_ || !pending_.empty() || submissions_.preparing()) return false;
         command = measurement_->command;
     }
     EngineSnapshot result;

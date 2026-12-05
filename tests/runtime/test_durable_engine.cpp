@@ -1,6 +1,7 @@
 #include "resource_manager_fixture.h"
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/checkpoint_space.h"
+#include "runtime/engine/submission_capacity.h"
 
 #include <atomic>
 #include <future>
@@ -50,9 +51,9 @@ void held_prepare_and_drain() {
     require(!call(Kind::Prepare, [] { throw std::logic_error("overbooked"); }),
             "bounded queue accepted a second prepare");
     for (int i = 0; i < 10; ++i)
-        require(mailbox.boundary(mutex, [] { return false; }, [] { return false; }),
+        require(mailbox.boundary(mutex, [&] { return stopping; }, [] { return false; }, [] { return false; }),
                 "conflicting start admitted ahead of held prepare");
-    require(!mailbox.boundary(mutex, [] { return true; }, [] { return false; }) && reader.get(),
+    require(!mailbox.boundary(mutex, [&] { return stopping; }, [] { return true; }, [] { return false; }) && reader.get(),
             "retirement boundary did not serve prepare");
     require(!f.cache.erase(f.program, h), "reader lost its borrowed native contents");
     auto rejected = std::async(std::launch::async, [&] {
@@ -73,6 +74,106 @@ void held_prepare_and_drain() {
     mailbox.drain(mutex, wake, [&] { return !borrows.empty(); });
     retire.get();
     require(f.cache.erase(f.program, h), "last reader did not return its lease at stop");
+}
+
+void stopped_boundary_refuses_commit() {
+    Fixture f(0);
+    auto gate = std::make_shared<CheckpointGate>(std::string(64, 'a'));
+    const auto h = f.program.add({1, 2}, {}, Role::Continuation);
+    struct Point { Handle handle; DurablePointRole role; PrefixId prefix; };
+    const std::array points{Point{h, DurablePointRole::Continuation, f.program.checkpoint_prefix(h)}};
+    auto adoption = f.cache.prepare_adoption(gate, "one", 7, {}, points);
+    CheckpointMailbox mailbox;
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool stopped = false, published = false;
+    struct Return final : CheckpointCommands::Command {
+        bool released = false;
+        void run() noexcept override { released = true; }
+    } lease;
+    auto commit = std::async(std::launch::async, [&] {
+        DurableImportResult result{.reason = DurableReason::Cancelled};
+        mailbox.call(mutex, wake, 1, [&] { return stopped; }, CheckpointMailbox::Kind::Control, [&] {
+            if (f.cache.install_import(*adoption, 1, [&] { return published = true; }))
+                result = {DurableImportState::Imported, DurableReason::None};
+        });
+        mailbox.retire(mutex, wake, lease);
+        return result;
+    });
+    auto pending = [&] {
+        std::unique_lock lock(mutex);
+        wake.wait(lock, [&] { return mailbox.pending(); });
+        return lock;
+    };
+    { auto lock = pending(); stopped = true; }
+    const auto boundary = [&] {
+        mailbox.boundary(mutex, [&] { return stopped; }, [] { return true; }, [] { return false; });
+    };
+    boundary(); // Worker had passed its stop check. This is not teardown/drain.
+    (void)pending();
+    boundary();
+    require(commit.get().reason == DurableReason::Cancelled && !published && lease.released &&
+            f.cache.export_points(*gate).empty(), "closed boundary adopted a restore or stranded its lease");
+}
+
+void busy_borrow_yields_to_compute() {
+    CheckpointMailbox mailbox;
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool granted = true;
+    std::size_t arrivals = 0;
+    auto prepare = [&] {
+        bool borrowed = false;
+        mailbox.call(mutex, wake, 2, [&] { ++arrivals; return false; }, CheckpointMailbox::Kind::Prepare,
+                     [&] { borrowed = !granted; });
+        return borrowed;
+    };
+    auto first = std::async(std::launch::async, prepare);
+    auto queued = [&](unsigned n) {
+        std::unique_lock lock(mutex);
+        wake.wait(lock, [&] { return arrivals == n; });
+    };
+    queued(1);
+    auto second = std::async(std::launch::async, prepare);
+    queued(2);
+    auto boundary = [&] {
+        return mailbox.boundary(mutex, [] { return false; }, [] { return true; }, [] { return false; });
+    };
+    if (!boundary()) granted = false; // Frozen prefill consumes its grant on this scheduling turn.
+    boundary();
+    require(!first.get() && second.get(), "checkpoint backlog retried on the same conflicting grant");
+}
+
+void publication_deadline_releases_credit() {
+    CheckpointSessions sessions;
+    auto gate = sessions.get(std::string(64, 'a'));
+    gate->tag = "one";
+    auto token = sessions.epoch(gate->digest);
+    std::binary_semaphore preparing{0}, replacing{0}, finish{0};
+    auto writer = std::async(std::launch::async, [&] {
+        preparing.acquire();
+        return sessions.publish(gate->digest, "one", token, [&] {
+            replacing.release();
+            return finish.try_acquire_for(3s);
+        });
+    });
+    SubmissionCapacity capacity;
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool stale_enqueued = false, independent_enqueued = false;
+    auto submit = [&](CheckpointGate* target, auto prepare, auto enqueue) {
+        capacity.submit(mutex, wake, 1, target, std::chrono::steady_clock::now() + 150ms,
+            {}, [] { return false; }, [] { return false; }, [] {}, prepare, enqueue);
+    };
+    bool expired = false;
+    try {
+        submit(gate.get(), [&] { preparing.release(); replacing.acquire(); }, [&] { stale_enqueued = true; });
+    } catch (const ninfer::RequestError& error) { expired = error.kind() == ninfer::RequestErrorKind::QueueTimeout; }
+    submit(nullptr, [] {}, [&] { independent_enqueued = true; });
+    finish.release();
+    require(writer.get().state == DurableExportState::Exported && expired && !stale_enqueued &&
+            independent_enqueued && !capacity.preparing() && !gate->active && gate->observed() == token.value,
+            "expired submit blocked independent admission or invalidated the saved endpoint");
 }
 
 void replace_while_retiring() {
@@ -279,7 +380,7 @@ struct Evidence {
     std::atomic<int> held{0};
     std::vector<std::string> order;
 };
-struct Proof final : ReclaimableSessionProof {
+struct Proof : ReclaimableSessionProof {
     std::shared_ptr<Evidence> evidence;
     std::string digest;
     DurableCheckpointStats stats;
@@ -299,6 +400,59 @@ struct Proof final : ReclaimableSessionProof {
         }};
     }
 };
+
+void cancelled_pressure_releases_generation() {
+    struct PinnedStore final : ReclaimableSessionOracle {
+        mutable std::binary_semaphore unpinned{1};
+        mutable std::thread::id retired_on;
+        struct Pinned final : Proof {
+            explicit Pinned(const PinnedStore& store) : store(store) { store.unpinned.acquire(); }
+            const PinnedStore& store;
+            ~Pinned() override { store.retired_on = std::this_thread::get_id(); store.unpinned.release(); }
+        };
+        std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view,
+                                                                 std::string_view) const noexcept override {
+            auto proof = std::make_unique<Pinned>(*this);
+            proof->evidence = std::make_shared<Evidence>();
+            return proof;
+        }
+    };
+    auto store = std::make_shared<PinnedStore>();
+    std::binary_semaphore reading{0}, resume{0}, ready{0};
+    CheckpointPressure pressure([&](auto&, const auto&) {
+        reading.release();
+        return resume.try_acquire_for(2s);
+    }, [&] { ready.release(); });
+    pressure.oracle(store);
+    Fixture f(0);
+    f.cache.pressure = &pressure;
+    auto gate = std::make_shared<CheckpointGate>("a");
+    auto h = f.program.add({42}, {}, Role::Continuation);
+    f.cache.finished_candidate(f.publish(h), gate, "saved");
+    f.cache.resolve_candidate(gate->digest, "saved", true);
+    auto request = [&](unsigned id) {
+        CheckpointPressure::Selection selecting(&pressure, id, CheckpointPressure::Purpose::Admission);
+        auto cursor = f.cache.begin_reclaim(f.program, {}, {ReclaimPurpose::FreshAdmission, id});
+        return f.cache.reclaim(f.program, f.program.pressure(1), {}, cursor);
+    };
+    require(request(1) == ReclaimProgress::Deferred && reading.try_acquire_for(2s),
+            "saved victim was not pinned by pressure validation");
+    f.cache.release_source(f.program, 1); // cancel the only waiter while the reader is live
+    resume.release();
+    require(store->unpinned.try_acquire_for(2s) && store->retired_on != std::this_thread::get_id() &&
+            f.program.valid_checkpoint(h), "cancelled verification kept the store's only quota slot pinned");
+    store->unpinned.release();
+
+    require(request(2) == ReclaimProgress::Deferred && reading.try_acquire_for(2s) &&
+            request(3) == ReclaimProgress::Deferred, "two waiters did not coalesce");
+    f.cache.release_source(f.program, 2);
+    resume.release();
+    require(ready.try_acquire_for(2s) && !store->unpinned.try_acquire(),
+            "cancelling one waiter invalidated a live decision");
+    { CheckpointPressure::Selection replan(&pressure, 3, CheckpointPressure::Purpose::Admission); }
+    require(store->unpinned.try_acquire_for(2s) && store->retired_on != std::this_thread::get_id(),
+            "superseded ready plan did not retire its reader off-worker");
+}
 struct Oracle final : ReclaimableSessionOracle {
     std::shared_ptr<Evidence> evidence = std::make_shared<Evidence>();
     std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view digest,
@@ -399,6 +553,7 @@ void guarded_pressure() {
     }, [&] { wake.release(); });
     pressure.handler(handler);
     pressure.oracle(oracle);
+    CheckpointPressure::Selection selecting(&pressure, 1, CheckpointPressure::Purpose::Execution);
     const std::vector<CheckpointVictim> plan{{"b","two"}, {"a","one"}};
     require(!pressure.permit(plan).granted && handler->called.try_acquire_for(2s), "no pressure consultation");
     require(!pressure.permit(plan).granted && !oracle->evidence->held, "partial settlement admitted plan");
@@ -456,8 +611,18 @@ void guarded_pressure() {
 }
 } // namespace
 
-int main() {
-    try { held_prepare_and_drain(); replace_while_retiring(); spare_admission(); stored_lineage_and_restore();
-          destructive_plans(); guarded_pressure(); export_space_guards(); }
-    catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+int main(int argc, char** argv) {
+    try {
+        if (argc == 2) {
+            const std::string_view name = argv[1];
+            if (name == "stopped_boundary_refuses_commit") stopped_boundary_refuses_commit();
+            else if (name == "busy_borrow_yields_to_compute") busy_borrow_yields_to_compute();
+            else if (name == "cancelled_pressure_releases_generation") cancelled_pressure_releases_generation();
+            else if (name == "publication_deadline_releases_credit") publication_deadline_releases_credit();
+            else throw std::invalid_argument("unknown checkpoint case");
+        } else {
+            held_prepare_and_drain(); replace_while_retiring(); spare_admission(); stored_lineage_and_restore();
+            destructive_plans(); guarded_pressure(); export_space_guards();
+        }
+    } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

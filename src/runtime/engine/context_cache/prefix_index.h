@@ -3,6 +3,7 @@
 #include "runtime/contract/recovery.h"
 
 #include <algorithm>
+#include <exception>
 #include <list>
 #include <unordered_map>
 #include <vector>

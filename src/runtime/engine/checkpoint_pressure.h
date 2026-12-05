@@ -30,9 +30,17 @@ struct CheckpointPermission {
     std::vector<CurrentGenerationGuard> guards;
 };
 
-// One background verifier, one coalesced job per selected victim set. Answers are not
-// consumed: if a plan is replanned with different peers, the complete new plan must settle.
+// One background verifier, one coalesced job per selected victim set. A replanned
+// closure must settle as a whole; an abandoned closure must not pin store quota.
 class CheckpointPressure {
+public:
+    enum class Purpose { Admission, Execution, Capture };
+private:
+    struct Demand {
+        std::uint64_t request;
+        Purpose purpose;
+        std::uint64_t pass;
+    };
     using Names = std::vector<CheckpointVictim>;
     using Proofs = std::vector<std::unique_ptr<ReclaimableSessionProof>>;
     enum class State { Queued, Running, Pending, Ready };
@@ -43,8 +51,34 @@ class CheckpointPressure {
         std::uint64_t revision = 0;
         std::optional<std::uint64_t> guard_retry;
         Proofs proofs;
+        std::vector<Demand> waiters;
     };
 public:
+    // Worker-only. A planning pass may try several alternatives. Keep just the jobs
+    // that this request still needs, without invalidating another request's interest.
+    class Selection {
+    public:
+        Selection(CheckpointPressure* pressure, std::uint64_t request, Purpose purpose)
+            : pressure_(pressure), demand_{request, purpose, pressure ? ++pressure->pass_ : 0} {
+            if (pressure_) previous_ = std::exchange(pressure_->selection_, &demand_);
+        }
+        Selection(const Selection&) = delete;
+        ~Selection() {
+            if (!pressure_) return;
+            pressure_->selection_ = previous_;
+            pressure_->withdraw_if([&](const Demand& d) {
+                return d.request == demand_.request && d.purpose == demand_.purpose &&
+                       d.pass != demand_.pass;
+            });
+        }
+    private:
+        CheckpointPressure* pressure_;
+        Demand demand_;
+        const Demand* previous_ = nullptr;
+    };
+    void withdraw(std::uint64_t request) {
+        withdraw_if([&](const Demand& d) { return d.request == request; });
+    }
     using Validate = std::function<bool(ReclaimableSessionProof&, const DurableLimits&)>;
     CheckpointPressure(Validate validate, std::function<void()> wake)
         : validate_(std::move(validate)), wake_(std::move(wake)), verifier_([this] { run(); }) {}
@@ -90,6 +124,7 @@ public:
 
     CheckpointPermission permit(Names names) {
         if (names.empty()) return {};
+        if (!selection_) return {false};
         std::sort(names.begin(), names.end());
         names.erase(std::unique(names.begin(), names.end()), names.end());
         std::lock_guard lock(mutex_);
@@ -100,11 +135,16 @@ public:
                 retire_locked(std::move(jobs_.front()));
                 jobs_.erase(jobs_.begin());
             }
-            jobs_.push_back(std::make_shared<Job>(std::move(names)));
+            it = jobs_.insert(jobs_.end(), std::make_shared<Job>(std::move(names)));
+            has_jobs_ = true;
             cv_.notify_one();
-            return {false};
         }
         auto& job = **it;
+        const auto waiter = std::ranges::find_if(job.waiters, [&](const Demand& d) {
+            return d.request == selection_->request && d.purpose == selection_->purpose;
+        });
+        if (waiter == job.waiters.end()) job.waiters.push_back(*selection_);
+        else waiter->pass = selection_->pass;
         if (job.state == State::Pending && job.revision != revision_) {
             job.state = State::Queued;
             cv_.notify_one();
@@ -139,10 +179,24 @@ public:
             coordinator.cv_.notify_one();
         };
         jobs_.erase(it);
+        has_jobs_ = !jobs_.empty();
         return result;
     }
 
 private:
+    template<class Abandoned>
+    void withdraw_if(Abandoned abandoned) {
+        if (!has_jobs_) return;
+        std::lock_guard lock(mutex_);
+        const auto removed = std::erase_if(jobs_, [&](auto& job) {
+            std::erase_if(job->waiters, abandoned);
+            if (!job->waiters.empty()) return false;
+            retire_locked(job);
+            return true;
+        });
+        has_jobs_ = !jobs_.empty();
+        if (removed) cv_.notify_one();
+    }
     // A last reader can own file descriptors. Return it to the verifier without allocating
     // on the worker, after releasing the short-lived generation guards.
     void retire_locked(std::shared_ptr<CheckpointProofPins> pins) noexcept {
@@ -152,6 +206,7 @@ private:
     void retire_jobs() noexcept {
         for (auto& job : jobs_) retire_locked(std::move(job));
         jobs_.clear();
+        has_jobs_ = false;
         ++revision_;
         cv_.notify_one();
     }
@@ -209,10 +264,12 @@ private:
             try { ready = resolve(job->names, handler, oracle, proofs); } catch (...) {}
             if (!ready) proofs.clear();
             lock.lock();
-            job->proofs.swap(proofs);
-            job->state = ready ? State::Ready : State::Pending;
-            const bool wake = (ready || job->revision != revision_) &&
-                              std::ranges::find(jobs_, job) != jobs_.end();
+            const bool live = std::ranges::find(jobs_, job) != jobs_.end();
+            if (live) {
+                job->proofs.swap(proofs);
+                job->state = ready ? State::Ready : State::Pending;
+            }
+            const bool wake = live && (ready || job->revision != revision_);
             lock.unlock();
             if (wake) wake_();
             proofs.clear();
@@ -227,6 +284,9 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::vector<std::shared_ptr<Job>> jobs_;
+    std::atomic<bool> has_jobs_{false};
+    const Demand* selection_ = nullptr; // worker-only, never read by verifier or I/O callers
+    std::uint64_t pass_ = 0;
     std::shared_ptr<CheckpointProofPins> retired_;
     std::shared_ptr<PressureCheckpointHandler> handler_;
     std::shared_ptr<const ReclaimableSessionOracle> oracle_;

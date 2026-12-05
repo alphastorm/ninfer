@@ -23,6 +23,13 @@ ninfer_add_test(ninfer_durable_engine_test BOUNDED_HOST
           "${PROJECT_SOURCE_DIR}/src/models/common/context/prefix.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/context/request_ledger.cpp"
   LIBRARIES ninfer_runtime_support)
+foreach(case IN ITEMS stopped_boundary_refuses_commit busy_borrow_yields_to_compute
+                      cancelled_pressure_releases_generation publication_deadline_releases_credit)
+  set(test ninfer_durable_${case}_test)
+  add_test(NAME ${test} COMMAND ninfer_durable_engine_test ${case})
+  set_tests_properties(${test} PROPERTIES TIMEOUT 15)
+  ninfer_bounded_host_test(${test} ninfer_durable_engine_test)
+endforeach()
 
 foreach(gate IN ITEMS contention pressure)
   add_executable(ninfer_durable_${gate}_real

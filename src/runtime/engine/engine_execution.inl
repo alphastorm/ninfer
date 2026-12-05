@@ -733,6 +733,7 @@ void EngineCore<Instance>::fail_all(std::exception_ptr error) noexcept {
         pending.swap(pending_);
         measurement = std::move(measurement_);
     }
+    submission_stop_.request_stop();
     finish_completion_exposure();
     scheduler_ = Scheduling{};
     const std::shared_ptr<Request> materializing_request =

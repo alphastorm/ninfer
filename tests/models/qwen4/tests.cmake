@@ -80,7 +80,7 @@ add_test(NAME ninfer_qwen4_packed_prefill_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
     $<TARGET_FILE:ninfer_qwen4_packed_prefill_test>)
 set_tests_properties(ninfer_qwen4_packed_prefill_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
-foreach(case IN ITEMS shared_tail_permit export_compaction import_compaction import_cancel address_pin codec_cancel)
+foreach(case IN ITEMS shared_tail_permit export_compaction import_compaction import_cancel address_pin codec_cancel cancel_capture_retry)
   set(test ninfer_qwen4_durable_${case}_test)
   add_test(NAME ${test} COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
     $<TARGET_FILE:ninfer_qwen4_packed_prefill_test> ${case})

@@ -1,12 +1,15 @@
 #pragma once
 
+#include "ninfer/types.h"
 #include "runtime/contract/durable_engine_api.h"
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <exception>
 #include <map>
 #include <mutex>
+#include <stop_token>
 
 namespace ninfer::runtime {
 
@@ -24,6 +27,7 @@ struct CheckpointGate {
     // Only callers may block on the current-pointer sync. Worker retirements that overlap
     // an already accepted publication linearize immediately after it, not inside its fsync.
     std::mutex publication;
+    std::condition_variable_any published;
     bool replacing = false;
     std::uint64_t after_replace = 0;
     std::uint64_t epoch = 0, order = 0;
@@ -31,6 +35,19 @@ struct CheckpointGate {
     std::string tag;
     void advance() noexcept { ++(replacing ? after_replace : epoch); }
     std::uint64_t observed() const noexcept { return epoch + after_replace; }
+
+    // The returned short lock orders ingress with the epoch check at the start of publish.
+    // Never acquire the publication mutex on ingress: it spans blocking storage I/O.
+    auto lock_for_submission(std::chrono::steady_clock::time_point deadline, std::stop_token stop) {
+        std::unique_lock lock(mutex);
+        if (replacing) published.wait_until(lock, stop, deadline, [&] { return !replacing; });
+        if (stop.stop_requested())
+            throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable");
+        if (std::chrono::steady_clock::now() >= deadline)
+            throw RequestError(RequestErrorKind::QueueTimeout,
+                               "inference request expired at checkpoint publication");
+        return lock;
+    }
 };
 
 class CheckpointSessions {
@@ -74,6 +91,7 @@ public:
             gate->epoch += std::exchange(gate->after_replace, 0);
             gate->replacing = false;
         }
+        gate->published.notify_all();
         if (replaced) return {DurableExportState::Exported, DurableReason::None};
         return {DurableExportState::Refused, DurableReason::IoUnavailable};
     }
@@ -174,20 +192,24 @@ public:
         wake.notify_all();
         completed_.wait(lock, [&] { return node.done; });
     }
-    template<class Ready, class Started>
-    bool boundary(std::mutex& mutex, Ready ready, Started started) {
+    template<class Closed, class Ready, class Started>
+    bool boundary(std::mutex& mutex, Closed closed, Ready ready, Started started) {
         if (!pending()) return false;
         std::unique_lock lock(mutex);
         // A stream of HTTP notifications cannot overtake a held prepare indefinitely.
         for (auto n = controls_.load(); n; --n) {
             --controls_;
-            finish(lock, *control_.pop(), true);
+            auto* node = control_.pop();
+            finish(lock, *node, node->retire || !closed());
         }
         if (prepare_.empty()) return false;
-        if (!ready()) return true;
+        const bool accept = !closed();
+        if (accept && !ready()) return true;
         --prepares_;
-        finish(lock, *prepare_.pop(), true);
-        return started() || !prepare_.empty();
+        finish(lock, *prepare_.pop(), accept);
+        // A refused borrow may conflict with an issued native compute grant. Give that
+        // grant its turn even if another caller already queued the same save.
+        return accept && started();
     }
     template<class Borrowed>
     void drain(std::mutex& mutex, std::condition_variable& wake, Borrowed borrowed) {

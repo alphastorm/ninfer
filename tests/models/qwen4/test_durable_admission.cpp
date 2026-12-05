@@ -1,8 +1,11 @@
 #include "test_durable_files.h"
 #include "models/common/qwen/frontend/test_access.h"
+#include "models/qwen4/runtime_types.h"
 #include "models/qwen4/session/session.h"
 #include "models/qwen4/session/durable_layout.h"
 #include "models/qwen4/session/durable_transfer.h"
+#include "runtime/engine/context_cache/resource_manager.h"
+#include "runtime/engine/scheduler.h"
 
 #include <future>
 #include <latch>
@@ -56,7 +59,7 @@ struct Rank : q4::DurableRank {
     std::unique_ptr<q4::DurableTransfer> borrow(std::size_t) override { return std::make_unique<Transfer>(*this); }
 };
 
-q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& rank) {
+q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& rank, unsigned states) {
     auto layout = std::make_shared<DurableNativeLayout>();
     layout->continuation_codec = "qwen4-checkpoint-set/1";
     layout->state_bytes = state_bytes;
@@ -68,7 +71,7 @@ q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& 
                  {"index_key",0,"bf16",1,1,4,256,2,32,16}}}};
     codec::finalize_layout(*layout);
     q4::SessionPlan result{spec.shape, spec.batches};
-    result.context = {.ranks={{0,arena,arena}}, .state={32,{{0,{{0,state_bytes,16}}}}},
+    result.context = {.ranks={{0,arena,arena}}, .state={states,{{0,{{0,state_bytes,16}}}}},
                       .pools={{0,64,32,6,2,{{0,{page_bytes,16}}}}}, .metadata_budget_bytes=8<<20};
     result.checkpoint_layout=std::move(layout);
     result.checkpoint_rank=rank;
@@ -87,19 +90,20 @@ struct Fixture {
     q4::Session s;
     fs::path root;
     Fixture(const char* root, std::shared_ptr<const q4::ModelDefinition> model, const q4::WorkContract& spec,
-            runtime::Executor<q4::ExecutionTypes>& executor)
-        : options(plan(spec,rank)), s(q4::prepare_session(std::move(model),options),executor), root(root) {}
-    q4::RequestBasePlan prompt(unsigned count, TokenId token) {
+            runtime::Executor<q4::ExecutionTypes>& executor, unsigned states = 32)
+        : options(plan(spec,rank,states)), s(q4::prepare_session(std::move(model),options),executor), root(root) {}
+    q4::RequestBasePlan prompt(unsigned count, TokenId token, unsigned output = 1) {
         models::qwen::PreparedPromptData p;
         p.token_ids.assign(count,token);
         p.token_types.resize(count);
         p.positions.resize(3*count);
         for (unsigned axis=0;axis<3;++axis) std::iota(p.positions.begin()+axis*count,p.positions.begin()+(axis+1)*count,0);
         return s.plan_request(models::qwen::FrontendTestAccess::from_data(std::move(p)),
-                              {.requested_output_tokens=1,.allow_prefix_reuse=true});
+                              {.requested_output_tokens=output,.allow_prefix_reuse=true});
     }
-    q4::SequenceHandle bind(unsigned n, TokenId token, unsigned lane, std::optional<q4::CheckpointHandle> from={}) {
-        auto base=prompt(n,token);
+    q4::SequenceHandle bind(unsigned n, TokenId token, unsigned lane, std::optional<q4::CheckpointHandle> from={},
+                            unsigned output = 1) {
+        auto base=prompt(n,token,output);
         auto source=s.inspect_source(base,from);
         require(source && s.start_binding(base,{lane},*source,nullptr,Kind::Prefill,n),"could not bind");
         return *next<q4::ContextProgress>(s).sequence;
@@ -175,6 +179,90 @@ void shared_tail_permit(Fixture& f, Memory route) {
         require(f.s.checkpoint_metadata(end).frontier==5,"re-priced prefill did not advance");
     });
     require(after.inventory==before.inventory,"saved prefix changed during sibling prefill");
+}
+
+void cancel_capture_retry(Fixture& f) {
+    auto victim = f.seed(19);
+    const std::array members{f.bind(5, 31, 0), f.bind(3, 32, 1, {}, 4)};
+    const std::array grants{runtime::PrefillGrant{2}, runtime::PrefillGrant{3}};
+    f.grant(members[0], 2);
+    f.grant(members[1], 3);
+    const auto capture = f.s.prepare_capture(members[1]);
+    require(capture && !capture->reserved, "piggyback unexpectedly has spare State");
+    f.s.skip_capture(members[1]);
+    require(bool(f.s.start_prefill(members, grants)), "piggyback did not enter the packed batch");
+    auto progress = next<q4::PrefillProgress>(f.s);
+    const std::array decisions{runtime::CommitDecision{}, runtime::CommitDecision{.accepted_tokens = 1}};
+    const auto committed = f.s.commit(std::move(progress.pending.value()), decisions);
+    require(!committed.rows[1].capture_ready && f.s.retry_capture(members[1]),
+            "missing native retry at the skipped prompt frontier");
+    (void)next<runtime::ExecutionComplete>(f.s);
+    auto retry = f.s.prepare_capture(members[1]);
+    require(retry && !retry->reserved, "retry no longer needs victim permission");
+
+    struct Pending final : runtime::PressureCheckpointHandler {
+        std::latch consulted{1};
+        void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override {
+            consulted.count_down(); // default outcome remains Pending
+        }
+        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+    };
+    auto handler = std::make_shared<Pending>();
+    runtime::CheckpointPressure pressure([](auto&, const auto&) { return false; }, [] {});
+    pressure.handler(handler);
+    runtime::ResourceManager<q4::RuntimeTypes> cache(true, {});
+    cache.pressure = &pressure;
+    auto original = f.prompt(3, 19);
+    auto root = cache.candidates(f.s, original).back();
+    const auto owner = cache.adopt(f.s, root, original, 1, false);
+    cache.publish(f.s, owner, victim);
+    cache.finish(f.s, owner, original, 1);
+    auto gate = std::make_shared<runtime::CheckpointGate>(std::string(64, 'a'));
+    cache.finished_candidate(owner, gate, "saved");
+    cache.resolve_candidate(gate->digest, "saved", true);
+    runtime::CheckpointPressure::Selection selection(&pressure, 2, runtime::CheckpointPressure::Purpose::Capture);
+    auto reserved_victim = cache.try_destructive({&victim, 1}, [&] {
+        return f.s.prepare_capture(members[1], {&victim, 1}, runtime::CaptureStorage::Device)->reserved;
+    });
+    require(!reserved_victim, "unsettled capture was licensed");
+    handler->consulted.wait();
+    struct Row {
+        using SequenceHandle = q4::SequenceHandle;
+        std::uint64_t id;
+        std::optional<SequenceHandle> sequence;
+        std::optional<runtime::LaneId> lane;
+        bool capture_pending;
+    };
+    std::array<std::shared_ptr<Row>, 2> slots{{{}, std::make_shared<Row>(
+        Row{2, members[1], runtime::LaneId{1}, true})}};
+    const std::array<std::uint64_t, 2> cancelled{0, 2};
+    runtime::Scheduler<Row>::cancel_active(slots, cancelled, f.s, [&](const auto& row) {
+        require(!row->capture_pending && f.s.abort(*row->sequence).status == runtime::ConsumeStatus::Consumed,
+                "unstarted retry was not dropped before abort");
+        slots[1].reset();
+    });
+    require(!slots[1] && f.s.valid_checkpoint(victim), "Pending pressure blocked terminal cancellation");
+    auto replacement = f.bind(2, 33, 1, {}, 4);
+    require(f.s.abort(members[0]).status == runtime::ConsumeStatus::Consumed, "primary did not release State");
+    f.grant(replacement, 2);
+    const auto reserved = f.s.prepare_capture(replacement);
+    require(reserved && reserved->reserved && f.s.start_prefill(replacement),
+            "replacement row could not use the released State");
+    auto start = next<q4::PrefillProgress>(f.s);
+    if (start.pending) {
+        const runtime::CommitDecision keep{.accepted_tokens = 1};
+        (void)f.s.commit(std::move(*start.pending), {&keep, 1});
+    }
+    while (f.s.execution_pending(replacement)) (void)f.s.poll();
+    require(f.s.start_capture(replacement) == runtime::ContextStart::Started, "capture was not submitted");
+    slots[1] = std::make_shared<Row>(Row{3, replacement, runtime::LaneId{1}, true});
+    const std::array<std::uint64_t, 2> cancel_replacement{0, 3};
+    runtime::Scheduler<Row>::cancel_active(slots, cancel_replacement, f.s, [](const auto&) {
+        throw std::logic_error("submitted capture aborted before native retirement");
+    });
+    require(next<q4::ContextProgress>(f.s).published &&
+            f.s.abort(replacement).status == runtime::ConsumeStatus::Consumed,
+            "submitted capture did not drain on the reused lane");
 }
 
 void compaction(Fixture& f,bool importing) {
@@ -288,6 +376,11 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
             Fixture f(root,model,spec,executor);
             shared_tail_permit(f,route);
         }
+        return;
+    }
+    if (name == "cancel_capture_retry") {
+        Fixture f(root, std::move(model), spec, executor, 3);
+        cancel_capture_retry(f);
         return;
     }
     Fixture f(root,std::move(model),spec,executor);

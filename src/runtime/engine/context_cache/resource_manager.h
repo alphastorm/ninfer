@@ -582,6 +582,7 @@ public:
 
     void binding_started(std::uint64_t request, std::span<const Handle> retired,
                          std::optional<Handle> consumed) {
+        if (pressure) pressure->withdraw(request);
         if (auto* waiting = find_waiting(request)) { waiting->binding = true; }
         for (const auto handle : retired) { forget(handle); }
         if (consumed) {
@@ -599,6 +600,7 @@ public:
     }
 
     void release_source(Session& session, std::uint64_t request) {
+        if (pressure) pressure->withdraw(request);
         const auto found = waiting_lookup_.find(request);
         if (found == waiting_lookup_.end()) return;
         auto held = std::move(found->second->held);

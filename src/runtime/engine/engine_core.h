@@ -8,6 +8,7 @@
 #include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/engine/context_cache/placement_policy.h"
 #include "runtime/engine/scheduler.h"
+#include "runtime/engine/submission_capacity.h"
 #include "runtime/engine/speculative_calibration.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/idle_warm_window.h"
@@ -160,6 +161,7 @@ public:
             std::lock_guard lock(queue_mutex_);
             stopping_ = true;
         }
+        submission_stop_.request_stop();
         queue_cv_.notify_all();
     }
 
@@ -247,30 +249,17 @@ public:
 
         std::uint64_t request_id        = 0;
         std::uint64_t publication_order = 0;
-        {
-            std::unique_lock lock(queue_mutex_);
-            if (!queue_cv_.wait_until(lock, pending_deadline,
-                                      [&] { return stopping_ || failed_ || !measurement_; }))
-                throw RequestError(RequestErrorKind::QueueTimeout,
-                                   "inference request expired at a measurement boundary");
-            if (stopping_ || failed_) {
-                throw RequestError(RequestErrorKind::Unavailable,
-                                   "inference engine is unavailable");
-            }
-            if (outstanding_ >= max_outstanding_) {
-                throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
-            }
+        auto gate = digest.empty() ? nullptr : sessions_.get(digest);
+        std::shared_ptr<Request> request;
+        submissions_.submit(queue_mutex_, queue_cv_, max_outstanding_, gate.get(), pending_deadline,
+                            submission_stop_.get_token(), [&] { return stopping_ || failed_; },
+                            [&] { return bool(measurement_); }, [&] {
             if (next_request_id_ == 0 || next_publication_order_ == 0) {
                 throw std::overflow_error("request identity space exhausted");
             }
-            ++outstanding_;
-            ++preparing_requests_;
             request_id        = next_request_id_++;
             publication_order = next_publication_order_++;
-        }
-
-        std::shared_ptr<Request> request;
-        try {
+        }, [&] {
             const auto constraint_started =
                 observation.constraint_timings ? Clock::now() : submitted;
             auto output = instance_.frontend.make_output_session(
@@ -301,39 +290,16 @@ public:
             request->speculative_stats.attempted_per_position.resize(speculative_positions_);
             request->speculative_stats.accepted_per_position.resize(speculative_positions_);
             request->context_transfers.resize(instance_.session->kv_pools().size() + 1);
-            if (!digest.empty()) {
-                request->checkpoint_gate = sessions_.get(digest);
+            if (gate) {
+                request->checkpoint_gate = gate;
                 request->checkpoint_tag = std::move(tag);
             }
-        } catch (...) {
-            {
-                std::lock_guard lock(queue_mutex_);
-                --preparing_requests_;
-                --outstanding_;
-            }
-            queue_cv_.notify_all();
-            throw;
-        }
-
-        std::unique_lock<std::mutex> publish_lock, gate_lock;
-        if (request->checkpoint_gate) publish_lock = std::unique_lock(request->checkpoint_gate->publication);
-        if (request->checkpoint_gate) gate_lock = std::unique_lock(request->checkpoint_gate->mutex);
-        {
-            std::lock_guard lock(queue_mutex_);
-            --preparing_requests_;
-            if (stopping_ || failed_) {
-                --outstanding_;
-                throw RequestError(RequestErrorKind::Unavailable,
-                                   "inference engine is unavailable");
-            }
+        }, [&] {
             pending_.push_back(request);
-            if (request->checkpoint_gate) {
-                ++request->checkpoint_gate->active;
-                request->checkpoint_gate->advance();
-            }
             pending_scan_requested_.store(true, std::memory_order_release);
             ++submitted_requests_;
-        }
+        });
+
         request_admission_check();
         queue_cv_.notify_all();
         return Submission(*this, std::move(request));
@@ -410,7 +376,7 @@ private:
     friend class CheckpointEngineAccess;
     bool checkpoint_boundary() {
         // A queued but not started maintenance task is not an admitted producer.
-        return checkpoint_mailbox_.boundary(queue_mutex_, [&] {
+        return checkpoint_mailbox_.boundary(queue_mutex_, [&] { return stopping_ || failed_; }, [&] {
             return !compute_ && !retiring_ && !materializing_ && !context_owner_ &&
                    !instance_.executor->has_pending_work();
         }, [&] { return instance_.executor->has_pending_work(); });
@@ -872,8 +838,7 @@ private:
     std::condition_variable queue_cv_;
     std::deque<std::shared_ptr<Request>> pending_;
     std::unique_ptr<MeasurementRequest> measurement_;
-    std::size_t preparing_requests_       = 0;
-    std::size_t outstanding_              = 0;
+    SubmissionCapacity submissions_;
     std::uint64_t next_request_id_        = 1;
     std::uint64_t submitted_requests_     = 0;
     std::uint64_t next_publication_order_ = 1;
@@ -923,6 +888,7 @@ private:
     std::vector<ExecutionProgress> execution_observations_;
     bool stopping_ = false;
     bool failed_   = false;
+    std::stop_source submission_stop_;
     std::thread worker_;
 };
 
