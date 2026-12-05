@@ -45,8 +45,8 @@ public:
                                                     std::string_view prompt_text) {
         const auto schedule = models::speculative::build_corner_calibration_schedule(constraints_);
         if (schedule.empty()) return {};
-        started_ = Clock::now();
         StartupPhaseScope phase(observer, StartupPhase::SpeculativeCalibration);
+        started_ = Clock::now(); // Synchronous Begin reporting is outside the probe budget.
         const auto pattern = instance_.frontend.tokenize_text(prompt_text);
         if (pattern.empty()) throw std::logic_error("speculative calibration prompt is empty");
         try {

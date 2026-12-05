@@ -1,5 +1,7 @@
 #include "runtime/engine/rank_price_profile.h"
 #include "distributed/communication.h"
+#include "distributed/communication/price_profile.h"
+#include "models/common/speculative/price_resources.h"
 #include "distributed/communication/native/rdma.h"
 #include "models/common/moe/offload/plan.h"
 #include "models/common/speculative/cost_model.h"
@@ -168,7 +170,28 @@ int main() {
     check<runtime::PriceDevice>("physical device", {9, 0});
     check<CpuTopologyInfo>("CPU placement", {11, 0});
     check<BuildInfo>("executable", {9, 0});
+    check<speculative::LoadedBuild>("loaded executable and libraries", {4, 0});
+    check<speculative::PriceResources>("materialized CPU ISA and Disk PLE files", {8, 0});
     check<distributed::ResolvedGroupRoute>("selected transport", {25, 0});
+    // Structural mutation alone cannot classify an unobservable delegate. Freeze
+    // the accepted and refused collective × peer selections at the actual pin gate.
+    const std::optional<CommunicationBackend> choices[]{
+        {}, CommunicationBackend::Native, CommunicationBackend::Nccl};
+    unsigned accepted = 0, refused = 0;
+    for (auto collective : choices) for (auto peers : choices) {
+        distributed::ResolvedGroupRoute route{};
+        if (collective) route.routing.collectives.push_back({{}, *collective});
+        route.routing.peers = peers;
+        bool ok = true;
+        try {
+            pp::Fingerprint key;
+            distributed::append_price_route(key, route);
+        } catch (const std::invalid_argument&) { ok = false; }
+        if (ok != (collective != CommunicationBackend::Nccl && peers != CommunicationBackend::Nccl))
+            throw std::runtime_error("unidentified NCCL transport price policy changed");
+        ++(ok ? accepted : refused);
+    }
+    if (accepted != 4 || refused != 5) ++changed_schemas;
     namespace rdma = distributed::detail::native;
     check<rdma::DeviceView>("RDMA geometry", {5, 4});
     check<rdma::Port>("RDMA local port", {21, 0});

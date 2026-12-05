@@ -541,6 +541,8 @@ public:
 
     ExpertCacheUsage cache_usage() const override { return {}; }
 
+    std::optional<CpuFeatures> worker_features() const noexcept override { return {}; }
+
     const moe::ScheduleDescription& description() const noexcept override { return description_; }
 
 private:

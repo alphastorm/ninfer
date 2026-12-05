@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/cpu/system.h"
+#include "models/common/speculative/loaded_build.h"
 #include "models/common/speculative/price_profile.h"
 #include "ninfer/build_info.h"
 
@@ -16,8 +17,9 @@ struct PriceDevice {
 };
 template<class Plan, class... Transport>
 std::string rank_price_profile(const PriceDevice& device, const Plan& plan,
+                               const models::speculative::LoadedBuild& images,
                                const Transport&... transport) {
-    return price_profile::digest(device, plan, transport...);
+    return price_profile::digest(device, plan, images, transport...);
 }
 template<class Plan, class... Transport>
 std::string rank_price_profile(const DeviceContext& device, const Plan& plan,
@@ -30,6 +32,7 @@ std::string rank_price_profile(const DeviceContext& device, const Plan& plan,
     const CpuTopology topology;
     return rank_price_profile(PriceDevice{p.uuid.bytes, p.name, p.major, p.minor,
                               device.multiprocessor_count(), driver, runtime, device.sync_mode()},
-                              plan, topology.info(), build_info(), transport...);
+                              plan, models::speculative::loaded_build(),
+                              topology.info(), build_info(), transport...);
 }
 } // namespace ninfer::runtime

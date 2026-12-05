@@ -56,6 +56,11 @@ std::optional<GraphMemorySummary> RankProgram::graph_memory_observation() const 
 
 RankMemoryUsage RankProgram::observe_resources() const { return impl_->observe_resources(); }
 
+speculative::PriceResources RankProgram::price_resources() const {
+    const auto& moe = impl_->resources.moe;
+    return {.worker_features = moe ? moe->worker_features() : std::nullopt};
+}
+
 void RankProgram::reset_measurement_peaks() noexcept { impl_->reset_measurement_peaks(); }
 
 std::unique_ptr<RankProgram> create_rank_program(const execution::Parameters& parameters,

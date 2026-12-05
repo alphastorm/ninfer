@@ -620,6 +620,11 @@ void Resources::synchronize() const { impl_->synchronize(); }
 
 std::uint64_t Resources::uploaded_bytes() const noexcept { return impl_->cache.uploaded_bytes(); }
 
+std::optional<CpuFeatures> Resources::worker_features() const noexcept {
+    const auto host = impl_->bridge.execution_view().host;
+    return host ? std::optional{host->cpu.features()} : std::nullopt;
+}
+
 ExpertCacheUsage Resources::cache_usage() const { return impl_->cache.usage(); }
 
 const Plan& Resources::plan() const { return *impl_->plan; }

@@ -1,6 +1,6 @@
 #include "distributed/communication/selection.h"
 #include "core/platform.h"
-#include "core/price_profile.h"
+#include "distributed/communication/price_profile.h"
 
 #if NINFER_TARGET_SPARK
 #    include "distributed/communication/native/rdma.h"
@@ -188,7 +188,7 @@ Device Group::device() const noexcept { return impl_->device; }
 
 std::string Group::price_fingerprint() const {
     price_profile::Fingerprint key;
-    key.append(static_cast<const ResolvedGroupRoute&>(*impl_));
+    append_price_route(key, *impl_);
     for (const auto& route : impl_->backends) {
         key.append(route.implementation->kind());
         key.append(route.implementation->price_fingerprint());

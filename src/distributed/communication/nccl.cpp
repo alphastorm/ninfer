@@ -2,7 +2,6 @@
 
 #include "core/layout.h"
 #include "core/platform.h"
-#include "core/price_profile.h"
 
 #include <nccl.h>
 
@@ -10,7 +9,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
-#include <unistd.h>
 
 namespace ninfer::distributed::detail {
 namespace {
@@ -83,18 +81,6 @@ public:
     ~NcclBackend() override { abort(); }
 
     CommunicationBackend kind() const noexcept override { return CommunicationBackend::Nccl; }
-
-    std::string price_fingerprint() const override {
-        int version;
-        check_nccl(ncclGetVersion(&version), "NCCL version");
-        // Include NCCL's own settings after communicator initialization, not only the
-        // explicit config passed to InitRankConfig. Environment ordering is not stable.
-        std::vector<std::string_view> settings;
-        for (auto** env = environ; *env; ++env)
-            if (std::string_view value(*env); value.starts_with("NCCL_")) settings.push_back(value);
-        std::ranges::sort(settings);
-        return price_profile::digest(version, config_, settings);
-    }
 
     BackendConnection prepare(const GroupRequirements&) override { return {kind(), {}}; }
 

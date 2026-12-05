@@ -3,6 +3,8 @@
 #include "runtime/engine/rank_price_profile.h"
 #include "models/glm5next/program/planning.h"
 #include "distributed/communication.h"
+#include "distributed/communication/price_profile.h"
+#include "models/qwen4/ple/disk/price_backing.h"
 #include "ninfer/types.h"
 #include "fixtures/durable/posix_test.h"
 
@@ -10,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <dlfcn.h>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -163,6 +166,9 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
         EngineDescription execution;
         LoadSummary load;
         CalibrationConstraints calibration;
+        distributed::ResolvedGroupRoute group;
+        PriceResources resources;
+        LoadedBuild build;
     };
     Profile base;
     base.execution.ranks = {{.hardware = "GPU A"}, {.rank = 1, .node = 1, .hardware = "GPU A"}};
@@ -171,27 +177,55 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
     base.load.price_parallel_plan = "same parallel plan";
     glm5next::ExecutionPlan plan{};
     plan.shape.index_format = KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0;
-    distributed::ResolvedGroupRoute group{{}, {
+    base.group = {{}, {
         {{{distributed::Collective::AllReduce, DType::BF16, 64, 1024, 64},
           CommunicationBackend::Native}}, CommunicationBackend::Native}};
-    auto& routes = group.routing;
-    const auto rank = [&] {
-        return runtime::rank_price_profile(runtime::PriceDevice{}, plan, price_profile::digest(group));
+    // Same pathname, same SONAME and engine metadata, different compiled code.
+    // Rename the DSO so a filename-only inventory would silently miss the change.
+    const auto build_with = [&](const char* library, bool replace = false) {
+        const auto image = dir.path / "cpu-image.so";
+        std::filesystem::remove(image);
+        std::filesystem::copy_file(library, image);
+        const auto close = [](void* h) { ::dlclose(h); };
+        std::unique_ptr<void, decltype(close)> handle(::dlopen(image.c_str(), RTLD_NOW), close);
+        if (!handle) throw std::runtime_error(::dlerror());
+        if (replace) { // A package replacement must not describe the still-mapped old inode.
+            std::filesystem::remove(image);
+            std::filesystem::copy_file(PRICE_CPU_O0, image);
+        }
+        auto build = loaded_build();
+        require(build.libraries.contains("libninfer_price_cpu.so"), "mapped CPU image omitted");
+        return build;
     };
-    base.load.price_rank_profiles = {rank(), rank()};
-    base.load.ple = PleLoadSummary{ResolvedPlePlacement::Device, 4096};
+    base.build = build_with(PRICE_CPU_O2);
+    base.resources.worker_features = CpuFeatures{static_cast<unsigned>(CpuFeature::Avx2) |
+                                                static_cast<unsigned>(CpuFeature::Fma) |
+                                                static_cast<unsigned>(CpuFeature::F16c)};
+    base.resources.disk_files = {{259, 1, "volume-a", 4096, 512}};
+    const auto describe = [&](const Profile& p) {
+        auto summary = p.load;
+        price_profile::Fingerprint route;
+        distributed::append_price_route(route, p.group);
+        const auto transport = route.finish();
+        for (auto& key : summary.price_rank_profiles)
+            key = runtime::rank_price_profile(runtime::PriceDevice{}, key, p.build,
+                                              p.resources, transport);
+        return summary;
+    };
+    base.load.price_rank_profiles.assign(2, price_profile::digest(plan));
+    base.load.ple = PleLoadSummary{ResolvedPlePlacement::Disk, 4096};
     const std::array artifact{std::byte{42}};
     const std::array widths{1U, 4U, 8U};
     const auto save = [&](const Profile& p) {
         auto options = p.options;
         options.save_speculative_cost_table = path;
-        measured.pin_startup_table(options, p.execution, p.load, artifact, widths, p.calibration);
+        measured.pin_startup_table(options, p.execution, describe(p), artifact, widths, p.calibration);
     };
     SpeculativeCostModel loaded(measured.config());
     const auto load = [&](const Profile& p, std::byte id = std::byte{42}) {
         auto options = p.options;
         options.speculative_cost_table = path;
-        loaded.pin_startup_table(options, p.execution, p.load, std::array{id}, widths, p.calibration);
+        loaded.pin_startup_table(options, p.execution, describe(p), std::array{id}, widths, p.calibration);
     };
     const auto must_refuse = [](auto attempt) {
         try { attempt(); } catch (const std::invalid_argument&) { return; }
@@ -221,6 +255,13 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
              +[](Profile& p) { p.execution.placements = {{0, {0}}, {1, {1}}}; },
              +[](Profile& p) { p.load.prefill_signature = "host-experts"; },
              +[](Profile& p) { p.execution.swa_kv_cache = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0; },
+             +[](Profile& p) { p.resources.worker_features->bits |=
+                    static_cast<unsigned>(CpuFeature::Avx512F) | static_cast<unsigned>(CpuFeature::Avx512Bw) |
+                    static_cast<unsigned>(CpuFeature::Avx512Dq) | static_cast<unsigned>(CpuFeature::Avx512Vl); },
+             +[](Profile& p) { p.resources.worker_features.reset(); },
+             +[](Profile& p) { p.resources.disk_files[0].volume_uuid = "volume-b"; },
+             +[](Profile& p) { ++p.resources.disk_files[0].device_minor; },
+             +[](Profile& p) { p.resources.disk_files[0].offset_alignment = 4096; },
          }) {
         auto other = base;
         change(other);
@@ -230,17 +271,30 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
     {
         auto other = base;
         plan.shape.index_format = KvCacheVectorFormat::BFloat16;
-        other.load.price_rank_profiles[1] = rank();
+        other.load.price_rank_profiles[1] = price_profile::digest(plan);
         mismatch(base, other);
-        plan.shape.index_format = KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0;
-        routes.collectives.front().backend = CommunicationBackend::Nccl;
-        other.load.price_rank_profiles[1] = rank();
+        other = base;
+        other.build = build_with(PRICE_CPU_O0);
         mismatch(base, other);
-        routes.collectives.front().backend = CommunicationBackend::Native;
-        routes.peers = CommunicationBackend::Nccl;
-        other.load.price_rank_profiles[1] = rank();
-        mismatch(base, other);
+        other.build = build_with(PRICE_CPU_O2);
+        std::filesystem::remove(path);
+        save(base);
+        load(other); // A fresh load of the same image still accepts the export.
+        must_refuse([&] { (void)build_with(PRICE_CPU_O2, true); });
     }
+    for (const auto nccl : {
+             +[](Profile& p) { p.group.routing.collectives.front().backend = CommunicationBackend::Nccl; },
+             +[](Profile& p) { p.group.routing.peers = CommunicationBackend::Nccl; }}) {
+        auto other = base;
+        nccl(other);
+        must_refuse([&] { load(other); });
+        std::filesystem::remove(path);
+        must_refuse([&] { save(other); });
+        require(!std::filesystem::exists(path), "an unobservable transport published a pin");
+        save(base);
+    }
+    must_refuse([] { (void)qwen4::ple::disk::price_backing({}); });
+    must_refuse([] { (void)qwen4::ple::disk::price_file({}); });
     for (const auto a : {ResolvedPlePlacement::Device, ResolvedPlePlacement::Host})
         for (const auto b : {ResolvedPlePlacement::Host, ResolvedPlePlacement::Disk}) {
             if (a == b) continue;
@@ -262,6 +316,7 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
     for (const auto corrupt : {
              +[](nlohmann::json& j) { j["format"] = "ninfer.speculative-cost.v1"; },
              +[](nlohmann::json& j) { j["format"] = "ninfer.speculative-cost.v2"; },
+             +[](nlohmann::json& j) { j["format"] = "ninfer.speculative-cost.v3"; },
              +[](nlohmann::json& j) { j.erase("weights"); },
              +[](nlohmann::json& j) { j["weights"].erase(0); },
              +[](nlohmann::json& j) { j["weights"][0] = -0.1; },

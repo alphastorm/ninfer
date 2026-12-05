@@ -180,6 +180,7 @@ public:
     virtual void synchronize() const                                              = 0;
     [[nodiscard]] virtual std::uint64_t uploaded_bytes() const noexcept           = 0;
     [[nodiscard]] virtual ExpertCacheUsage cache_usage() const                    = 0;
+    [[nodiscard]] virtual std::optional<CpuFeatures> worker_features() const noexcept = 0;
     [[nodiscard]] virtual const ScheduleDescription& description() const noexcept = 0;
 
 private:
