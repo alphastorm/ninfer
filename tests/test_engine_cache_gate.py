@@ -1,4 +1,4 @@
-"""Exercise startup checks on server_start records shaped like request log schema 34."""
+"""Exercise startup checks on server_start records shaped like request log schema 35."""
 from __future__ import annotations
 
 import copy
@@ -16,7 +16,7 @@ UUID = "GPU-00112233-4455-6677-8899-aabbccddeeff"
 
 def startup() -> dict:
     return {
-        "schema_version": 34,
+        "schema_version": 35,
         "event": "server_start",
         "server": {"public_model_id": "q4-ninfer"},
         "artifact": {"size_bytes": 34_205_682_944, "path": "/example/model.ninfer"},

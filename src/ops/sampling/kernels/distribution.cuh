@@ -4,6 +4,7 @@
 #include "ops/common/cuda/checked_score.cuh"
 #include "ops/common/numeric/math.h"
 #include "ops/reduction/online_softmax.cuh"
+#include "ops/sampling/kernels/bf16_key.h"
 #include "ops/sampling/kernels/random.cuh"
 
 #include <cuda_bf16.h>
@@ -69,20 +70,6 @@ struct SparseProposalView {
 inline SparseProposalView sparse_proposal(const Tensor& ids, const Tensor& q) {
     return {{static_cast<const int*>(ids.data), ids.nb[1] / 4, ids.nb[2] / 4},
             {static_cast<const float*>(q.data), q.nb[1] / 4, q.nb[2] / 4}};
-}
-
-template <class S>
-__device__ __forceinline__ unsigned int sampling_bf16_tile_sort_key(__nv_bfloat16 v,
-                                                                    int tile_index, bool included) {
-    unsigned int bits = __bfloat16_as_ushort(v);
-    if ((bits & 0x7f80u) == 0x7f80u)
-        return (0xffffu << S::kSamplingTileIndexBits) |
-               (S::kSamplingTileIndexMask - static_cast<unsigned int>(tile_index));
-    if (!included) return 0u;
-    if ((bits & 0x7fffu) == 0u) { bits = 0u; }
-    const unsigned int ordered = (bits & 0x8000u) ? ((~bits) & 0xffffu) : (bits ^ 0x8000u);
-    return (ordered << S::kSamplingTileIndexBits) |
-           (S::kSamplingTileIndexMask - static_cast<unsigned int>(tile_index));
 }
 
 template <class S>

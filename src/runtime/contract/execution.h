@@ -39,6 +39,12 @@ struct CommitDecision {
     bool failed                   = false;
 };
 
+template <class Batch>
+[[nodiscard]] bool pending_numerical_failure(const Batch& batch, std::size_t row) {
+    if constexpr (requires { batch.numerical_failed(row); }) return batch.numerical_failed(row);
+    return false;
+}
+
 struct ExecutionComplete {
     ExecutionSample sample;
     std::size_t row_count = 0;

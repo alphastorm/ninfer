@@ -2,12 +2,6 @@
 
 namespace ninfer::runtime {
 
-template <class Batch>
-[[nodiscard]] bool pending_numerical_failure(const Batch& batch, std::size_t row) {
-    if constexpr (requires { batch.numerical_failed(row); }) return batch.numerical_failed(row);
-    return false;
-}
-
 template <class Instance>
 void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight flight) {
     if (retiring_) throw std::logic_error("another model commit is still retiring");
@@ -67,12 +61,12 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
                                                                    static_cast<std::size_t>(count));
             preview[row].generated_size = request->generated.size();
             const bool numerical =
-                sampled[row] && !preview[row].cancelled && pending_numerical_failure(pending, row);
+                !preview[row].cancelled && pending_numerical_failure(pending, row);
             if (numerical ||
                 (sampled[row] && !preview[row].cancelled && pending.constraint_failed(row))) {
                 request->terminal_error = std::make_exception_ptr(
                     numerical ? RequestError(RequestErrorKind::NumericalFailure,
-                                             "model produced non-finite logits or an invalid token")
+                                             "model produced non-finite state, logits or an invalid token")
                               : RequestError(RequestErrorKind::ConstraintDeadEnd,
                                              "grammar has no valid next token"));
                 preview[row].failed = true;

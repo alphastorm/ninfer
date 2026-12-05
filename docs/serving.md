@@ -1029,7 +1029,8 @@ file. The parent directory must already exist. Failure to open the file aborts s
 is also rejected if it resolves to the model artifact.
 
 Every line is one `ninfer_serve_request_log` JSON object with a `schema_version` identifying its
-field contract. The current version is 34. See [request_log.h](../src/serve/request_log.h).
+field contract. Version 35 adds the logical HTTP status and OpenAI error fields to `request_error`.
+See [request_log.h](../src/serve/request_log.h).
 All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Successful request-start records include request-scoped acquisition,
@@ -1050,7 +1051,7 @@ they do not infer request behavior from process-global counter deltas.
 `requested_reasoning_effort` and `preserve_thinking` record the explicit options, or `null` when
 unspecified. `enable_thinking` records whether the response starts in thinking mode.
 
-Non-finite Qwen4 logits or invalid generated tokens fail only the affected request with HTTP 500
+Non-finite Qwen4 prefill hidden state, unmasked logits or invalid generated tokens fail only the affected request with HTTP 500
 (a stream error if headers have already been sent). The OpenAI error code and request-log code
 are `numerical_failure`. The failed generation cannot be continued or checkpointed. Other
 requests in the batch and later requests continue on the same Engine. Internal execution or

@@ -25,14 +25,14 @@ int vocabulary_failure(int width) {
         for (int c = 0; c < width; ++c)
             scores[offset(1, b, c, selected(c) - rows)] = f32_to_bf16(100);
 
-    // Active but masked and far below the maximum. Neither padding nor inactive
-    // logit columns belong to the fail decision.
+    // Replay with this nonwinning active lane both included and masked. Padding
+    // and inactive columns never belong to the decision.
     const int fault = offset(0, 0, width - 1, rows - 1);
     scores[fault] = 0xff80; // -inf
     scores[offset(1, 1, 0, rows - 1)] = 0x7f80; // +inf in non-public padding
     scores[offset(0, 2, 0, 0)] = 0x7fc0; // NaN in inactive row
     std::vector<std::uint32_t> masks(width * mask_words, UINT32_MAX);
-    masks[(width - 1) * mask_words + (rows - 1) / 32] &= ~(1U << ((rows - 1) % 32));
+    const auto mask_index = (width - 1) * mask_words + (rows - 1) / 32;
     auto x = to_device(scores), mask = to_device(masks);
     const std::vector<ops::SamplingConfig> host_configs{
         {.temperature = 0.75f, .top_k = 4, .presence_penalty = 0.25f,
@@ -104,15 +104,18 @@ int vocabulary_failure(int width) {
     DecodeGraphExecutable executable;
     executable.instantiate(definition);
     int failures = 0;
-    for (const auto injected : {std::uint16_t{0xff80}, std::uint16_t{0x7fc0},
-                                std::uint16_t{0x7f80}, f32_to_bf16(-5)}) {
+    for (const auto [injected, masked] : std::array<std::pair<std::uint16_t, bool>, 6>{
+             {{0xff80, true}, {0xff80, false}, {0x7fc0, true}, {0x7fc0, false},
+              {0x7f80, false}, {f32_to_bf16(-5), false}}}) {
         const bool bad = !std::isfinite(bf16_to_f32(injected));
         x.copy_from_host(&injected, sizeof(injected), fault * sizeof(injected));
+        const auto word = masked ? ~(1U << ((rows - 1) % 32)) : UINT32_MAX;
+        mask.copy_from_host(&word, sizeof(word), mask_index * sizeof(word));
         executable.launch(cuda.stream());
         device.synchronize();
         if (width == 1) {
             failures += verify_exact("target sample isolation", from_device<int>(ids.data(), batch),
-                                     std::vector<int>{bad ? -1 : selected(0), selected(0), 0});
+                                     std::vector<int>{bad && !masked ? -1 : selected(0), selected(0), 0});
             failures += verify_exact("MTP safe proposal",
                                      from_device<int>(proposal_ids.data(), batch),
                                      std::vector<int>{bad ? 0 : selected(0), selected(0), 0});
@@ -122,7 +125,7 @@ int vocabulary_failure(int width) {
         } else {
             std::vector<int> expected(width * batch);
             for (int col = 0; col < width; ++col) {
-                expected[col] = bad ? (col ? 0 : -1) : selected(col);
+                expected[col] = bad && !masked ? (col ? 0 : -1) : selected(col);
                 expected[width + col] = selected(col);
             }
             for (const auto* result : {&ids, &sparse_ids})
@@ -131,7 +134,7 @@ int vocabulary_failure(int width) {
             for (const auto* result : {&counts, &sparse_counts})
                 failures += verify_exact("speculative extent isolation",
                                          from_device<int>(result->data(), batch),
-                                         std::vector<int>{bad ? 1 : width, width, 0});
+                                         std::vector<int>{bad && !masked ? 1 : width, width, 0});
         }
     }
     return failures + ids.verify_guards("target IDs") + sparse_ids.verify_guards("sparse IDs") +

@@ -18,7 +18,7 @@ authentication and pressure saves. Phase A builds (no durability) are for bring-
 - Product contract to reach by the end of phase B: capabilities `tools`, `reasoning`,
   `thinking-history`, `stateful-responses`, `vision`, `durable-checkpoint`; the session checkpoint
   store (schema 3 container, new codec identifiers for Qwen4); origin authentication required;
-  `/v1/ninfer/status` schema 2 and `/v1/ninfer/checkpoints`; request log schema 34; DFlash2 with
+  `/v1/ninfer/status` schema 2 and `/v1/ninfer/checkpoints`; request log schema 35; DFlash2 with
   7 draft tokens; two requests in flight; 131,072-token context. Fit, KV format and host budget are
   measured on hardware, not assumed from the Qwen3.8 profile.
 - Reference sources: the shipped fork line is `alphastorm/ninfer` `main` (`ca4c3917`). Its
@@ -40,7 +40,7 @@ cover goes to the lead with the command output that shows it.
   the fork: ordered object arguments unchanged, empty raw text becomes `{}`, malformed or non-object
   raw text becomes `{"input": raw}`. Upstream `4461c9683`'s rejection is replaced; its vectors
   become lenient assertions.
-- **R4 Request log schema 34** = upstream schema 33 fields plus the fork's provenance fields.
+- **R4 Request log schema 35** = upstream schema 33 fields plus provenance and structured request errors.
 - **R5 Status endpoints.** `/v1/ninfer/status` schema 2 and `/v1/ninfer/checkpoints` stay; the
   product and its kits read them. Upstream's `/monitor/*` routes stay as they are.
 - **R6 Configuration.** Upstream's TOML and CLI are the surface. The fork's K5 union maps onto it;

@@ -111,6 +111,7 @@ struct RowResult {
     std::uint32_t dead_positions = 0;
     std::vector<float> draft_confidences;
     std::optional<float> target_top1_probability;
+    bool nonfinite_hidden = false; // Unsampled prefill frontier.
 
     [[nodiscard]] std::optional<RequestErrorKind> generation_failure(
         std::uint32_t public_tokens) const;

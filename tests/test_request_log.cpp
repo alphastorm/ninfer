@@ -200,7 +200,7 @@ int main() {
     const auto status = Json::parse(format_status_json(options, engine_options, "deployment-alias",
         description, load, status_runtime, false));
     failures += check(status.at("schema_version") == 2 && status.at("status") == "unavailable" &&
-        status.at("identity") == server.at("identity") && server.at("schema_version") == 34 &&
+        status.at("identity") == server.at("identity") && server.at("schema_version") == 35 &&
         status.at("identity").at("binary_sha256") == options.binary_sha256 &&
         status.at("identity").at("model_id") == "deployment-alias" &&
         status.at("effective_weights") == server.at("artifact").at("effective_weights"), "status identity diverges from server start");
@@ -880,11 +880,11 @@ int main() {
     failures += check(
         generation_failure.phase == RequestFailurePhase::Generation &&
             generation_failure.classification == RequestFailureClass::Internal &&
-            error.at("event") == "request_error" && error.at("schema_version") == 34 &&
+            error.at("event") == "request_error" && error.at("schema_version") == 35 &&
             error.at("error") == Json{{"status", 500}, {"type", "server_error"},
                                      {"code", "numerical_failure"}, {"param", nullptr},
                                      {"message", "invalid generated token"}},
-        "numerical failure did not retain its request-level status and code in schema 34");
+        "numerical failure did not retain its request-level status and code in schema 35");
 
     const OperationalRecord internal_failure = render_request_failure(
         context,

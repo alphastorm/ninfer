@@ -1,3 +1,6 @@
+ninfer_add_test(ninfer_sampling_masked_finite_winner_test BOUNDED_HOST
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/masked_key.cpp" LIBRARIES CUDA::cudart)
+
 ninfer_add_op_test(ninfer_sampling_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/main.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/numerical_failure.cpp"

@@ -167,7 +167,7 @@ void work_contract() {
 // Drive the production Session through result, commit and retirement without device weights.
 class Executor final : public rt::Executor<q4::ExecutionTypes> {
 public:
-    explicit Executor(q4::WorkContract contract, q4::SampleKind fault = q4::SampleKind::None)
+    explicit Executor(q4::WorkContract contract, std::optional<q4::SampleKind> fault = {})
         : rt::Executor<q4::ExecutionTypes>(contract.shape.max_concurrency),
           contract_(std::move(contract)), fault_(fault) {}
 
@@ -187,7 +187,7 @@ public:
                                          frames_.accept(std::move(reservation))};
         if (const auto* context = std::get_if<q4::ContextWork>(&work.operation)) {
             events_.emplace_back(rt::ResultReady<q4::ExecutionTypes>{ticket, q4::ContextResult{}});
-            if (fault_ != q4::SampleKind::None && !context->bindings.empty() && ++bindings_ == 2)
+            if (fault_ && !context->bindings.empty() && ++bindings_ == 2)
                 held_binding_ = ticket;
             else
                 retire(ticket);
@@ -201,14 +201,20 @@ public:
                 auto& anchor = prompt_anchors_[row.member.residency.lane.value];
                 if (forward.kind == q4::ForwardKind::Prefill && !row.ids.empty())
                     anchor = row.ids.front();
+                if (forward.kind == q4::ForwardKind::Prefill && !row.sample &&
+                    fault_ == q4::SampleKind::None && !injected_ && anchor == 'A') {
+                    output.nonfinite_hidden = true;
+                    injected_ = true;
+                }
                 if (row.sample || forward.sample == q4::SampleKind::NextToken) {
                     TokenId id = static_cast<TokenId>(10 + result_.rows.size());
-                    if (fault_ != q4::SampleKind::None) {
+                    if (fault_) {
                         // Keep the prompt's anchor ID through prefill so decode faults follow
                         // the request, including when a capture leaves a zero-token sample.
                         id = forward.sample == q4::SampleKind::FirstToken ? anchor
                                                                          : row.ids.front();
-                        if (!injected_ && fault_ == forward.sample && id == 'A') {
+                        if (!injected_ && fault_ == forward.sample &&
+                            (id == 'A' || contract_.shape.draft_tokens)) {
                             injected_ = true;
                             id = fault_ == q4::SampleKind::FirstToken
                                      ? -1
@@ -216,6 +222,10 @@ public:
                         }
                     }
                     output.tokens = {id};
+                    if (forward.sample == q4::SampleKind::NextToken && contract_.shape.draft_tokens) {
+                        output.tokens = {anchor};
+                        output.target_top1_probability = injected_ ? -1.0f : 1.0f;
+                    }
                 }
             }
             events_.emplace_back(rt::ResultReady<q4::ExecutionTypes>{
@@ -231,6 +241,7 @@ public:
     rt::CommitReceipt commit(rt::ExecutionTicket ticket, q4::Commit value) override {
         contract_.validate_commit(work_, result_.rows, value);
         if (std::ranges::any_of(value.rows, &q4::CommitRow::failed)) {
+            saw_failed_commit = true;
             const auto good = std::ranges::count_if(
                 value.rows, [](const auto& row) { return !row.failed && row.accepted != 0; });
             const auto bad = std::ranges::count_if(value.rows, [](const auto& row) {
@@ -277,7 +288,7 @@ public:
     void observe_in_flight(std::vector<ExecutionProgress>&) const override {}
 
     std::vector<q4::CommitRow> committed;
-    std::atomic<bool> hold_poll{false}, isolated_commit{false};
+    std::atomic<bool> hold_poll{false}, isolated_commit{false}, saw_failed_commit{false};
 
 private:
     void retire(rt::ExecutionTicket ticket) {
@@ -291,7 +302,7 @@ private:
     std::deque<rt::ExecutionEvent<q4::ExecutionTypes>> events_;
     std::uint64_t command_ = 0;
     bool failed_           = false;
-    q4::SampleKind fault_;
+    std::optional<q4::SampleKind> fault_;
     bool injected_ = false;
     unsigned bindings_ = 0, binding_flushes_ = 8;
     std::optional<rt::ExecutionTicket> held_binding_;
@@ -395,16 +406,25 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
 }
 
 void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& definition,
-                              q4::SampleKind fault) {
-    const auto spec = contract();
+                              q4::SampleKind fault, bool calibration = false) {
+    auto spec = contract();
+    if (calibration) {
+        spec.shape.max_concurrency = 1;
+        spec.shape.speculative = SpeculativeBackend::DFlash2;
+        spec.shape.draft_tokens = 1;
+        spec.batches = std::make_shared<const models::BatchExecutionPlan>(
+            models::make_batch_execution_spec(1, 1, false));
+    }
     Executor executor(spec, fault);
-    executor.hold_poll = true;
+    executor.hold_poll = !calibration;
     q4::Session session(q4::prepare_session(definition, packed_plan(spec)), executor);
     EngineOptions options;
     options.max_context           = spec.shape.max_context;
-    options.max_concurrency       = batch;
+    options.max_concurrency       = spec.shape.max_concurrency;
     options.enable_vision         = false;
     options.context_cache.enabled = true;
+    options.speculative.backend = spec.shape.speculative;
+    options.speculative.draft_tokens = spec.shape.draft_tokens;
     auto frontend = q4::create_frontend(*definition, options);
     struct Instance {
         using ModelContract = q4::RuntimeTypes;
@@ -416,7 +436,13 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     const CancellationView timeout([&] { return std::chrono::steady_clock::now() >= deadline; });
     const auto submit = [&](TokenId id, std::uint32_t budget, std::string digest = {}) {
-        auto prompt        = frontend.prepare_tokens(std::vector<TokenId>(3, id));
+        auto prompt = frontend.prepare_tokens(std::vector<TokenId>(3, id));
+        if (fault == q4::SampleKind::None) {
+            auto data = models::qwen::PreparedPromptAccess::take(std::move(prompt));
+            data.context_cache.opportunities.push_back({.evidence = SharedCandidateEvidence::ExplicitBoundary,
+                                                        .frontier = 3});
+            prompt = models::qwen::FrontendTestAccess::from_data(std::move(data));
+        }
         const auto summary = prompt.summary();
         rt::ResolvedRequestOptions request;
         request.execution.requested_output_tokens = budget;
@@ -425,8 +451,16 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
         return engine.submit(std::move(prompt), summary, 0, request, OutputConsumerMode::Aggregate,
                              {}, deadline, std::move(digest), "endpoint");
     };
+    if (calibration) {
+        const auto startup = engine.take_speculative_startup();
+        require(executor.saw_failed_commit && startup && !startup->calibrated &&
+                    startup->calibration_anchors == 0 && engine.is_available() &&
+                    submit('B', 1).wait(nullptr, timeout).generated_token_ids == std::vector<TokenId>{'B'},
+                "failed startup probe became a timing anchor or prevented serving");
+        return;
+    }
     const std::string bad_session(64, 'a'), good_session(64, 'b');
-    const auto budget = fault == q4::SampleKind::FirstToken ? 1U : 2U;
+    const auto budget = fault == q4::SampleKind::NextToken ? 2U : 1U;
     auto bad = submit('A', budget, bad_session);
     auto good = submit('B', budget, good_session);
     executor.hold_poll = false;
@@ -444,6 +478,9 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
             "numerical failure did not retire only one member of the Engine batch");
     require(stats.requests.failed == 1 && stats.prefix_cache.continuation.published == 1,
             "failed generation published a continuation or healthy generation lost its own");
+    if (fault == q4::SampleKind::None)
+        require(stats.prefix_cache.shared_prefix.published == 1,
+                "failed frontier was shared or healthy frontier was not published");
     require(engine.checkpoint_call(rt::EngineCore<Instance>::CheckpointCall::Prepare, [&] {
         const auto points = session.recovery_points();
         const auto target = [&](TokenId id) {
@@ -453,16 +490,17 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
         const auto failed_target = target('A'), healthy_target = target('B');
         const auto matches_point = [&](const auto& base) {
             return std::ranges::any_of(points, [&](const auto& point) {
-                return session.checkpoint_metadata(point.handle).role ==
-                           rt::CheckpointRole::Continuation &&
+                return (fault == q4::SampleKind::None ||
+                        session.checkpoint_metadata(point.handle).role == rt::CheckpointRole::Continuation) &&
                        session.checkpoint_matches(point.handle, base);
             });
         };
         require(!matches_point(failed_target) && matches_point(healthy_target),
                 "native checkpoint catalog retained the failed continuation");
     }), "could not inspect the checkpoint catalog after row retirement");
-    require(submit('A', 1, bad_session).wait(nullptr, timeout).generated_token_ids ==
-                std::vector<TokenId>{'A'},
+    const auto retry = submit('A', 1, bad_session).wait(nullptr, timeout);
+    require(retry.generated_token_ids == std::vector<TokenId>{'A'} &&
+                (fault != q4::SampleKind::None || !retry.stats.reused_prompt_tokens),
             "the next request on the failed session could not generate");
 }
 } // namespace
@@ -478,6 +516,18 @@ int main(int argc, char** argv) {
             Executor executor(spec);
             durable_admission(argv[2], argv[3], q4::read_definition(artifact::Reader(argv[1])),
                               spec, executor);
+            return 0;
+        }
+        if (argc == 3) {
+            const auto definition = q4::read_definition(artifact::Reader(argv[1]));
+            const std::string_view name(argv[2]);
+            if (name == "capture")
+                engine_numerical_failure(definition, q4::SampleKind::None);
+            else if (name == "calibration-prefill" || name == "calibration-decode")
+                engine_numerical_failure(definition, name == "calibration-prefill" ? q4::SampleKind::FirstToken
+                                                                                   : q4::SampleKind::NextToken, true);
+            else
+                throw std::invalid_argument("unknown containment case");
             return 0;
         }
         require(argc == 2, "expected a synthetic definition path");

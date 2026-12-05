@@ -113,9 +113,14 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
 
     const float max_s =
         ranks <= 2 ? __shfl_sync(kFullWarpMask, score_from_order_key(lane_key), 0) : s.scores[0];
+    const float inv_temp = 1.0f / cfg.temperature;
+    const float m = max_s * inv_temp;
     if (rank < count) {
         const float score = ranks <= 2 ? score_from_order_key(lane_key) : s.scores[rank];
-        s.probabilities[rank] = __expf(scaled_score_difference(score, max_s, cfg.temperature));
+        const float offset = cfg.center_before_scaling
+                                 ? scaled_score_difference(score, max_s, cfg.temperature)
+                                 : score * inv_temp - m;
+        s.probabilities[rank] = __expf(offset);
     }
     __syncwarp();
     if (rank == 0) sampling_finalize_support_weights(cfg, s.probabilities, &s.size, count);

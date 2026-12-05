@@ -40,6 +40,9 @@ struct SamplingConfig {
     unsigned long long seed = 0;
     const std::int32_t* token_counts = nullptr; // device [token_domain] i32, or null
     SamplingMask mask;
+    // Center before scaling to avoid overflow on extreme finite temperature/logit pairs.
+    // Off preserves the scale-then-center FP32 rounding used for existing seeded draws.
+    bool center_before_scaling = false;
 };
 
 // Candidate words are stored as I64 but ordered and communicated as unsigned 64-bit integers.
@@ -89,7 +92,7 @@ enum class CandidateFormat : std::uint8_t {
  * overlay drafts[0:t,b] for column t (n[b]<=min(T,D+1)). Missing candidates, locally empty
  * masks, padding IDs and inactive columns produce zero words. Inactive columns read neither
  * logits, configs, draft values nor referenced mask/count storage.
- * A nonfinite logit in an active column's token domain, even if masked, or a
+ * A nonfinite logit in an active column's unmasked token domain, or a
  * nonfinite adjusted score emits a leading fault key that outranks all finite keys.
  *
  * All tensors belong to execution.device(); `out` overlaps no input, config or referenced

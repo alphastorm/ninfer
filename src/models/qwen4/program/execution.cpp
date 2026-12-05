@@ -2,6 +2,7 @@
 #include "core/transfer.h"
 #include "core/nvtx.h"
 #include "ninfer/ops/indexing.h"
+#include "ninfer/ops/nonfinite.h"
 
 #include <algorithm>
 #include <cstring>
@@ -29,7 +30,8 @@ ops::SamplingConfig sampling_config(const ResolvedSamplingParameters& p) {
             .presence_penalty  = p.presence_penalty,
             .frequency_penalty = p.frequency_penalty,
             .seed              = p.seed,
-            .mask              = {}};
+            .mask              = {},
+            .center_before_scaling = true};
 }
 
 void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::uint32_t tokens) {
@@ -458,6 +460,27 @@ void RankProgramImpl::after_main() {
         }
     }
     if (f.timer_started) prefill_timer.record_stop();
+    if (source && source->kind == ForwardKind::Prefill) {
+        // No token is generated at a capture frontier. Validate the same final
+        // hidden column the zero-token resume would use, before reporting progress.
+        // Output counts are otherwise unused by prefill, including mixed batches.
+        const auto& io = resources.buffers();
+        for (std::size_t b = 0; b < f.rows.size();) {
+            if (f.rows[b].sample) {
+                ++b;
+                continue;
+            }
+            const auto first = b;
+            while (b < f.rows.size() && !f.rows[b].sample) ++b;
+            const auto count = b - first;
+            auto flags = device_tensor(*io.output_counts).slice(0, first, count);
+            ops::nonfinite_columns(f.sample.slice(1, first, count), flags, cuda);
+            const auto offset = io.output_counts->region.offset - io.sampled_ids->region.offset +
+                                first * sizeof(std::int32_t);
+            copy_bytes_async(resources.egress().subspan(offset, flags.bytes()),
+                             {flags.data, flags.bytes(), cuda.device()}, cuda);
+        }
+    }
     if (f.target_replay.decision || (source && source->sample == SampleKind::None)) {
         gpu_timer.record_result();
         compute_done.record(cuda.stream());
