@@ -71,7 +71,7 @@ files asks that owner or the lead, it does not edit them.
 | WP6a Engine stats | A | `src/runtime/engine/**`, `src/runtime/executor/**` (runtime statistics for status schema 2, GPU keep-warm, R9 enforcement in the runtime prefix index) |
 | WP9 Harness | A | `tools/smoke/**`, `tools/bench/**` and their tests |
 | WP-D Durability design | B design | `docs/durable/**` |
-| WP5, WP6b, WP7, WP8 | B | assigned from the WP-D design; WP6b inherits `src/runtime/engine/**` after WP6a merges, WP8 inherits `src/models/qwen4/**` |
+| WP5, WP6b, WP7, WP8 | B | assigned from the WP-D design; WP6b inherits `src/runtime/engine/**` after WP6a merges, WP8 inherits `src/models/qwen4/**`. Until WP6b starts, WP5 drafts `src/runtime/contract/durable_engine_api.h` and provides the store-owned current-generation guard and pinned reader (D3); WP6b inherits the header |
 | WP3 (moved) | A | `src/core/sha256.*` (byte-identical fork port; phase B consumes it) |
 
 Public headers under `include/ninfer/**` are lead-owned. Approved additive edits: WP4 adds
