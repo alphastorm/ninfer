@@ -2,6 +2,7 @@
 
 #include "serve/checkpoint_policy.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -55,11 +56,14 @@ public:
     AutomaticCheckpointQueue(Save, Progress, std::function<void()> notify_engine, Abandoned,
                              Now now = Clock::now);
     ~AutomaticCheckpointQueue() override;
+    [[nodiscard]] bool stopping() const noexcept { return stopping_.load(); }
+    [[nodiscard]] bool allows_pressure_loss() const noexcept override { return !stopping(); }
     void completed_turn(std::string_view session, std::string_view tag, bool worthwhile) noexcept;
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;
     void invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
     // Wake only. Callers publish the actual progress counter before invoking this method.
     void progress_changed() noexcept;
+    void request_stop() noexcept;
     void drain() noexcept;
 
 private:
@@ -71,6 +75,7 @@ private:
         runtime::DurableReason reason = runtime::DurableReason::None;
         unsigned attempts = 0;
         unsigned rearms = 0;
+        unsigned automatic_busy_rearms = 0;
         bool pressure = false;
         bool busy = false;
         bool abandoned = false;
@@ -100,7 +105,7 @@ private:
     std::unordered_map<std::string, Entry, DigestHash, std::equal_to<>> entries_;
     std::uint64_t next_revision_ = 1;
     std::uint64_t abandoned_total_ = 0;
-    bool stopping_ = false;
+    std::atomic<bool> stopping_{false};
     std::thread thread_;
 };
 

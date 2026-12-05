@@ -178,6 +178,13 @@ public:
             }
             result.guards.push_back(std::move(guard));
         }
+        // Each victim contributed either a guarded generation or an abandonment.
+        // An unused abandonment cannot survive the producer's no-loss latch.
+        if (job.proofs.size() != job.names.size() && !handler_->allows_pressure_loss()) {
+            job.state = State::Queued;
+            cv_.notify_one();
+            return {CheckpointAccess::Pending};
+        }
         result.pins = std::move(*it);
         result.owner = this;
         result.retire = [](void* self, std::shared_ptr<CheckpointProofPins> pins) noexcept {
@@ -225,23 +232,8 @@ private:
         catch (...) { return false; }
     }
     static bool settled(const PressureCheckpointVictim& v) noexcept {
-        using Reason = DurableReason;
-        if (v.outcome == PressureCheckpointOutcome::Abandoned) return v.reason != Reason::None;
-        if (v.outcome != PressureCheckpointOutcome::Settled) return false;
-        // None still needs a verified generation below. Only a known terminal refusal
-        // can stand alone; a new or progress-dependent reason is not a loss receipt.
-        switch (v.reason) {
-        case Reason::None:
-        case Reason::StoreDisabled: case Reason::CacheDisabled: case Reason::NoSessionRecords:
-        case Reason::EmptyTag: case Reason::SessionNotIndexed: case Reason::RequiredResponseMissing:
-        case Reason::UnsupportedCodec: case Reason::IncompatibleSchema: case Reason::FingerprintMismatch:
-        case Reason::OriginRequired: case Reason::OriginKeyUnavailable: case Reason::OriginMacMismatch:
-        case Reason::InvalidManifest: case Reason::InvalidIndex: case Reason::PayloadSizeMismatch:
-        case Reason::PayloadDigestMismatch: case Reason::MetadataLimit: case Reason::StagingLimit:
-        case Reason::Quota: case Reason::ForeignSessionCollision: case Reason::DurabilityUnsupported:
-            return true;
-        default: return false;
-        }
+        return (v.outcome == PressureCheckpointOutcome::Settled && v.reason == DurableReason::None) ||
+               (v.outcome == PressureCheckpointOutcome::Abandoned && v.reason != DurableReason::None);
     }
     bool resolve(const Names& names, const std::shared_ptr<PressureCheckpointHandler>& handler,
                  const std::shared_ptr<const ReclaimableSessionOracle>& oracle, Proofs& out) {
@@ -252,7 +244,7 @@ private:
         else for (auto& victim : victims) victim.outcome = PressureCheckpointOutcome::Settled;
         if (!std::ranges::all_of(victims, settled)) return false;
         for (std::size_t i = 0; i < victims.size(); ++i) {
-            if (victims[i].reason != DurableReason::None) continue;
+            if (victims[i].outcome == PressureCheckpointOutcome::Abandoned) continue;
             auto proof = oracle ? oracle->pin_recoverable(names[i].digest, names[i].tag) : nullptr;
             if (!proof || !verified(*proof, proof->limits())) {
                 // Invalidation can start a quota-limited replacement before it returns.

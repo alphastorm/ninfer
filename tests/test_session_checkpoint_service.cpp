@@ -1,9 +1,11 @@
 #include "fixtures/durable/file_faults.h"
 #include "fixtures/durable/store_test.h"
+#include "runtime/resource_manager_fixture.h"
 #include "serve/session_checkpoint_service.h"
 
 #include <future>
 #include <map>
+#include <semaphore>
 
 using namespace durable_test;
 using State = rt::DurableExportState;
@@ -274,16 +276,193 @@ struct PressureObserver {
     std::mutex mutex;
     std::condition_variable changed;
     void notify() { std::lock_guard lock(mutex); changed.notify_all(); }
-    void await_saved(sv::SessionCheckpointService& service) {
+    void await(sv::SessionCheckpointService& service, rt::PressureCheckpointOutcome outcome, Reason reason) {
         std::unique_lock lock(mutex);
         rt::PressureCheckpointVictim victim{session, "resp-a"};
         check(changed.wait_for(lock, std::chrono::seconds(3), [&] {
             service.save_before_eviction(std::span(&victim, 1));
             return victim.outcome != rt::PressureCheckpointOutcome::Pending;
-        }) && victim.outcome == rt::PressureCheckpointOutcome::Settled && victim.reason == Reason::None,
-              "pressure save did not settle with coverage");
+        }) && victim.outcome == outcome && victim.reason == reason, "unexpected pressure settlement");
+    }
+    void await_saved(sv::SessionCheckpointService& service) {
+        await(service, rt::PressureCheckpointOutcome::Settled, Reason::None);
+    }
+    std::binary_semaphore verifier_fence{0};
+    sv::SessionCheckpointBindings bind(Authority& owner) {
+        auto b = owner.bind();
+        b.notify_engine = [&] { notify(); };
+        b.publication = [this, original = std::move(b.publication)](auto key, auto tag) {
+            if (key == "fence") verifier_fence.release();
+            return original(key, tag);
+        };
+        return b;
     }
 };
+
+// A named native endpoint selected by real reclaim, backed by the service's queue and disk oracle.
+struct PressureEndpoint {
+    Fixture native{0};
+    rt::CheckpointPressure pressure{[](auto& proof, const auto&) {
+        validate(*proof.reader());
+        return true;
+    }, [] {}};
+    rt::CheckpointPressure::Selection selection{&pressure, 1, rt::CheckpointPressure::Purpose::Admission};
+    Handle point;
+    unsigned fences = 0;
+    explicit PressureEndpoint(const std::shared_ptr<sv::SessionCheckpointService>& service) {
+        pressure.handler(service);
+        pressure.oracle(service);
+        native.cache.pressure = &pressure;
+        point = native.program.add({42}, {}, Role::Continuation);
+        auto gate = std::make_shared<rt::CheckpointGate>(session);
+        native.cache.finished_candidate(native.publish(point), gate, "resp-a");
+        native.cache.resolve_candidate(session, "resp-a", true);
+    }
+    rt::ReclaimProgress reclaim() {
+        native.cache.waiting_for_checkpoint = false;
+        return native.cache.reclaim(native.program, native.program.pressure(1));
+    }
+    void verify(PressureObserver& observer) {
+        // The service cannot check publication for this distinct job until the single
+        // engine verifier has installed the preceding job's verdict.
+        (void)pressure.permit({{"fence", std::to_string(++fences)}});
+        check(observer.verifier_fence.try_acquire_for(std::chrono::seconds(2)), "verifier did not reach fence");
+    }
+    bool pending() {
+        return reclaim() == rt::ReclaimProgress::Deferred && native.cache.waiting_for_checkpoint &&
+               native.program.valid_checkpoint(point) && native.program.released.empty();
+    }
+    void expect_release() {
+        check(reclaim() == rt::ReclaimProgress::Changed && !native.cache.waiting_for_checkpoint &&
+              !native.program.valid_checkpoint(point) && native.program.released == std::vector{point},
+              "settlement failed to release just the selected native endpoint");
+        check(reclaim() != rt::ReclaimProgress::Changed && !native.cache.waiting_for_checkpoint &&
+              native.program.released == std::vector{point}, "release left pressure latched");
+    }
+};
+
+void pinned_pressure_requires_exact_generation() {
+    Temp temp;
+    auto options = store_options(temp.path);
+    const auto queue = std::make_shared<FileReadQueue>();
+    check(save(sv::SessionCheckpointStore(options, identity(), queue), snapshot(foreign)).committed(),
+          "seed pinned restore");
+    options.quota_bytes = ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes()
+                          + std::filesystem::file_size(current(temp.path, foreign));
+    sv::SessionCheckpointStore store(options, identity(), queue);
+    auto other_reader = store.load(foreign).checkpoint;
+    check(bool(other_reader), "missing pinned generation");
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    PressureObserver observer;
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        store, observer.bind(owner), sv::SessionCheckpointServiceOptions{.principal_scope = principal}, [](const Json&) {});
+    PressureEndpoint endpoint(service);
+    check(endpoint.pending(), "pending save authorized native release");
+    observer.await(*service, rt::PressureCheckpointOutcome::Settled, Reason::Quota);
+    endpoint.pressure.notified();
+    check(endpoint.pending(), "quota authorized native release");
+    endpoint.verify(observer);
+    check(endpoint.pending(), "unrelated restore pin licensed loss of the only native endpoint");
+
+    other_reader.reset();
+    service->response_stored(session, "resp-a", 65);
+    observer.await_saved(*service);
+    check(save(store, snapshot(session, "resp-b")).committed(), "replace cached coverage with a different tag");
+    endpoint.pressure.notified();
+    check(endpoint.pending(), "saved answer alone authorized native release");
+    endpoint.verify(observer);
+    check(endpoint.pending(), "wrong native generation licensed eviction");
+    observer.await_saved(*service); // invalidation re-exported the exact tag
+    endpoint.pressure.notified();
+    check(endpoint.pending(), "matching generation was not checked off-worker");
+    endpoint.verify(observer);
+    endpoint.expect_release();
+}
+
+void receipted_pressure_and_stop(bool stop) {
+    Temp temp;
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    PressureObserver observer;
+    auto b = observer.bind(owner);
+    std::function<void()> enumerating;
+    b.session_digests = [&, original = std::move(b.session_digests)] { enumerating(); return original(); };
+    std::atomic<bool> drive_retries{false};
+    owner.refuse_export = [&](auto) {
+        if (drive_retries) ++owner.epoch;
+        return Reason::Capacity;
+    };
+    std::atomic<unsigned> losses{0};
+    std::counting_semaphore<> retries{0};
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        store, std::move(b), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
+        [&](const Json& value) {
+            if (value.at("state") == "abandoned") ++losses;
+            else if (value.at("reason") == "capacity") retries.release();
+        });
+    PressureEndpoint endpoint(service);
+    check(endpoint.pending() && retries.try_acquire_for(std::chrono::seconds(2)), "first refusal not reached");
+    endpoint.verify(observer);
+    check(endpoint.pending(), "retryable capacity licensed loss");
+    drive_retries = true;
+    ++owner.epoch;
+    service->engine_progress_changed();
+    observer.await(*service, rt::PressureCheckpointOutcome::Abandoned, Reason::Capacity);
+    endpoint.pressure.notified();
+    check(endpoint.pending(), "abandonment skipped verifier");
+    endpoint.verify(observer); // The verifier has accepted the loss; the worker has not consumed it.
+    check(losses == 1, "expected exactly one abandonment receipt");
+    if (!stop) {
+        endpoint.expect_release();
+        return;
+    }
+    bool no_new_loss = false, unused_revoked = false;
+    enumerating = [&] {
+        rt::PressureCheckpointVictim victim{session, "resp-a"};
+        service->save_before_eviction(std::span(&victim, 1));
+        no_new_loss = victim.outcome == rt::PressureCheckpointOutcome::Pending;
+        unused_revoked = endpoint.pending();
+    };
+    owner.refuse_export = [&](auto) {
+        return endpoint.native.program.valid_checkpoint(endpoint.point) ? Reason::None : Reason::SessionNotIndexed;
+    };
+    const bool saved = service->final_save();
+    check(no_new_loss, "Stop exposed abandonment while enumerating its final saves");
+    check(unused_revoked && saved && store.pin_recoverable(session, "resp-a"),
+          "ready abandonment outlived Stop and lost the final native export");
+}
+
+void exhausted_automatic_save_recovers_under_pressure() {
+    Temp temp;
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    std::atomic<unsigned> attempts{0};
+    owner.refuse_export = [&](auto) {
+        ++owner.epoch; // matching progress, so automatic retries do not wait on a timer
+        return ++attempts <= 1 + sv::kCheckpointRetryRearms ? Reason::TransactionBusy : Reason::None;
+    };
+    PressureObserver observer;
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        store, observer.bind(owner), sv::SessionCheckpointServiceOptions{.principal_scope = principal}, [](const Json&) {});
+    service->response_stored(session, "resp-a", 65);
+    rt::PressureCheckpointVictim fence{"fence", "autosave"};
+    service->save_before_eviction(std::span(&fence, 1));
+    check(observer.verifier_fence.try_acquire_for(std::chrono::seconds(2)) && attempts == 1 + sv::kCheckpointRetryRearms,
+          "automatic save did not exhaust on a busy transaction");
+    PressureEndpoint endpoint(service);
+    check(endpoint.pending(), "busy exhaustion licensed loss before pressure consulted");
+    endpoint.verify(observer);
+    observer.await_saved(*service);
+    endpoint.pressure.notified();
+    check(endpoint.pending(), "promoted save bypassed verification");
+    endpoint.verify(observer);
+    endpoint.expect_release();
+    check(store.pin_recoverable(session, "resp-a") && attempts == 2 + sv::kCheckpointRetryRearms,
+          "busy promotion did not save the endpoint on its first pressure retry");
+}
 
 void absent_response_retries_pointer_sync() {
     Temp temp;
@@ -466,8 +645,17 @@ void shutdown_retries() {
 }
 } // namespace
 
-int main() {
-    return run([] {
+int main(int argc, char** argv) {
+    return run([&] {
+        if (argc == 2) {
+            const std::string_view name = argv[1];
+            if (name == "pinned_quota") pinned_pressure_requires_exact_generation();
+            else if (name == "abandoned") receipted_pressure_and_stop(false);
+            else if (name == "stop") receipted_pressure_and_stop(true);
+            else if (name == "busy_promotion") exhausted_automatic_save_recovers_under_pressure();
+            else throw std::invalid_argument("unknown pressure case");
+            return;
+        }
         rotated_origin_preserves_authority();
         pinned_survivor_quota();
         shutdown_reconciles_eviction();

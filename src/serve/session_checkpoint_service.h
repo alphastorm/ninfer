@@ -95,6 +95,7 @@ public:
     void engine_progress_changed() noexcept;
     [[nodiscard]] bool final_save() noexcept;
 
+    [[nodiscard]] bool allows_pressure_loss() const noexcept override { return automatic_.allows_pressure_loss(); }
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;
     void invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
     [[nodiscard]] std::unique_ptr<runtime::ReclaimableSessionProof>
@@ -120,7 +121,6 @@ private:
     const SessionCheckpointBindings bindings_;
     const SessionCheckpointServiceOptions options_;
     const Receipt emit_;
-    std::atomic<bool> stopping_{false};
     std::atomic<std::uint64_t> publication_{0}, storage_{0};
     std::mutex operations_mutex_, final_mutex_;
     std::unordered_map<std::string, std::weak_ptr<std::mutex>> operations_;

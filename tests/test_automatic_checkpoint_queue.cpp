@@ -209,6 +209,42 @@ void window_and_full_table() {
           "full coordinator did not prune a settled entry without outstanding work");
 }
 
+void promoted_busy_saves_retry_under_pressure() {
+    for (auto busy : {Reason::TransactionBusy, Reason::Capacity}) {
+        for (bool persistent_at_exhaustion : {false, true}) {
+            const unsigned automatic_attempts = 1 + kCheckpointRetryRearms;
+            const unsigned first_persistent = automatic_attempts + !persistent_at_exhaustion;
+            const unsigned recovers_at = first_persistent + kCheckpointRetryRearms;
+            Scenario scenario([&](auto, unsigned attempt) {
+                if (attempt < first_persistent)
+                    return AutomaticCheckpointResult{"tag", busy, false, busy == Reason::Capacity};
+                if (attempt < recovers_at)
+                    return AutomaticCheckpointResult{"tag", Reason::IoUnavailable};
+                return AutomaticCheckpointResult{"tag", Reason::None};
+            });
+            scenario.queue.completed_turn("owner", "tag", true);
+            scenario.fence();
+            for (unsigned i = 0; i < kCheckpointRetryRearms; ++i) {
+                scenario.advance(1000);
+                scenario.fence();
+            }
+            scenario.advance(20'000);
+            scenario.fence();
+            check(scenario.calls("owner") == automatic_attempts, "automatic saves did not stop");
+            check(scenario.ask("owner").outcome == Outcome::Pending, "promotion licensed immediate loss");
+            scenario.fence();
+            for (auto attempt = automatic_attempts + 1; attempt < recovers_at; ++attempt) {
+                check(scenario.ask("owner").outcome == Outcome::Pending, "busy retry spent the loss budget");
+                scenario.advance(1000);
+                scenario.fence();
+            }
+            const auto saved = scenario.ask("owner");
+            check(saved.outcome == Outcome::Settled && saved.reason == Reason::None,
+                  "automatic busy exhaustion prevented the promoted save from recovering");
+        }
+    }
+}
+
 void stop_during_loss_receipt() {
     Scenario scenario([](auto key, unsigned) {
         return AutomaticCheckpointResult{"tag",
@@ -234,4 +270,9 @@ void stop_during_loss_receipt() {
 }
 } // namespace
 
-int main() { return run([] { retry_sources(); bounded_pressure(); window_and_full_table(); stop_during_loss_receipt(); }); }
+int main() {
+    return run([] {
+        retry_sources(); bounded_pressure(); promoted_busy_saves_retry_under_pressure();
+        window_and_full_table(); stop_during_loss_receipt();
+    });
+}

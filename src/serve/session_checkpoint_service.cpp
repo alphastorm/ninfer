@@ -125,7 +125,7 @@ runtime::DurableImportResult SessionCheckpointService::restore(
     try {
         result = [&]() -> runtime::DurableImportResult {
             if (!reuse || !participates) return {Import::PolicyDisabled, Reason::CacheDisabled};
-            if (stopping_.load()) return {Import::PolicyDisabled, Reason::Cancelled};
+            if (automatic_.stopping()) return {Import::PolicyDisabled, Reason::Cancelled};
             if (!principal || *principal != options_.principal_scope || !checkpoint_digest(session))
                 return {Import::IdentityMismatch, Reason::RequiredResponseMissing};
             auto operation = session_operation(session);
@@ -261,8 +261,8 @@ Json SessionCheckpointService::save_receipt(const Save& outcome) const {
 }
 
 Json SessionCheckpointService::save(std::string_view session) {
-    auto saved = stopping_.load() ? Save{.result = {.reason = Reason::Cancelled}}
-                                  : save_session(session, {}, Intent::Explicit, false);
+    auto saved = automatic_.stopping() ? Save{.result = {.reason = Reason::Cancelled}}
+                                       : save_session(session, {}, Intent::Explicit, false);
     if (saved.result.committed()) storage_changed();
     auto value = save_receipt(saved);
     receipt(value);
@@ -272,7 +272,7 @@ Json SessionCheckpointService::save(std::string_view session) {
 Json SessionCheckpointService::status(std::string_view session) const { return store_.status(session); }
 
 SessionCheckpointEraseResult SessionCheckpointService::erase(std::string_view session) {
-    if (stopping_.load()) return {false, Reason::Cancelled};
+    if (automatic_.stopping()) return {false, Reason::Cancelled};
     if (!checkpoint_digest(session)) return {};
     try {
         auto operation = session_operation(session);
@@ -288,7 +288,7 @@ SessionCheckpointEraseResult SessionCheckpointService::erase(std::string_view se
 }
 
 SessionCheckpointEraseResult SessionCheckpointService::erase_response(std::string_view session, std::string_view id) {
-    if (stopping_.load()) return {false, Reason::Cancelled};
+    if (automatic_.stopping()) return {false, Reason::Cancelled};
     if (!checkpoint_digest(session) || !checkpoint_response_id(id)) return {};
     try {
         auto operation = session_operation(session);
@@ -349,7 +349,7 @@ void SessionCheckpointService::response_stored(std::string_view session, std::st
     if (!checkpoint_digest(session) || !checkpoint_response_id(tag)) return;
     try { bindings_.response_stored(session, tag); } catch (...) { publication_changed(); return; }
     publication_changed();
-    if (!stopping_.load()) {
+    if (!automatic_.stopping()) {
         const bool worthwhile = options_.autosave &&
             checkpoint_worth_saving(frontier_tokens, options_.min_tokens, store_.may_hold(session));
         try {
@@ -446,7 +446,7 @@ bool SessionCheckpointService::write_shutdown_report(const ShutdownCheckpointSum
 bool SessionCheckpointService::final_save() noexcept {
     std::lock_guard lock(final_mutex_);
     if (final_result_) return *final_result_;
-    stopping_.store(true);
+    automatic_.request_stop();
     ShutdownCheckpointSummary summary;
     std::vector<std::string> sessions;
     struct Coverage { std::string digest, generation; bool published; };

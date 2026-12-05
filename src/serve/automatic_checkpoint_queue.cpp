@@ -79,14 +79,20 @@ void AutomaticCheckpointQueue::save_before_eviction(
             if (stopping_ || entry.pressure) continue;
             entry.pressure = true;
             entry.pressed_at = now;
+            // Automatic busy retries bound background work, not the pressure loss budget.
+            entry.rearms -= entry.automatic_busy_rearms;
             if (entry.phase == Phase::Exhausted) {
-                entry.phase = Phase::RecordLoss;
-                changed_.notify_one();
-            } else if (entry.phase == Phase::Deferred && !entry.busy &&
-                       entry.progress != Source::Publication) {
-                entry.window_from = now;
-                changed_.notify_one();
+                if (!entry.busy && entry.rearms == kCheckpointRetryRearms) {
+                    entry.phase = Phase::RecordLoss;
+                } else {
+                    entry.phase = Phase::Deferred;
+                    if (!entry.busy) ++entry.rearms;
+                }
             }
+            if (entry.phase == Phase::Deferred && !entry.busy && entry.progress != Source::Publication)
+                entry.window_from = now;
+            if (entry.phase == Phase::Deferred || entry.phase == Phase::RecordLoss)
+                changed_.notify_one();
             continue;
         }
         // An untagged initial save cannot be claimed by a particular Engine victim.
@@ -123,12 +129,14 @@ void AutomaticCheckpointQueue::progress_changed() noexcept {
     changed_.notify_one();
 }
 
+void AutomaticCheckpointQueue::request_stop() noexcept {
+    std::lock_guard lock(mutex_);
+    stopping_ = true;
+    changed_.notify_all();
+}
+
 void AutomaticCheckpointQueue::drain() noexcept {
-    {
-        std::lock_guard lock(mutex_);
-        stopping_ = true;
-        changed_.notify_all();
-    }
+    request_stop();
     if (thread_.joinable()) thread_.join();
 }
 
@@ -215,7 +223,10 @@ void AutomaticCheckpointQueue::run() {
                     entry.phase = entry.pressure ? Phase::RecordLoss : Phase::Exhausted;
                     entry.loss_limit = PressureAbandonLimit::Budget;
                 } else {
-                    if (!unmetered) ++entry.rearms;
+                    if (!unmetered) {
+                        ++entry.rearms;
+                        if (entry.busy) ++entry.automatic_busy_rearms;
+                    }
                     entry.phase = Phase::Deferred;
                 }
                 continue;

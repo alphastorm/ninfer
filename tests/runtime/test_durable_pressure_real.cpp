@@ -28,6 +28,7 @@ class Oracle final : public ReclaimableSessionOracle, public PressureCheckpointH
         }
     };
 public:
+    bool allows_pressure_loss() const noexcept override { return true; }
     std::shared_ptr<Generation> generation;
     std::binary_semaphore stale{0};
     std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view s,
@@ -44,7 +45,10 @@ public:
         for (auto& v : victims) {
             if (v.session_sha256 != digest || v.checkpoint_tag != seed_tag) continue;
             v.outcome = PressureCheckpointOutcome::Settled;
-            if (generation->invalidated) v.reason = DurableReason::Quota;
+            if (generation->invalidated) {
+                v.outcome = PressureCheckpointOutcome::Abandoned;
+                v.reason = DurableReason::Capacity;
+            }
         }
     }
     void invalidate_saved(std::string_view s, std::string_view t) noexcept override {
