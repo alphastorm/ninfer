@@ -3,6 +3,7 @@
 #include "runtime/contract/checkpoint_io.h"
 #include "runtime/contract/durable_engine_api.h"
 #include "serve/checkpoint_identity.h"
+#include "serve/checkpoint_policy.h"
 #include "serve/session_checkpoint_snapshot.h"
 
 #include <filesystem>
@@ -33,6 +34,7 @@ struct SessionCheckpointSaveResult {
     runtime::DurableCheckpointStats engine;
     runtime::DurableExportReclaim reclaim;
     std::string generation;
+    bool pinned_quota = false;
     [[nodiscard]] bool committed() const noexcept {
         return state == runtime::DurableExportState::Exported && reason == runtime::DurableReason::None;
     }
@@ -84,6 +86,7 @@ public:
 
     [[nodiscard]] const CheckpointIdentity& identity() const noexcept;
     [[nodiscard]] const runtime::DurableLimits& limits() const noexcept;
+    [[nodiscard]] CheckpointQueueSignal& queue_signal() const noexcept;
     // Replay-only saves require no exporter but still require the caller's publication guard.
     // All staging/quoting is finished before publish; the callback replaces and syncs current.
     // An expected version is mandatory for DELETE and distinguishes prior absence from no check.

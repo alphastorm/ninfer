@@ -540,6 +540,7 @@ void cancel_capture_retry(Fixture& f) {
 
     struct Pending final : runtime::PressureCheckpointHandler {
         std::latch consulted{1};
+        bool allows_pressure_loss() const noexcept override { return false; }
         void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override {
             consulted.count_down(); // default outcome remains Pending
         }

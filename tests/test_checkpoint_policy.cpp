@@ -12,7 +12,7 @@ int main() {
         check(!checkpoint_worth_saving(32767, 32768, false) &&
               checkpoint_worth_saving(32768, 32768, false) &&
               checkpoint_worth_saving(32767, 32768, true), "auto-save lost threshold/compaction policy");
-        check(checkpoint_retry_progress(Reason::Capacity, false) == Source::Engine &&
+        check(checkpoint_retry_progress(Reason::Capacity, false) == Source::EngineOrStorage &&
               checkpoint_retry_progress(Reason::IoUnavailable, false) == Source::Storage &&
               checkpoint_retry_progress(Reason::StalePublication, false) == Source::EngineOrPublication &&
               checkpoint_retry_progress(Reason::TransactionBusy, true) == Source::Publication,

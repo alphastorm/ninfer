@@ -387,13 +387,17 @@ void destructive_plans() {
 
 struct Verdicts final : PressureCheckpointHandler {
     std::atomic<bool> pending{true};
-    std::atomic<bool> settled_loss{false};
+    std::atomic<bool> abandoned{false};
+    bool allows_pressure_loss() const noexcept override { return true; }
     std::atomic<int> calls{0}, invalid{0};
     std::counting_semaphore<> called{0}, invalidated{0};
     void save_before_eviction(std::span<PressureCheckpointVictim> victims) noexcept override {
         for (auto& victim : victims) {
             if (!pending || victim.session_sha256 == "a") victim.outcome = PressureCheckpointOutcome::Settled;
-            if (settled_loss) victim.reason = DurableReason::Quota;
+            if (abandoned) {
+                victim.outcome = PressureCheckpointOutcome::Abandoned;
+                victim.reason = DurableReason::Capacity;
+            }
         }
         ++calls;
         called.release();
@@ -494,6 +498,7 @@ struct Oracle final : ReclaimableSessionOracle {
 
 void rejected_proof_releases_quota_before_retry() {
     struct Store final : ReclaimableSessionOracle, PressureCheckpointHandler {
+        bool allows_pressure_loss() const noexcept override { return false; }
         struct Reader final : Proof {
             explicit Reader(const Store& s) : store(s) { ++store.pins; }
             ~Reader() override { --store.pins; }
@@ -546,6 +551,7 @@ void rejected_proof_releases_quota_before_retry() {
 
 void bounded_pressure_loss() {
     struct Handler final : PressureCheckpointHandler {
+        bool allows_pressure_loss() const noexcept override { return true; }
         std::atomic<bool> abandoned{false};
         std::counting_semaphore<> barriers{0};
         void save_before_eviction(std::span<PressureCheckpointVictim> victims) noexcept override {
@@ -580,8 +586,8 @@ void bounded_pressure_loss() {
     auto h = publish();
     require(reclaim() == ReclaimProgress::Deferred, "missing initial pressure consultation");
     barrier("first");
-    require(reclaim() == ReclaimProgress::Deferred && f.program.valid_checkpoint(h),
-            "transient storage error licensed native eviction");
+    require(reclaim() == ReclaimProgress::Protected && f.program.valid_checkpoint(h),
+            "settled refusal without a save producer deferred forever or licensed native eviction");
     handler->abandoned = true; // the provider has recorded exhaustion for this turn
     pressure.notified();
     require(reclaim() == ReclaimProgress::Deferred, "reused stale pre-abandonment result");
@@ -592,7 +598,7 @@ void bounded_pressure_loss() {
     auto replacement = publish();
     require(reclaim() == ReclaimProgress::Deferred, "abandonment remained latched for another decision");
     barrier("third");
-    require(reclaim() == ReclaimProgress::Deferred && f.program.valid_checkpoint(replacement),
+    require(reclaim() == ReclaimProgress::Protected && f.program.valid_checkpoint(replacement),
             "new consultation inherited prior loss permission");
 }
 
@@ -735,7 +741,7 @@ void guarded_pressure() {
             f.program.released.size() == 2 && !oracle->evidence->held,
             "verified whole-plan release reconsulted peers or leaked current-generation guards");
     pressure.oracle({});
-    handler->settled_loss = true;
+    handler->abandoned = true;
     require(!pressure.permit(plan) && wake.try_acquire_for(2s) && pressure.permit(plan),
             "acknowledged K7 loss stranded the pressure plan");
     std::vector<std::unique_ptr<ReclaimableSessionProof>> proofs;

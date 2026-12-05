@@ -459,6 +459,8 @@ public:
                          std::shared_ptr<Publication> publication, DurableDirectory session, DurableDirectory dir)
         : owner(std::move(owner)), digest(std::move(digest)), publication(std::move(publication)),
           session(std::move(session)), dir(std::move(dir)) {}
+    ~CheckpointGeneration();
+    bool quota_observed = false; // set under catalog while holding a strong reference
 
     bool freeze() noexcept {
         unsigned idle = 0;
@@ -754,10 +756,11 @@ public:
         std::uint64_t bytes = 0;
         Reason unavailable = Reason::None;
         bool rejected_pin = false;
+        bool pinned = false;
         std::vector<Candidate> candidates;
     };
 
-    Inventory inventory(const std::string& protected_digest) {
+    Inventory inventory(const std::string& protected_digest, bool watch_pins = false) {
         Inventory out;
         for (const auto& name : tombstones.entries()) {
             const auto entry = tombstones.entry(name);
@@ -801,6 +804,10 @@ public:
                 const auto bytes = dir.tree_bytes();
                 add_bytes(out.bytes, bytes);
                 if (auto reader = pinned(digest, name)) {
+                    if (watch_pins) {
+                        reader->quota_observed = true;
+                        out.pinned = true;
+                    }
                     if (digest == protected_digest && reader->publication->corrupt.load() != Reason::None)
                         out.rejected_pin = true;
                     continue;
@@ -859,8 +866,8 @@ public:
     }
 
     bool make_space(const std::string& saving, std::uint64_t incoming, std::uint64_t superseded,
-                    bool previous_pinned) {
-        auto scan = inventory(saving);
+                    bool previous_pinned, bool& pinned_quota) {
+        auto scan = inventory(saving, true);
         bool healthy = true;
         for (const auto& candidate : scan.candidates) {
             if (candidate.kind >= Kind::ShortCurrent) break; // no authority withdrawn before ack
@@ -876,6 +883,7 @@ public:
         // A verifier can still own its rejected generation when invalidation wakes the retry.
         // Never spend another current or settle quota loss on that temporary obstruction.
         if (scan.rejected_pin) refuse(Reason::TransactionBusy, "rejected checkpoint still has a reader");
+        pinned_quota = scan.pinned;
         if (excess > incoming) return false;
         if (excess <= superseded) return true;
         // Unrelated authority is not a reserve for a still-live reader of the replaced bytes.
@@ -904,10 +912,20 @@ public:
     const DurableDirectory root, sessions, tombstones;
     const std::shared_ptr<runtime::ContinuationCheckpointReadQueue> queue;
     std::mutex catalog;
+    CheckpointQueueSignal queue_signal;
     std::unordered_map<std::string, std::shared_ptr<Publication>> publications;
     std::string writing_digest, writing_name;
     std::uint64_t revision = 0;
 };
+
+CheckpointGeneration::~CheckpointGeneration() {
+    if (quota_observed) {
+        auto& signal = owner->queue_signal;
+        std::lock_guard lock(signal.mutex);
+        ++signal.pin_releases;
+        signal.changed.notify_all();
+    }
+}
 
 namespace {
 
@@ -979,6 +997,7 @@ catch (const std::system_error& error) {
 
 const CheckpointIdentity& SessionCheckpointStore::identity() const noexcept { return impl_->identity; }
 const runtime::DurableLimits& SessionCheckpointStore::limits() const noexcept { return impl_->options.limits; }
+CheckpointQueueSignal& SessionCheckpointStore::queue_signal() const noexcept { return impl_->queue_signal; }
 
 SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseStoreSnapshot& responses,
     const ExportCheckpoint& exporter, const PublishExport& publish,
@@ -1097,12 +1116,15 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
             const auto now = store.confirmed_current(digest, *session);
             if (previous != (now ? now->publication : nullptr))
                 refuse(Reason::StalePublication, "checkpoint current changed during export");
-            const bool previous_pinned = previous && !previous->pin.expired();
+            const auto previous_pin = previous ? previous->pin.lock() : nullptr;
             auto superseded = previous ? size_of(previous->current.entry) : 0;
-            if (previous && !previous_pinned)
+            if (previous && !previous_pin)
                 add_bytes(superseded, now->dir.tree_bytes());
-            if (!store.make_space(digest, transient, superseded, previous_pinned))
+            bool pinned_quota = false;
+            if (!store.make_space(digest, transient, superseded, bool(previous_pin), pinned_quota)) {
+                result.pinned_quota = pinned_quota;
                 refuse(Reason::Quota, "checkpoint storage quota refused");
+            }
             generations->rename(staging, *generations, name, false);
             renamed = true;
             generations->sync();

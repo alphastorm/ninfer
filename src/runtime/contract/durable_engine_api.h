@@ -93,6 +93,8 @@ struct PressureCheckpointVictim {
 class PressureCheckpointHandler {
 public:
     virtual ~PressureCheckpointHandler() = default;
+    // Worker-only consumption check for Abandoned; no I/O, allocation or lock wait.
+    [[nodiscard]] virtual bool allows_pressure_loss() const noexcept = 0;
     virtual void save_before_eviction(std::span<PressureCheckpointVictim>) noexcept = 0;
     // A stale/missing proof must not loop on a cached saved answer. Invalidation queues
     // new work for precisely this owner/tag and never authorizes its release.

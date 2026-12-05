@@ -45,7 +45,7 @@ private:
     };
     using Names = std::vector<CheckpointVictim>;
     using Proofs = std::vector<std::unique_ptr<ReclaimableSessionProof>>;
-    enum class State { Queued, Running, Pending, Ready };
+    enum class State { Queued, Running, Pending, Protected, Ready };
     struct Job : CheckpointProofPins {
         explicit Job(Names targets) : names(std::move(targets)) {}
         const Names names;
@@ -151,13 +151,12 @@ public:
         });
         if (waiter == job.waiters.end()) job.waiters.push_back(*selection_);
         else waiter->pass = selection_->pass;
-        if (job.state == State::Pending && job.revision != revision_) {
+        if ((job.state == State::Pending || job.state == State::Protected) && job.revision != revision_) {
             job.state = State::Queued;
             cv_.notify_one();
         }
         if (job.state != State::Ready)
-            return {job.state == State::Pending && !handler_ ? CheckpointAccess::Protected
-                                                             : CheckpointAccess::Pending};
+            return {job.state == State::Protected ? CheckpointAccess::Protected : CheckpointAccess::Pending};
         CheckpointPermission result;
         result.guards.reserve(job.proofs.size());
         for (const auto& proof : job.proofs) {
@@ -166,17 +165,23 @@ public:
                 // Re-attest off-worker. A stale or absent generation will stay Pending
                 // awaiting an external notification, not wake itself back into verification.
                 if (job.guard_retry == revision_) {
-                    job.state = State::Pending;
+                    job.state = handler_ ? State::Pending : State::Protected;
                     job.revision = revision_;
                 } else {
                     job.guard_retry = revision_;
                     job.state = State::Queued;
                     cv_.notify_one();
                 }
-                return {job.state == State::Pending && !handler_ ? CheckpointAccess::Protected
-                                                                 : CheckpointAccess::Pending};
+                return {job.state == State::Protected ? CheckpointAccess::Protected : CheckpointAccess::Pending};
             }
             result.guards.push_back(std::move(guard));
+        }
+        // Each victim contributed either a guarded generation or an abandonment.
+        // An unused abandonment cannot survive the producer's no-loss latch.
+        if (job.proofs.size() != job.names.size() && !handler_->allows_pressure_loss()) {
+            job.state = State::Queued;
+            cv_.notify_one();
+            return {CheckpointAccess::Pending};
         }
         result.pins = std::move(*it);
         result.owner = this;
@@ -225,45 +230,34 @@ private:
         catch (...) { return false; }
     }
     static bool settled(const PressureCheckpointVictim& v) noexcept {
-        using Reason = DurableReason;
-        if (v.outcome == PressureCheckpointOutcome::Abandoned) return v.reason != Reason::None;
-        if (v.outcome != PressureCheckpointOutcome::Settled) return false;
-        // None still needs a verified generation below. Only a known terminal refusal
-        // can stand alone; a new or progress-dependent reason is not a loss receipt.
-        switch (v.reason) {
-        case Reason::None:
-        case Reason::StoreDisabled: case Reason::CacheDisabled: case Reason::NoSessionRecords:
-        case Reason::EmptyTag: case Reason::SessionNotIndexed: case Reason::RequiredResponseMissing:
-        case Reason::UnsupportedCodec: case Reason::IncompatibleSchema: case Reason::FingerprintMismatch:
-        case Reason::OriginRequired: case Reason::OriginKeyUnavailable: case Reason::OriginMacMismatch:
-        case Reason::InvalidManifest: case Reason::InvalidIndex: case Reason::PayloadSizeMismatch:
-        case Reason::PayloadDigestMismatch: case Reason::MetadataLimit: case Reason::StagingLimit:
-        case Reason::Quota: case Reason::ForeignSessionCollision: case Reason::DurabilityUnsupported:
-            return true;
-        default: return false;
-        }
+        return v.outcome == PressureCheckpointOutcome::Settled ||
+               (v.outcome == PressureCheckpointOutcome::Abandoned && v.reason != DurableReason::None);
     }
-    bool resolve(const Names& names, const std::shared_ptr<PressureCheckpointHandler>& handler,
+    State resolve(const Names& names, const std::shared_ptr<PressureCheckpointHandler>& handler,
                  const std::shared_ptr<const ReclaimableSessionOracle>& oracle, Proofs& out) {
         std::vector<PressureCheckpointVictim> victims;
         victims.reserve(names.size());
         for (const auto& name : names) victims.push_back({name.digest, name.tag});
         if (handler) handler->save_before_eviction(victims);
         else for (auto& victim : victims) victim.outcome = PressureCheckpointOutcome::Settled;
-        if (!std::ranges::all_of(victims, settled)) return false;
+        if (!std::ranges::all_of(victims, settled)) return State::Pending;
         for (std::size_t i = 0; i < victims.size(); ++i) {
-            if (victims[i].reason != DurableReason::None) continue;
+            if (victims[i].outcome == PressureCheckpointOutcome::Abandoned) continue;
             auto proof = oracle ? oracle->pin_recoverable(names[i].digest, names[i].tag) : nullptr;
             if (!proof || !verified(*proof, proof->limits())) {
                 // Invalidation can start a quota-limited replacement before it returns.
                 proof.reset();
                 out.clear();
-                if (handler) handler->invalidate_saved(names[i].digest, names[i].tag);
-                return false;
+                // A terminal refusal is not permission, nor a promise of a later save.
+                // Independently proved current bytes can supersede it; otherwise reject
+                // this plan rather than parking resident work on a nonexistent producer.
+                if (!handler || !oracle || victims[i].reason != DurableReason::None) return State::Protected;
+                handler->invalidate_saved(names[i].digest, names[i].tag);
+                return State::Pending;
             }
             out.push_back(std::move(proof));
         }
-        return true;
+        return State::Ready;
     }
     void run() noexcept {
         std::unique_lock lock(mutex_);
@@ -289,18 +283,16 @@ private:
             auto proofs = std::move(job->proofs);
             lock.unlock();
             proofs.clear(); // a failed current guard must not keep the previous attempt pinned
-            bool ready = false;
-            try { ready = resolve(job->names, handler, oracle, proofs); } catch (...) {}
-            if (!ready) proofs.clear();
+            auto verdict = handler ? State::Pending : State::Protected;
+            try { verdict = resolve(job->names, handler, oracle, proofs); } catch (...) {}
+            if (verdict != State::Ready) proofs.clear();
             lock.lock();
             const bool live = std::ranges::find(jobs_, job) != jobs_.end();
             if (live) {
                 job->proofs.swap(proofs);
-                job->state = ready ? State::Ready : State::Pending;
+                job->state = verdict;
             }
-            // With only an oracle, a missing generation has no save producer.
-            // Wake the worker to reject this plan instead of awaiting a save.
-            const bool wake = live && (ready || !handler || job->revision != revision_);
+            const bool wake = live && (verdict != State::Pending || job->revision != revision_);
             lock.unlock();
             if (wake) wake_();
             proofs.clear();

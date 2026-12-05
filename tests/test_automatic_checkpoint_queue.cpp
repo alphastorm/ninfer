@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <map>
+#include <semaphore>
 
 using namespace durable_test;
 using namespace ninfer::serve;
@@ -17,7 +18,7 @@ class Scenario {
 public:
     using Save = std::function<AutomaticCheckpointResult(std::string_view, unsigned)>;
     explicit Scenario(Save save, bool block_loss = false)
-        : block_loss_(block_loss), queue(
+        : block_loss_(block_loss), queue(signal_,
             [&, save = std::move(save)](auto session, auto tag) {
                 unsigned ordinal;
                 {
@@ -73,6 +74,10 @@ public:
         std::lock_guard lock(mutex_);
         return wakeups;
     }
+    std::size_t receipts() {
+        std::lock_guard lock(mutex_);
+        return losses_.size();
+    }
 
     std::atomic<std::uint64_t> engine{0}, publication{0}, storage{0};
 
@@ -89,6 +94,7 @@ private:
     std::vector<PressureAbandonment> losses_;
     unsigned fences_ = 0, wakeups = 0;
     bool block_loss_;
+    CheckpointQueueSignal signal_;
 
 public:
     AutomaticCheckpointQueue queue;
@@ -98,26 +104,32 @@ void retry_sources() {
     Scenario scenario([](auto key, unsigned attempt) {
         if (attempt > 1) return AutomaticCheckpointResult{"tag", Reason::None};
         if (key == "disk") return AutomaticCheckpointResult{"tag", Reason::IoUnavailable};
-        if (key == "engine") return AutomaticCheckpointResult{"tag", Reason::Capacity};
+        if (key == "quota") return AutomaticCheckpointResult{"tag", Reason::Quota};
+        if (key.starts_with("capacity")) return AutomaticCheckpointResult{"tag", Reason::Capacity};
         return AutomaticCheckpointResult{"tag", Reason::TransactionBusy, true};
     });
     (void)scenario.ask("disk");
-    (void)scenario.ask("engine");
+    (void)scenario.ask("quota");
+    (void)scenario.ask("capacity-disk");
     (void)scenario.ask("http");
     scenario.fence();
     for (unsigned i = 0; i != 3; ++i) scenario.queue.progress_changed();
     scenario.fence();
-    check(scenario.calls("disk") == 1 && scenario.calls("engine") == 1 && scenario.calls("http") == 1,
+    check(scenario.calls("disk") == 1 && scenario.calls("quota") == 1 &&
+          scenario.calls("capacity-disk") == 1 && scenario.calls("http") == 1,
           "wake without progress rearmed a refusal");
     ++scenario.storage;
     scenario.advance(0);
     scenario.fence();
-    check(scenario.calls("disk") == 2 && scenario.calls("engine") == 1 && scenario.calls("http") == 1,
-          "successful disk progress rearmed a non-I/O cause");
+    check(scenario.calls("disk") == 2 && scenario.ask("quota").reason == Reason::None &&
+          scenario.ask("quota").outcome == Outcome::Settled && scenario.calls("capacity-disk") == 2 &&
+          scenario.calls("http") == 1, "storage progress did not rearm the storage refusals");
+    (void)scenario.ask("capacity-engine");
+    scenario.fence();
     ++scenario.engine;
     scenario.advance(0);
     scenario.fence();
-    check(scenario.calls("engine") == 2 && scenario.calls("http") == 1,
+    check(scenario.calls("capacity-engine") == 2 && scenario.calls("http") == 1,
           "admission progress rearmed an HTTP publication wait");
     scenario.advance(20'000);
     scenario.fence();
@@ -191,12 +203,18 @@ void window_and_full_table() {
     window.queue.drain();
 
     Scenario full([](auto, unsigned) { return AutomaticCheckpointResult{"tag", Reason::TransactionBusy, true}; });
+    const auto empty = full.ask("unknown", "");
+    check(empty.outcome == Outcome::Settled && empty.reason == Reason::EmptyTag,
+          "empty pressure tag claimed a pending producer");
     std::vector<std::string> names;
     for (unsigned i = 0; i < 65; ++i) names.push_back(std::to_string(i));
     std::vector<Victim> all;
     for (const auto& name : names) all.push_back({name, "tag"});
     full.queue.save_before_eviction(all);
-    for (const auto& entry : all) check(entry.outcome == Outcome::Pending, "unadmitted victim authorized release");
+    for (unsigned i = 0; i + 1 < all.size(); ++i)
+        check(all[i].outcome == Outcome::Pending, "admitted victim settled without a save");
+    check(all.back().outcome == Outcome::Settled && all.back().reason == Reason::Capacity,
+          "unadmitted victim claimed a pending save");
     // Populate settled work at the same bound independently; a completed slot must not
     // permanently refuse the next victim after pressure has gone away.
     Scenario settled([](auto, unsigned) { return AutomaticCheckpointResult{"tag", Reason::None}; });
@@ -207,6 +225,42 @@ void window_and_full_table() {
     }
     check(settled.ask(names.back()).outcome == Outcome::Settled,
           "full coordinator did not prune a settled entry without outstanding work");
+}
+
+void promoted_busy_saves_retry_under_pressure() {
+    for (auto busy : {Reason::TransactionBusy, Reason::Capacity}) {
+        for (bool persistent_at_exhaustion : {false, true}) {
+            const unsigned automatic_attempts = 1 + kCheckpointRetryRearms;
+            const unsigned first_persistent = automatic_attempts + !persistent_at_exhaustion;
+            const unsigned recovers_at = first_persistent + kCheckpointRetryRearms;
+            Scenario scenario([&](auto, unsigned attempt) {
+                if (attempt < first_persistent)
+                    return AutomaticCheckpointResult{"tag", busy, false, busy == Reason::Capacity};
+                if (attempt < recovers_at)
+                    return AutomaticCheckpointResult{"tag", Reason::IoUnavailable};
+                return AutomaticCheckpointResult{"tag", Reason::None};
+            });
+            scenario.queue.completed_turn("owner", "tag", true);
+            scenario.fence();
+            for (unsigned i = 0; i < kCheckpointRetryRearms; ++i) {
+                scenario.advance(1000);
+                scenario.fence();
+            }
+            scenario.advance(20'000);
+            scenario.fence();
+            check(scenario.calls("owner") == automatic_attempts, "automatic saves did not stop");
+            check(scenario.ask("owner").outcome == Outcome::Pending, "promotion licensed immediate loss");
+            scenario.fence();
+            for (auto attempt = automatic_attempts + 1; attempt < recovers_at; ++attempt) {
+                check(scenario.ask("owner").outcome == Outcome::Pending, "busy retry spent the loss budget");
+                scenario.advance(1000);
+                scenario.fence();
+            }
+            const auto saved = scenario.ask("owner");
+            check(saved.outcome == Outcome::Settled && saved.reason == Reason::None,
+                  "automatic busy exhaustion prevented the promoted save from recovering");
+        }
+    }
 }
 
 void stop_during_loss_receipt() {
@@ -232,6 +286,94 @@ void stop_during_loss_receipt() {
     check(stopped && scenario.ask("loss").outcome == Outcome::Pending,
           "Stop exposed asynchronously abandoned loss instead of deferring to final save");
 }
+
+void recovery_at_loss_boundary() {
+    std::binary_semaphore held{0}, resume{0};
+    Scenario promoted([&](auto key, unsigned attempt) {
+        if (key == "gate") {
+            held.release();
+            resume.acquire();
+            return AutomaticCheckpointResult{"tag", Reason::None};
+        }
+        return AutomaticCheckpointResult{"tag", attempt <= 1 + kCheckpointRetryRearms ? Reason::Capacity : Reason::None};
+    });
+    promoted.queue.completed_turn("owner", "tag", true);
+    promoted.fence();
+    for (unsigned i = 0; i < kCheckpointRetryRearms; ++i) {
+        promoted.advance(1000);
+        promoted.fence();
+    }
+    (void)promoted.ask("gate");
+    check(held.try_acquire_for(1500ms), "coordinator did not enter its gate");
+    ++promoted.storage;
+    const auto first = promoted.ask("owner"); // verifier sees storage before the coordinator
+    resume.release();
+    check(first.outcome == Outcome::Pending, "promotion consumed a pending storage retry");
+    promoted.fence();
+    check(promoted.ask("owner").outcome == Outcome::Settled && promoted.ask("owner").reason == Reason::None,
+          "exhausted capacity abandoned a feasible save");
+
+    for (bool during_receipt : {false, true}) {
+        for (bool feasible : {false, true}) {
+            Scenario window([=](auto, unsigned attempt) {
+                return AutomaticCheckpointResult{"tag", feasible && attempt > 1 ? Reason::None : Reason::IoUnavailable};
+            }, during_receipt);
+            (void)window.ask("owner");
+            window.fence();
+            if (!during_receipt) ++window.storage;
+            window.advance(10'000);
+            if (during_receipt) {
+                (void)window.abandonment();
+                ++window.storage;
+                window.release_loss();
+            }
+            window.fence();
+            const auto v = window.ask("owner");
+            check(window.calls("owner") == 2 && window.receipts() == (during_receipt || !feasible) &&
+                  v.outcome == (!feasible && !during_receipt ? Outcome::Abandoned : Outcome::Settled) &&
+                  v.reason == (feasible ? Reason::None : Reason::IoUnavailable),
+                  "limit ignored progress, reset spent budget or reused a withdrawn receipt");
+        }
+    }
+
+    // A matching counter may advance during *every* save. Consumption of an
+    // in-flight signal cannot mean either unbounded retries or permission to lose.
+    Scenario churn([&](auto, unsigned) {
+        ++churn.engine;
+        return AutomaticCheckpointResult{"tag", Reason::Capacity};
+    });
+    (void)churn.ask("owner");
+    churn.fence();
+    const auto refusal = churn.ask("owner");
+    check(churn.calls("owner") == 2 + kCheckpointRetryRearms &&
+          refusal.outcome == Outcome::Settled && refusal.reason == Reason::Capacity,
+          "progress throughout exhaustion did not terminate with the native endpoint protected");
+}
+
+void untagged_save_wakes_claimant() {
+    std::binary_semaphore held{0}, resume{0};
+    Scenario scenario([&](auto, unsigned) {
+        held.release();
+        resume.acquire();
+        return AutomaticCheckpointResult{"tag", Reason::Quota, false, false, true};
+    });
+    scenario.queue.completed_turn("owner", "", true);
+    check(held.try_acquire_for(1500ms), "untagged save did not start");
+    const auto waiting = scenario.ask("owner");
+    resume.release();
+    scenario.await_wakes(1); // no release, new turn or timer to wake the claimant
+    check(waiting.outcome == Outcome::Pending && scenario.ask("owner").outcome == Outcome::Pending,
+          "untagged in-flight save granted release");
+    scenario.queue.published("owner", "tag");
+    const auto saved = scenario.ask("owner");
+    check(saved.outcome == Outcome::Settled && saved.reason == Reason::None,
+          "newly claimed pinned tag did not accept its publication");
+}
 } // namespace
 
-int main() { return run([] { retry_sources(); bounded_pressure(); window_and_full_table(); stop_during_loss_receipt(); }); }
+int main() {
+    return run([] {
+        retry_sources(); bounded_pressure(); promoted_busy_saves_retry_under_pressure();
+        window_and_full_table(); stop_during_loss_receipt(); recovery_at_loss_boundary(); untagged_save_wakes_claimant();
+    });
+}
