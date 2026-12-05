@@ -13,6 +13,7 @@ endif()
 
 add_library(ninfer_core SHARED
   arena.cpp
+  build_info.cpp
   buffer.cpp
   buffer.cu
   memory.cpp
@@ -40,6 +41,7 @@ add_library(ninfer_core SHARED
   decode_graph.cpp
   decode_graph.cu
 )
+add_dependencies(ninfer_core ninfer_verify_build_source)
 ninfer_internal_includes(ninfer_core)
 ninfer_cuda_library(ninfer_core)
 target_link_libraries(ninfer_core PUBLIC ninfer_cpu CUDA::cudart CUDA::nvtx3 Threads::Threads)

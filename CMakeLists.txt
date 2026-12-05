@@ -38,6 +38,8 @@ endif()
 
 include(cmake/Dependencies.cmake)
 include(cmake/NinferTargets.cmake)
+include(cmake/BuildIdentity.cmake)
+include(cmake/CudaDeterminism.cmake)
 
 # Project binaries share the same libraries and CUDA runtime. These defaults are
 # set after third-party targets so their build policies remain independent.
