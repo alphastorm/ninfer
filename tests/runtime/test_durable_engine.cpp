@@ -337,6 +337,22 @@ void destructive_plans() {
             !isolated.cache.waiting_for_checkpoint && isolated.program.released.empty(),
             "partially sufficient settlement consumed or deferred a permanently protected plan");
 
+    Fixture lineage(0);
+    auto prior = lineage.program.add({5}, {}, Role::Continuation);
+    lineage.program.contents[prior.index].main_pages = 3;
+    auto session = std::make_shared<CheckpointGate>(std::string(64, 'd'));
+    lineage.cache.finished_candidate(lineage.publish(prior), session, "old");
+    lineage.cache.resolve_candidate(session->digest, "old", true);
+    auto successor = lineage.program.add({6}, {}, Role::Continuation);
+    lineage.cache.finished_candidate(lineage.publish(successor), session, "new");
+    // Promotion frees four units, abandonment two. Neither frees five.
+    require(lineage.cache.reclaim(lineage.program, lineage.program.pressure(5)) == ReclaimProgress::Protected &&
+            !lineage.cache.waiting_for_checkpoint, "reclaim combined mutually exclusive settlements");
+    auto optional = lineage.cache.begin_reclaim(lineage.program, {}, {ReclaimPurpose::OptionalWrite});
+    require(lineage.cache.reclaim(lineage.program, lineage.program.pressure(3), {}, optional) ==
+                ReclaimProgress::Protected && !lineage.cache.waiting_for_checkpoint &&
+            lineage.program.released.empty(), "optional work waited for a promotion or spent its victims");
+
     enum class Plan { DeviceCapture, HostCapture, Pause };
     for (auto plan_type : {Plan::DeviceCapture, Plan::HostCapture, Plan::Pause}) {
         Fixture capture(16);

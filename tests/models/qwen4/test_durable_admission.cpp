@@ -351,7 +351,8 @@ void protected_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const 
     auto rank = std::make_shared<Rank>();
     // Too little Host space for a backup of the six-page endpoint. Partial lossless
     // demotion remains possible once the writer gives back its Device lease.
-    const bool leased = scenario != "dormant_growth";
+    const bool replacing = scenario == "replacement_stored" || scenario == "replacement_failed";
+    const bool leased = scenario != "dormant_growth" && !replacing;
     const bool growing = scenario != "leased_root";
     auto options = plan(spec, rank, 32, leased ? 4 * page_bytes : 0);
     ObservedSession s(q4::prepare_session(model, options), executor);
@@ -365,10 +366,12 @@ void protected_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const 
     engine_options.max_context = spec.shape.max_context;
     engine_options.max_concurrency = spec.shape.max_concurrency;
     engine_options.context_cache.enabled = true;
+    std::binary_semaphore attempted{0};
     runtime::EngineCore<Instance> core(instance, engine_options, {});
     using Core = decltype(core);
-    const auto submit = [&](unsigned count, TokenId id, unsigned output, bool named = false,
+    const auto submit = [&](unsigned count, TokenId id, unsigned output, std::string tag = {},
                             GenerationObservationOptions observation = {}) {
+        const bool named = !tag.empty();
         auto prompt = prepared(std::vector<TokenId>(count, id), named);
         const auto summary = prompt.summary();
         runtime::ResolvedRequestOptions request;
@@ -377,12 +380,11 @@ void protected_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const 
         request.output.raw = true;
         return core.submit(std::move(prompt), summary, 0, request, OutputConsumerMode::Aggregate,
                            std::move(observation), {},
-                           named ? std::string(64, 'a') : "", named ? "endpoint" : "");
+                           named ? std::string(64, 'a') : "", std::move(tag));
     };
     const std::vector<TokenId> single{11};
-    require(submit(350, 19, 1, true).wait(nullptr, {}).generated_token_ids == single,
+    require(submit(350, 19, 1, "endpoint").wait(nullptr, {}).generated_token_ids == single,
             "named endpoint did not finish");
-    std::binary_semaphore attempted{0};
     Core::CheckpointLease<q4::CheckpointExport> lease(core);
     require(core.checkpoint_call(Core::CheckpointCall::Prepare, [&] {
         auto gate = core.sessions_.get(std::string(64, 'a'));
@@ -398,9 +400,59 @@ void protected_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const 
         s.awaiting = &attempted;
     }), "could not prepare the named endpoint");
 
+    if (replacing) {
+        // Six pages in the stored endpoint, one in its disjoint replacement.
+        // Only promoting the replacement can free room for the five-page root.
+        const auto wait = [](auto& row) {
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            return row.wait(nullptr, CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; }));
+        };
+        auto replacement = submit(32, 31, 1, "replacement");
+        require(wait(replacement).generated_token_ids == single, "replacement did not finish");
+        auto gate = core.sessions_.get(std::string(64, 'a'));
+        const auto endpoint = [&](unsigned frontier) {
+            for (const auto& p : s.recovery_points()) {
+                const auto m = s.checkpoint_metadata(p.handle);
+                if (m.role == runtime::CheckpointRole::Continuation && m.frontier == frontier)
+                    return p.handle;
+            }
+            throw std::runtime_error("missing response continuation");
+        };
+        q4::CheckpointHandle old{}, newer{};
+        require(core.checkpoint_call(Core::CheckpointCall::Prepare, [&] {
+            old = endpoint(350);
+            newer = endpoint(32);
+            s.offered_release = &attempted;
+        }), "could not inspect response continuations");
+        auto blocked = submit(300, 40, 1);
+        require(attempted.try_acquire_for(3s), "root never attempted reclamation");
+        auto independent = submit(2, 55, 1);
+        require(wait(independent).generated_token_ids == single, "independent work waited for replacement");
+        const bool stored = scenario == "replacement_stored";
+        require(core.checkpoint_call(Core::CheckpointCall::Control, [&] {
+            require(core.snapshot().runtime.waiting_requests == 1 && gate->tag == "endpoint" &&
+                    s.valid_checkpoint(old) && s.valid_checkpoint(newer),
+                    "required root did not wait with both endpoints intact");
+            std::lock_guard publication(gate->publication);
+            core.resolve_checkpoint_response(gate->digest, "replacement", stored);
+        }), "could not settle replacement");
+        if (stored) {
+            require(wait(blocked).generated_token_ids == single, "root failed after replacement");
+        } else {
+            bool overloaded = false;
+            try { (void)wait(blocked); }
+            catch (const RequestError& error) { overloaded = error.kind() == RequestErrorKind::Overloaded; }
+            require(overloaded && core.is_available(), "failed replacement did not bound the refusal to the root");
+        }
+        require(core.checkpoint_call(Core::CheckpointCall::Prepare, [&] {
+            require(gate->tag == (stored ? "replacement" : "endpoint") &&
+                    s.valid_checkpoint(stored ? newer : old), "settlement lost the stored endpoint");
+        }), "could not inspect settled ownership");
+        return;
+    }
     if (!leased) {
         bool started = false, overloaded = false;
-        auto row = submit(192, 40, 2, false, {.first_token = [&](const auto&) { started = true; }});
+        auto row = submit(192, 40, 2, {}, {.first_token = [&](const auto&) { started = true; }});
         const auto deadline = std::chrono::steady_clock::now() + 3s;
         try { (void)row.wait(nullptr, CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; })); }
         catch (const RequestError& error) { overloaded = error.kind() == RequestErrorKind::Overloaded; }
@@ -763,7 +815,8 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
         dormant_cold_capture(std::move(model), spec, executor, name == "response_settlement");
         return;
     }
-    if (name == "leased_root" || name == "leased_growth" || name == "dormant_growth") {
+    if (name == "leased_root" || name == "leased_growth" || name == "dormant_growth" ||
+        name == "replacement_stored" || name == "replacement_failed") {
         protected_endpoint(std::move(model), spec, executor, name);
         return;
     }

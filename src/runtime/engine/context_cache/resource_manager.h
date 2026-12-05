@@ -48,6 +48,12 @@ public:
 
 private:
     struct Owner;
+    struct Settlement {
+        const Owner* promoted = nullptr;
+        bool clears(const Owner& owner) const {
+            return promoted ? promoted->supersedes(owner) : owner.awaiting_store;
+        }
+    };
 
 public:
     using DemandKey = typename decltype(std::declval<const Base&>().prefix_key(0))::value_type;
@@ -129,7 +135,7 @@ public:
             auto gate = owner.gate;
             std::lock_guard lock(gate->mutex);
             owner.awaiting_store = false;
-            if (!stored || owner.publication_order <= gate->order) {
+            if (!stored || !owner.can_promote()) {
                 owner.gate.reset();
                 owner.tag.clear();
                 return;
@@ -138,7 +144,7 @@ public:
             gate->order = owner.publication_order;
             gate->advance();
             for (auto& other : owners_)
-                if (&other != &owner && other.gate == gate && other.publication_order < gate->order) {
+                if (owner.supersedes(other)) {
                     other.gate.reset();
                     other.tag.clear();
                     other.awaiting_store = false;
@@ -276,7 +282,7 @@ public:
         bool external_proof = false; // checkpoint_space supplies its own off-worker guards
         bool protected_named = false;
         bool settling_named = false;
-        bool after_settlement = false; // project abandonment; permit() still guards execution
+        std::optional<Settlement> settlement; // Read-only projection; never a grant.
         std::optional<std::vector<Handle>> retained;
         std::optional<Recovery> recovery;
 
@@ -326,7 +332,7 @@ public:
             cursor = next_cursor;
             protected_named = false;
             settling_named = false;
-            after_settlement = false;
+            settlement.reset();
             retained.reset();
             recovery.reset();
             host.reset();
@@ -1210,7 +1216,7 @@ public:
         auto plan = session.plan_releases(allowed, {}, demand);
         const std::array<const Admission*, 1> admissions{nullptr};
         for (const bool after_settlement : {false, true}) {
-            evaluation.after_settlement = after_settlement;
+            if (after_settlement) evaluation.settlement.emplace();
             ReclaimSelection<ResourceManager> selection(*this, session, assessment, cursor, evaluation,
                                                         *plan.inventory, plan.releases, admissions,
                                                         excluded, later_snapshots);
@@ -1683,7 +1689,8 @@ public:
             const auto& target_assessment = use_watermark ? *watermark_assessment : current;
             const auto& target_demand     = target_assessment.demand;
             auto plans                    = session.plan_reclaim(allowed, excluded, target_demand);
-            Evaluation evaluation{.cursor = &cursor, .after_settlement = pass == Pass::AfterSettlement};
+            Evaluation evaluation{.cursor = &cursor};
+            if (pass == Pass::AfterSettlement) evaluation.settlement.emplace();
             using Demotion = typename decltype(plans.demotions)::value_type;
 
             struct Action {
@@ -2123,11 +2130,30 @@ public:
                 }
                 if (!next_release) {
                     if (!use_watermark && projected.waiting()) return ReclaimProgress::Deferred;
-                    if (use_watermark || (evaluation.settling_named && !evaluation.after_settlement)) {
+                    if (use_watermark || (evaluation.settling_named && !evaluation.settlement)) {
                         retry_plan = true;
                         break;
                     }
-                    return evaluation.protected_named || evaluation.after_settlement
+                    if (evaluation.protected_named && !cursor.admission &&
+                        cursor.rights.purpose != ReclaimPurpose::OptionalWrite) {
+                        // Start from the untouched inventory for each possible winner. Its
+                        // own points survive: abandonment and promotion cannot both pay.
+                        for (const auto& owner : owners_) {
+                            if (!owner.awaiting_store || !owner.can_promote()) continue;
+                            evaluation.settlement = Settlement{&owner};
+                            ReclaimSelection<ResourceManager> promotion(
+                                *this, session, current, cursor, evaluation, *plans.inventory,
+                                plans.releases, admissions);
+                            while (const auto next = promotion.best()) {
+                                promotion.commit(*next);
+                                if (session.assess(current.demand, promotion.released()).feasible()) {
+                                    waiting_for_checkpoint = true;
+                                    return ReclaimProgress::Deferred;
+                                }
+                            }
+                        }
+                    }
+                    return evaluation.protected_named || evaluation.settlement
                                ? ReclaimProgress::Protected : ReclaimProgress::Blocked;
                 }
                 if (use_watermark &&
@@ -2224,17 +2250,18 @@ private:
 
     bool can_prove_named() const noexcept { return pressure && pressure->configured(); }
 
-    // Abandonment can clear a provisional name without a verifier. A settled
-    // name in the same closure still needs proof, regardless of traversal order.
+    // Check every owner in the closure. Only the planner sees projected settlements;
+    // actual permission always uses the current names.
     CheckpointAccess named_access(std::span<const Handle> handles, bool can_prove,
-                                  std::vector<CheckpointVictim>* names = nullptr) const {
+                                  std::vector<CheckpointVictim>* names = nullptr,
+                                  const std::optional<Settlement>& projection = {}) const {
         auto access = CheckpointAccess::Granted;
         for (auto h : handles) {
             const auto refs = references_.find(h);
             if (refs == references_.end()) continue;
             for (auto id : refs->second.owners) {
                 const auto& owner = *find_owner(id);
-                if (!owner.gate) continue;
+                if (!owner.gate || (projection && projection->clears(owner))) continue;
                 if (owner.awaiting_store) access = CheckpointAccess::Pending;
                 else if (!can_prove) return CheckpointAccess::Protected;
                 else if (names) names->push_back({owner.gate->digest, owner.tag});
@@ -2327,6 +2354,11 @@ private:
         std::string tag;
         bool awaiting_store = false;
         std::vector<Point> points;
+
+        bool can_promote() const { return publication_order > gate->order; }
+        bool supersedes(const Owner& other) const {
+            return gate == other.gate && publication_order > other.publication_order;
+        }
 
         bool visible(const auto& advice) const {
             return reuse_scope == advice.reuse_scope && shared_scope == advice.shared_reuse_scope;
