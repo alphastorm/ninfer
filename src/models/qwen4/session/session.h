@@ -165,7 +165,13 @@ public:
         return sampled_.empty() ? counts_.at(row) > 0 : sampled_.at(row);
     }
 
-    [[nodiscard]] bool constraint_failed(std::size_t row) const { return failed_.at(row); }
+    [[nodiscard]] bool constraint_failed(std::size_t row) const {
+        return failures_.at(row) == RequestErrorKind::ConstraintDeadEnd;
+    }
+
+    [[nodiscard]] bool numerical_failed(std::size_t row) const {
+        return failures_.at(row) == RequestErrorKind::NumericalFailure;
+    }
 
     [[nodiscard]] const ExecutionSample& execution_sample() const noexcept { return execution_; }
 private:
@@ -176,7 +182,8 @@ private:
     std::vector<std::int32_t> counts_;
     std::uint32_t stride_ = 1;
     bool decode_          = false;
-    std::vector<std::uint8_t> failed_, sampled_;
+    std::vector<std::optional<RequestErrorKind>> failures_;
+    std::vector<std::uint8_t> sampled_;
     ExecutionSample execution_;
     friend class detail::SessionImpl;
     friend class Session;

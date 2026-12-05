@@ -64,7 +64,7 @@ void Vocabulary::propose_greedy(const Tensor& logits, const Tensor& valid, Tenso
     auto scope          = workspace.scope();
     const auto combined = collect(logits, nullptr, valid, {}, greedy_candidates,
                                   ops::CandidateFormat::KeysWithLse);
-    ops::sample_vocabulary_candidates(combined, nullptr, {}, 0, ids, confidences, valid, cuda);
+    ops::propose_vocabulary_candidates(combined, ids, confidences, valid, cuda);
 }
 
 void Vocabulary::accept(const Tensor& logits, const ops::SamplingConfig* configs,

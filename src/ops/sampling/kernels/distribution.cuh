@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ninfer/ops/sampling.h"
-#include "ops/common/cuda/reduce.cuh"
+#include "ops/common/cuda/checked_score.cuh"
 #include "ops/common/numeric/math.h"
 #include "ops/reduction/online_softmax.cuh"
 #include "ops/sampling/kernels/random.cuh"
@@ -73,8 +73,12 @@ inline SparseProposalView sparse_proposal(const Tensor& ids, const Tensor& q) {
 
 template <class S>
 __device__ __forceinline__ unsigned int sampling_bf16_tile_sort_key(__nv_bfloat16 v,
-                                                                    int tile_index) {
+                                                                    int tile_index, bool included) {
     unsigned int bits = __bfloat16_as_ushort(v);
+    if ((bits & 0x7f80u) == 0x7f80u)
+        return (0xffffu << S::kSamplingTileIndexBits) |
+               (S::kSamplingTileIndexMask - static_cast<unsigned int>(tile_index));
+    if (!included) return 0u;
     if ((bits & 0x7fffu) == 0u) { bits = 0u; }
     const unsigned int ordered = (bits & 0x8000u) ? ((~bits) & 0xffffu) : (bits ^ 0x8000u);
     return (ordered << S::kSamplingTileIndexBits) |
@@ -86,9 +90,10 @@ __device__ __forceinline__ unsigned long long sampling_expand_bf16_tile_sort_key
                                                                                  int tile_start) {
     if (key == 0u) { return 0ull; }
     const unsigned int ordered = key >> S::kSamplingTileIndexBits;
-    const unsigned int bits    = (ordered & 0x8000u) ? (ordered ^ 0x8000u) : ((~ordered) & 0xffffu);
     const int token            = tile_start + static_cast<int>(S::kSamplingTileIndexMask) -
                       static_cast<int>(key & S::kSamplingTileIndexMask);
+    if (ordered == 0xffffu) return numerical_failure_key(token);
+    const unsigned int bits = (ordered & 0x8000u) ? (ordered ^ 0x8000u) : ((~ordered) & 0xffffu);
     return score_id_order_key(__uint_as_float(bits << 16), token);
 }
 

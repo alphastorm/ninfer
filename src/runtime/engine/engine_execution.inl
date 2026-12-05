@@ -2,6 +2,12 @@
 
 namespace ninfer::runtime {
 
+template <class Batch>
+[[nodiscard]] bool pending_numerical_failure(const Batch& batch, std::size_t row) {
+    if constexpr (requires { batch.numerical_failed(row); }) return batch.numerical_failed(row);
+    return false;
+}
+
 template <class Instance>
 void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight flight) {
     if (retiring_) throw std::logic_error("another model commit is still retiring");
@@ -50,8 +56,6 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
             preview[row].cancelled =
                 flight.cancelled[row] ||
                 (!decode_round && request->cancelled.load(std::memory_order_acquire));
-            preview[row].failed =
-                sampled[row] && !preview[row].cancelled && pending.constraint_failed(row);
             const std::int32_t raw_count =
                 pending.row_counts().empty() ? 1 : pending.row_counts()[row];
             if (raw_count < 0 || raw_count > static_cast<std::int32_t>(pending.row_stride()) ||
@@ -62,7 +66,16 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
             const auto row_tokens       = pending.tokens().subspan(row * pending.row_stride(),
                                                                    static_cast<std::size_t>(count));
             preview[row].generated_size = request->generated.size();
-            if (preview[row].failed) {
+            const bool numerical =
+                sampled[row] && !preview[row].cancelled && pending_numerical_failure(pending, row);
+            if (numerical ||
+                (sampled[row] && !preview[row].cancelled && pending.constraint_failed(row))) {
+                request->terminal_error = std::make_exception_ptr(
+                    numerical ? RequestError(RequestErrorKind::NumericalFailure,
+                                             "model produced non-finite logits or an invalid token")
+                              : RequestError(RequestErrorKind::ConstraintDeadEnd,
+                                             "grammar has no valid next token"));
+                preview[row].failed = true;
                 decisions[row] = CommitDecision{.terminal = true, .failed = true};
                 continue;
             }
@@ -86,7 +99,7 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
                 request->terminal_error = std::make_exception_ptr(
                     RequestError(RequestErrorKind::ConstraintDeadEnd, error.what()));
                 // The sampled row was valid on the device. Release it without adoption, as
-                // for cancellation; failed is a device mask result, not a frontend decision.
+                // for cancellation; failed requires a model-reported row failure.
                 preview[row].failed = true;
                 decisions[row] = CommitDecision{.terminal = true, .cancelled = true};
                 continue;
@@ -211,9 +224,6 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
         if (!decode_round && flight.progressed[row] && !preview[row].cancelled && !preview[row].failed)
             publish_prompt_progress(request);
         if (preview[row].failed) {
-            if (!request->terminal_error)
-                request->terminal_error = std::make_exception_ptr(RequestError(
-                    RequestErrorKind::ConstraintDeadEnd, "grammar has no valid next token"));
             request->consumed_by_commit = true;
             request->model_state        = EngineRequestState::ModelFinished;
             continue;
@@ -312,7 +322,8 @@ void EngineCore<Instance>::resolve_prefill_progress(
         request->computed_prompt_tokens += step.processed_prompt_tokens;
         flight.progressed[row] = step.processed_prompt_tokens != 0;
         const bool cancelled   = request->cancelled.load(std::memory_order_acquire);
-        if (!cancelled) {
+        const bool numerical = progress.pending && pending_numerical_failure(*progress.pending, row);
+        if (!cancelled && !numerical) {
             resources_.observe_committed(*request->base_plan, request->id, computed_begin,
                                          computed_end,
                                          instance_.session->capture_frontiers(

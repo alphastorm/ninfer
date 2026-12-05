@@ -52,7 +52,7 @@ SelectorWorkspace allocate_selector_workspace(Allocator& allocator, SelectorPlan
 void execute_candidate_path(CandidateSelectorInput input, const Tensor& candidate_ids,
                             const Tensor& unary_scores, const Tensor& keys,
                             const Tensor& projected_hidden, const Tensor& anchors,
-                            Codebooks codebooks, const Tensor& base_positions,
+                            Codebooks codebooks, int token_domain, const Tensor& base_positions,
                             const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
                             const Tensor& confidence, const Tensor& live_rows,
                             std::span<const common::operand::Range> operands,

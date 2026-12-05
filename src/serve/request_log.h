@@ -67,7 +67,7 @@ std::string format_request_done_json(const std::string& server_instance_id,
                                      const GenerationOutcome& outcome);
 std::string format_request_error_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp_unix_ms,
-                                      const RequestLogContext& context, const std::string& message);
+                                      const RequestLogContext& context, const RequestFailure& failure);
 std::string format_throughput_json(const std::string& server_instance_id,
                                    std::uint64_t timestamp_unix_ms, const ThroughputReport& report);
 
@@ -102,7 +102,7 @@ public:
                                   const ninfer::GenerationSchedulingObservation& observation);
     void write_request_rejected(const RequestRejectionLogContext& context);
     void write_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
-    void write_request_error(const RequestLogContext& context, const std::string& message);
+    void write_request_error(const RequestLogContext& context, const RequestFailure& failure);
     void write_throughput(const ThroughputReport& report);
 
 private:

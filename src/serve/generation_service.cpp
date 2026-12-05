@@ -81,6 +81,12 @@ ApiError request_error_to_api_error(const ninfer::RequestError& exception,
         error.code   = "invalid_tool_output";
         error.param.clear();
         break;
+    case ninfer::RequestErrorKind::NumericalFailure:
+        error.status = 500;
+        error.type   = "server_error";
+        error.code   = "numerical_failure";
+        error.param.clear();
+        break;
     case ninfer::RequestErrorKind::InvalidToolConstraint:
         error.status = 400;
         error.code   = "invalid_tool_constraint";

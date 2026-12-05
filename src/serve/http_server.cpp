@@ -314,7 +314,7 @@ void HttpServer::record_request_failure(const RequestLogContext& context,
                                         const RequestFailure& failure) {
     observations_.failed(context.id,
                          failure.classification == RequestFailureClass::ClientDisconnected);
-    request_jsonl_.write_request_error(context, failure.machine_message);
+    request_jsonl_.write_request_error(context, failure);
     operational_log_.request_failure(context, failure);
 }
 

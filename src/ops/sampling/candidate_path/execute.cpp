@@ -29,7 +29,7 @@ SelectorPlan select_candidate_path(CandidateSelectorInput input, int steps, int 
 void execute_candidate_path(CandidateSelectorInput input, const Tensor& candidate_ids,
                             const Tensor& unary_scores, const Tensor& keys,
                             const Tensor& projected_hidden, const Tensor& anchors,
-                            Codebooks codebooks, const Tensor& base_positions,
+                            Codebooks codebooks, int token_domain, const Tensor& base_positions,
                             const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
                             const Tensor& confidence, const Tensor& live_rows,
                             std::span<const common::operand::Range> operands,
@@ -44,7 +44,7 @@ void execute_candidate_path(CandidateSelectorInput input, const Tensor& candidat
         for (const auto operand : operands) common::operand::disjoint(range, operand, kWorkspace);
     }
     launch_candidate_path(plan, input, candidate_ids, unary_scores, keys, projected_hidden, anchors,
-                          codebooks, base_positions, configs, drafts, proposal_q, confidence,
-                          live_rows, scratch, stream);
+                          codebooks, token_domain, base_positions, configs, drafts, proposal_q,
+                          confidence, live_rows, scratch, stream);
 }
 } // namespace ninfer::ops::candidate_path_detail

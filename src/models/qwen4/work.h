@@ -111,6 +111,9 @@ struct RowResult {
     std::uint32_t dead_positions = 0;
     std::vector<float> draft_confidences;
     std::optional<float> target_top1_probability;
+
+    [[nodiscard]] std::optional<RequestErrorKind> generation_failure(
+        std::uint32_t public_tokens) const;
 };
 
 struct ComputeResult {

@@ -25,8 +25,9 @@ candidate_selector_path_workspace_capacity_bytes(CandidateSelectorInput input,
  * predecessor_codebook and successor_codebook BF16 [256,V], base_positions I32 [B], and a
  * device-resident SamplingConfig[B]. Candidate rank is the fastest axis. The 16 candidate ids in
  * each row are distinct, and all candidate and anchor token ids lie in [0,token_domain), with
- * 0<token_domain<=V. Both codebooks have the same physical V. Input scores and computed edges
- * are finite. The caller/producer guarantees the Device ID value contract.
+ * 0<token_domain<=V. Both codebooks have the same physical V. An invalid Device ID or a
+ * nonfinite score or computed edge writes scratch draft ID 0 and zero proposal mass
+ * instead of using the invalid value as an index.
  *
  * Starting with predecessor=anchors[b], each position i in [0,K) computes:
  *
@@ -83,7 +84,8 @@ void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
 // Both forms can also write contiguous Device FP32 confidence [K,B], disjoint from all
 // operands and scratch. For each step, before drawing, it is the maximum softmax probability
 // of the finite reranked edges conditioned on the realized prefix. The scale is the configured
-// positive temperature or unit temperature for greedy rows. Inactive rows write zero.
+// positive temperature or unit temperature for greedy rows. A failed step writes -1;
+// inactive rows write zero.
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
                              const Tensor& projected_hidden, const Tensor& anchors,
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,

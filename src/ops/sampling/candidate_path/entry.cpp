@@ -122,8 +122,9 @@ void execute(CandidateSelectorInput input, const Tensor& ids, const Tensor& unar
     const std::span<const operand::Range> operands(ranges.begin(), next);
     operand::disjoint(operands, kOp);
     candidate_path_detail::execute_candidate_path(
-        input, ids, unary, keys, hidden, anchors, {pred.type, pred.planes, succ.planes}, positions,
-        configs, drafts, q, confidence, live_rows, operands, workspace, execution.stream());
+        input, ids, unary, keys, hidden, anchors, {pred.type, pred.planes, succ.planes},
+        token_domain, positions, configs, drafts, q, confidence, live_rows, operands, workspace,
+        execution.stream());
 }
 } // namespace
 

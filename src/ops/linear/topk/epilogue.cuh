@@ -1,5 +1,5 @@
 #pragma once
-#include "ops/common/cuda/reduce.cuh"
+#include "ops/common/cuda/checked_score.cuh"
 #include <cub/warp/warp_merge_sort.cuh>
 
 namespace ninfer::ops::detail {
@@ -10,7 +10,7 @@ struct TopKHeadOutput {
 
     __device__ std::uint64_t key(float score, int row, int rows) const {
         if (row >= rows || begin + row >= domain) return 0;
-        return common::score_id_order_key(score, map ? map[row] : begin + row);
+        return common::checked_score_id_order_key(score, map ? map[row] : begin + row);
     }
 
     __device__ void publish(int group, int token, int rank, std::uint64_t value) const {

@@ -1,6 +1,6 @@
 #pragma once
 #include "ops/common/quant/fp8.cuh"
-#include "ops/common/cuda/reduce.cuh"
+#include "ops/common/cuda/checked_score.cuh"
 #include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/memory.cuh"
@@ -242,7 +242,7 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_l
             const int local_row = reducer_lane * 2 + item;
             const int row       = row_begin + local_row;
             if (row < valid_rows) {
-                keys[item] = common::score_id_order_key(
+                keys[item] = common::checked_score_id_order_key(
                     reusable.reduction.scores[column][local_row], first_row + row);
             }
         }

@@ -1,5 +1,5 @@
 #pragma once
-#include "ops/common/cuda/reduce.cuh"
+#include "ops/common/cuda/checked_score.cuh"
 #include "core/weight.h"
 #include "ops/linear/topk/dispatch.h"
 
@@ -25,7 +25,7 @@ struct Q4TopKOutput {
         const std::int64_t offset =
             (static_cast<std::int64_t>(token) * producer_groups + group) * kLinearTopK + rank;
         partial_keys[offset] = row < valid_rows
-                                   ? common::score_id_order_key(
+                                   ? common::checked_score_id_order_key(
                                          value, row_to_global_ids ? row_to_global_ids[row] : row)
                                    : 0;
     }

@@ -96,11 +96,14 @@ struct DeviceArgs {
     std::int32_t* drafts;
     float* q;
     float* confidence;
-    int steps;
-    int batch;
+    int steps, batch, token_domain;
     const unsigned long long* keys;
     std::int32_t* merged_ids;
     const std::int32_t* live_rows;
+
+    __device__ bool valid_token(int id) const {
+        return static_cast<unsigned>(id) < static_cast<unsigned>(token_domain);
+    }
 };
 
 template <class Codebook>
@@ -155,11 +158,22 @@ __device__ void merge_current(const DeviceArgs<Codebook>& a, std::int64_t column
     }
 }
 
+__device__ void zero_failed_draw(float* q, float* confidence) {
+    const int lane = threadIdx.x & 31;
+    if (lane < kCandidates) q[lane] = 0.0f;
+    if (lane == 0 && confidence) *confidence = -1.0f;
+}
+
 // The probabilities written here are the same FP32 values consumed by the draw.
 __device__ int draw_rank(float edge, float temperature, unsigned long long seed, int position,
                          float* q, float* confidence) {
     const int lane      = threadIdx.x & 31;
     const float maximum = warp_max(edge);
+    // Only padded entries may be -inf. A real nonfinite edge is marked as NaN.
+    if (__any_sync(kFullWarpMask, isnan(edge)) || !isfinite(maximum)) {
+        zero_failed_draw(q, confidence);
+        return -1;
+    }
     if (temperature <= 0.0F) {
         if (confidence) {
             const float weight = isfinite(edge) ? __expf(edge - maximum) : 0.0f;
@@ -201,12 +215,15 @@ __device__ void score_row(const DeviceArgs<Codebook>& a, std::int64_t column,
     for (int c = warp; c < kCandidates; c += Warps) {
         int token = lane == 0 ? ids[c] : 0;
         token     = __shfl_sync(kFullWarpMask, token, 0);
-        a.codebook.template stage_successor<Gathered>(shared.successors, c, lane, token);
+        const int safe = a.valid_token(token) || (Gathered && token == INT_MAX) ? token : 0;
+        a.codebook.template stage_successor<Gathered>(shared.successors, c, lane, safe);
     }
     cp_commit();
     if constexpr (WaitForPredecessor) __syncthreads();
+    const int predecessor = shared.predecessor;
+    const bool valid_predecessor = a.valid_token(predecessor);
     for (int r = tid; r < kRank; r += Warps * 32)
-        shared.product[r] = a.codebook.load_predecessor(shared.predecessor, r) *
+        shared.product[r] = a.codebook.load_predecessor(valid_predecessor ? predecessor : 0, r) *
                             __bfloat162float(a.hidden[std::int64_t(column) * kRank + r]);
     cp_wait<0>();
     __syncthreads();
@@ -217,7 +234,13 @@ __device__ void score_row(const DeviceArgs<Codebook>& a, std::int64_t column,
         for (int r = lane; r < kRank; r += 32)
             sum = fmaf(shared.product[r], Codebook::load_successor(shared.successors, c, r), sum);
         sum = warp_reduce_sum(sum);
-        if (lane == 0) shared.edge[c] = unary[c] + sum;
+        if (lane == 0) {
+            const float edge = unary[c] + sum;
+            shared.edge[c] =
+                Gathered && ids[c] == INT_MAX ? -CUDART_INF_F
+                : valid_predecessor && a.valid_token(ids[c]) && isfinite(edge) ? edge
+                                                                              : CUDART_NAN_F;
+        }
     }
     __syncthreads();
 }
@@ -245,7 +268,7 @@ __device__ void walk_path(const DeviceArgs<Codebook>& a, SelectorShared<Codebook
                                            shared.base_position + step, a.q + column * kCandidates,
                                            a.confidence ? a.confidence + column : nullptr);
             if (lane == 0) {
-                shared.predecessor = ids[selected];
+                shared.predecessor = selected < 0 ? 0 : ids[selected];
                 a.drafts[column]   = shared.predecessor;
             }
         }
@@ -323,20 +346,27 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(
     const float temperature = a.configs[batch].temperature;
     const int position      = a.positions[batch];
     int predecessor_rank    = 0;
+    bool failed             = false;
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
         const auto column = std::int64_t(batch) * a.steps + step;
+        auto* q = a.q + column * kCandidates;
+        auto* confidence = a.confidence ? a.confidence + column : nullptr;
+        if (failed) {
+            zero_failed_draw(q, confidence);
+            if (lane == 0) a.drafts[column] = 0;
+            continue;
+        }
         const float edge =
             lane < kCandidates
                 ? edges[(static_cast<std::int64_t>(column) * kCandidates + predecessor_rank) *
                             kCandidates +
                         lane]
                 : -CUDART_INF_F;
-        int selected =
-            draw_rank(edge, temperature, seed, position + step, a.q + column * kCandidates,
-                      a.confidence ? a.confidence + column : nullptr);
+        const int selected = draw_rank(edge, temperature, seed, position + step, q, confidence);
+        failed = selected < 0;
         predecessor_rank = selected;
-        if (lane == 0) a.drafts[column] = a.ids[column * kCandidates + selected];
+        if (lane == 0) a.drafts[column] = failed ? 0 : a.ids[column * kCandidates + selected];
     }
 }
 
@@ -345,7 +375,8 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(
 void launch_candidate_path(SelectorPlan plan, CandidateSelectorInput input,
                            const Tensor& candidate_ids, const Tensor& unary_scores,
                            const Tensor& keys, const Tensor& projected_hidden,
-                           const Tensor& anchors, Codebooks codebooks, const Tensor& base_positions,
+                           const Tensor& anchors, Codebooks codebooks, int token_domain,
+                           const Tensor& base_positions,
                            const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
                            const Tensor& confidence, const Tensor& live_rows,
                            const SelectorWorkspace& workspace, cudaStream_t stream) {
@@ -362,6 +393,7 @@ void launch_candidate_path(SelectorPlan plan, CandidateSelectorInput input,
                                         static_cast<float*>(confidence.data),
                                         candidate_ids.ne[1],
                                         candidate_ids.ne[2],
+                                        token_domain,
                                         static_cast<const unsigned long long*>(keys.data),
                                         input == CandidateSelectorInput::GatheredKeys
                                             ? static_cast<int*>(candidate_ids.data)

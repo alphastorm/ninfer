@@ -37,7 +37,7 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
             best = warp_max_key_16(key);
         }
         if (rank == 0) {
-            if (best) {
+            if (best && !is_numerical_failure_key(best)) {
                 s.size             = 1;
                 s.scores[0]        = score_from_order_key(best);
                 s.ids[0]           = id_from_order_key(best);
@@ -46,6 +46,14 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
                 s.size = 0;
             }
         }
+        __syncwarp();
+        return;
+    }
+
+    const auto shard_best =
+        rank < ranks ? first[std::int64_t(rank) * batch * tokens * width] : 0ULL;
+    if (__any_sync(kFullWarpMask, is_numerical_failure_key(shard_best))) {
+        if (rank == 0) s.size = 0;
         __syncwarp();
         return;
     }
@@ -103,15 +111,11 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
     __syncwarp();
     if (!count) return;
 
-    const float inv_temp = 1.0f / cfg.temperature;
-    const float max_s    = ranks <= 2 ? __shfl_sync(0xffffffffU,
-                                                    rank == 0 ? score_from_order_key(lane_key) : 0.0f,
-                                                    0)
-                                      : s.scores[0];
-    const float m        = max_s * inv_temp;
+    const float max_s =
+        ranks <= 2 ? __shfl_sync(kFullWarpMask, score_from_order_key(lane_key), 0) : s.scores[0];
     if (rank < count) {
         const float score = ranks <= 2 ? score_from_order_key(lane_key) : s.scores[rank];
-        s.probabilities[rank] = __expf(score * inv_temp - m);
+        s.probabilities[rank] = __expf(scaled_score_difference(score, max_s, cfg.temperature));
     }
     __syncwarp();
     if (rank == 0) sampling_finalize_support_weights(cfg, s.probabilities, &s.size, count);
@@ -121,7 +125,7 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
 template <bool RelativeLse>
 __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch, int ranks,
                               const SamplingConfig* configs, const int* positions, int purpose,
-                              int* output, const int* live, float* probabilities) {
+                              int* output, const int* live, float* probabilities, bool proposal) {
     const int row  = blockIdx.x;
     const int lane = threadIdx.x;
     if (live && !live[row]) {
@@ -139,11 +143,12 @@ __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch
             if (lane == 0) {
                 const auto* record = keys + std::int64_t(row) * width;
                 const auto best    = record[0];
-                output[row]        = best ? id_from_order_key(best) : -1;
+                const bool valid   = best && !is_numerical_failure_key(best);
+                output[row]        = valid ? id_from_order_key(best) : (proposal ? 0 : -1);
                 if constexpr (RelativeLse) {
                     probabilities[row] =
-                        best ? 1.0f / __expf(__uint_as_float(static_cast<unsigned int>(record[cap])))
-                             : 0.0f;
+                        valid ? 1.0f / __expf(__uint_as_float(static_cast<unsigned int>(record[cap])))
+                              : (proposal ? -1.0f : 0.0f);
                 }
             }
             return;
@@ -152,17 +157,18 @@ __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch
             lane < ranks ? keys + (std::int64_t(lane) * batch + row) * width : nullptr;
         const auto rank_key = record ? record[0] : 0ULL;
         const auto best     = warp_max_key_16(rank_key);
+        const bool valid    = best && !is_numerical_failure_key(best);
         if constexpr (RelativeLse) {
             float mass = 0.0f;
-            if (best && rank_key) {
+            if (valid && rank_key) {
                 const float offset = scaled_score_difference(score_from_order_key(rank_key),
                                                              score_from_order_key(best), 1.0f);
                 mass = __expf(offset + __uint_as_float(static_cast<unsigned int>(record[cap])));
             }
             mass = warp_reduce_sum(mass);
-            if (lane == 0) probabilities[row] = best ? 1.0f / mass : 0.0f;
+            if (lane == 0) probabilities[row] = valid ? 1.0f / mass : (proposal ? -1.0f : 0.0f);
         }
-        if (lane == 0) output[row] = best ? id_from_order_key(best) : -1;
+        if (lane == 0) output[row] = valid ? id_from_order_key(best) : (proposal ? 0 : -1);
         return;
     }
 
@@ -205,31 +211,34 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
     const auto cfg = configs[row];
     __shared__ Support support[16];
     __shared__ int terminals[16];
+    constexpr int kFailedColumn = -2; // -1 marks a successfully accepted draft.
     auto& s = support[col];
     if (col <= extent) {
         distribution(keys, cap, drafts_count + 1, batch, ranks, row, col, cfg, s);
         if (lane == 0) {
-            if (!s.size) asm volatile("trap;");
-            int terminal    = -1;
-            const int draft = col < extent ? drafts[row][col] : -1;
-            if (!(cfg.temperature > 0.0f)) {
-                if (col == extent || draft != s.ids[0]) terminal = s.ids[0];
-            } else if (col < extent) {
-                float probability = 0;
-                for (int j = 0; j < s.size; ++j)
-                    if (s.ids[j] == draft) probability = s.probabilities[j];
-                const float u = sampling_uniform(cfg.seed, old_length + col + 1,
-                                                 kSamplePurposeSpeculativeAccept, 0);
-                if (!(u < probability))
+            int terminal = kFailedColumn;
+            if (s.size) {
+                terminal       = -1;
+                const int draft = col < extent ? drafts[row][col] : -1;
+                if (!(cfg.temperature > 0.0f)) {
+                    if (col == extent || draft != s.ids[0]) terminal = s.ids[0];
+                } else if (col < extent) {
+                    float probability = 0;
+                    for (int j = 0; j < s.size; ++j)
+                        if (s.ids[j] == draft) probability = s.probabilities[j];
+                    const float u = sampling_uniform(cfg.seed, old_length + col + 1,
+                                                     kSamplePurposeSpeculativeAccept, 0);
+                    if (!(u < probability))
+                        terminal = sampling_pick_from_support(
+                            s.ids, s.probabilities, s.size, draft,
+                            sampling_uniform(cfg.seed, old_length + col + 1,
+                                             kSamplePurposeSpeculativeCorrection, 0));
+                } else {
                     terminal = sampling_pick_from_support(
-                        s.ids, s.probabilities, s.size, draft,
+                        s.ids, s.probabilities, s.size, -1,
                         sampling_uniform(cfg.seed, old_length + col + 1,
-                                         kSamplePurposeSpeculativeCorrection, 0));
-            } else {
-                terminal =
-                    sampling_pick_from_support(s.ids, s.probabilities, s.size, -1,
-                                               sampling_uniform(cfg.seed, old_length + col + 1,
-                                                                kSamplePurposeSpeculativeBonus, 0));
+                                         kSamplePurposeSpeculativeBonus, 0));
+                }
             }
             terminals[col] = terminal;
         }
@@ -237,9 +246,20 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
     __syncthreads();
     if (threadIdx.x == 0) {
         int accepted = 0;
-        while (accepted < extent && terminals[accepted] < 0) ++accepted;
+        int terminal = -1;
+        for (int c = 0; c <= extent; ++c) {
+            if (terminals[c] == kFailedColumn) {
+                accepted = 0;
+                terminal = -1;
+                break;
+            }
+            if (terminal < 0) {
+                accepted = c;
+                terminal = terminals[c];
+            }
+        }
         speculative_store_accept_result(drafts[row], drafts_count, row, accepted,
-                                        terminals[accepted],
+                                        terminal,
                                         licensed + std::int64_t(row) * (drafts_count + 1), counts);
     }
 }
@@ -276,52 +296,54 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
     if (col <= extent) {
         auto& s = supports[col];
         distribution(keys, cap, d + 1, batch, ranks, row, col, cfg, s);
-        if (!s.size) asm volatile("trap;");
-        const int draft = col < extent ? drafts[row][col] : -1;
-        bool reject     = false;
-        int selected    = s.ids[0];
-        if (!(cfg.temperature > 0.0f)) {
-            reject = col < extent && draft != selected;
-        } else {
-            const int token = lane < s.size ? s.ids[lane] : INT_MAX;
-            float weight    = lane < s.size ? s.probabilities[lane] : 0.0F;
-            if (col < extent) {
-                const float own_q = lane < 16 ? proposal.q.at(row, col)[lane] : 0.0F;
-                const int own_id  = own_q > 0 ? proposal.ids.at(row, col)[lane] : INT_MAX;
-                const float pd    = warp_sum(token == draft ? weight : 0.0F);
-                const float qd    = warp_sum(own_id == draft ? own_q : 0.0F);
-                const float u     = sampling_uniform(cfg.seed, position + col + 1,
-                                                     kSamplePurposeSpeculativeAccept, 0);
-                reject            = !(pd >= qd || u * qd < pd);
-                if (reject) {
-                    float qt = 0;
+        bool reject = false;
+        int selected = -1;
+        if (s.size) {
+            const int draft = col < extent ? drafts[row][col] : -1;
+            selected        = s.ids[0];
+            if (!(cfg.temperature > 0.0f)) {
+                reject = col < extent && draft != selected;
+            } else {
+                const int token = lane < s.size ? s.ids[lane] : INT_MAX;
+                float weight    = lane < s.size ? s.probabilities[lane] : 0.0F;
+                if (col < extent) {
+                    const float own_q = lane < 16 ? proposal.q.at(row, col)[lane] : 0.0F;
+                    const int own_id  = own_q > 0 ? proposal.ids.at(row, col)[lane] : INT_MAX;
+                    const float pd    = warp_sum(token == draft ? weight : 0.0F);
+                    const float qd    = warp_sum(own_id == draft ? own_q : 0.0F);
+                    const float u     = sampling_uniform(cfg.seed, position + col + 1,
+                                                         kSamplePurposeSpeculativeAccept, 0);
+                    reject            = !(pd >= qd || u * qd < pd);
+                    if (reject) {
+                        float qt = 0;
 #pragma unroll
-                    for (int c = 0; c < 16; ++c) {
-                        const int id            = __shfl_sync(0xffffffffU, own_id, c);
-                        const float probability = __shfl_sync(0xffffffffU, own_q, c);
-                        if (token == id) qt = probability;
+                        for (int c = 0; c < 16; ++c) {
+                            const int id            = __shfl_sync(0xffffffffU, own_id, c);
+                            const float probability = __shfl_sync(0xffffffffU, own_q, c);
+                            if (token == id) qt = probability;
+                        }
+                        weight = fmaxf(weight - qt, 0.0F);
                     }
-                    weight = fmaxf(weight - qt, 0.0F);
                 }
-            }
-            if (reject || col == extent) {
-                float cdf  = cumulative_weight(weight);
-                float mass = __shfl_sync(0xffffffffU, cdf, 31);
-                // Rounded p/q can differ by an ulp at every entry. A zero residual
-                // then has no normalizable correction; use the target law.
-                if (!(mass > 0)) {
-                    weight = lane < s.size ? s.probabilities[lane] : 0.0F;
-                    cdf    = cumulative_weight(weight);
-                    mass   = __shfl_sync(0xffffffffU, cdf, 31);
+                if (reject || col == extent) {
+                    float cdf  = cumulative_weight(weight);
+                    float mass = __shfl_sync(0xffffffffU, cdf, 31);
+                    // Rounded p/q can differ by an ulp at every entry. A zero residual
+                    // then has no normalizable correction; use the target law.
+                    if (!(mass > 0)) {
+                        weight = lane < s.size ? s.probabilities[lane] : 0.0F;
+                        cdf    = cumulative_weight(weight);
+                        mass   = __shfl_sync(0xffffffffU, cdf, 31);
+                    }
+                    const int purpose = reject ? kSamplePurposeSpeculativeCorrection
+                                               : kSamplePurposeSpeculativeBonus;
+                    const float goal =
+                        sampling_uniform(cfg.seed, position + col + 1, purpose, 0) * mass;
+                    const unsigned positive = __ballot_sync(0xffffffffU, weight > 0);
+                    const unsigned hits = __ballot_sync(0xffffffffU, weight > 0 && goal < cdf);
+                    const int pick = hits ? __ffs(hits) - 1 : 31 - __clz(positive);
+                    selected = __shfl_sync(0xffffffffU, token, pick);
                 }
-                const int purpose =
-                    reject ? kSamplePurposeSpeculativeCorrection : kSamplePurposeSpeculativeBonus;
-                const float goal =
-                    sampling_uniform(cfg.seed, position + col + 1, purpose, 0) * mass;
-                const unsigned positive = __ballot_sync(0xffffffffU, weight > 0);
-                const unsigned hits     = __ballot_sync(0xffffffffU, weight > 0 && goal < cdf);
-                const int pick          = hits ? __ffs(hits) - 1 : 31 - __clz(positive);
-                selected                = __shfl_sync(0xffffffffU, token, pick);
             }
         }
         if (lane == 0) {
@@ -331,6 +353,10 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
     }
     __syncthreads();
     if (col == 0) {
+        if (__any_sync(kFullWarpMask, lane <= extent && terminal[lane] < 0)) {
+            speculative_sparse_warp_store(drafts, d, row, 0, -1, licensed, counts);
+            return;
+        }
         const unsigned failures = __ballot_sync(0xffffffffU, lane < extent && rejected[lane]);
         const int accepted      = failures ? __ffs(failures) - 1 : extent;
         speculative_sparse_warp_store(drafts, d, row, accepted, terminal[accepted], licensed,
@@ -362,7 +388,7 @@ template <bool RelativeLse>
 void sample_candidates(const Tensor& candidates, const SamplingConfig* configs,
                        const Tensor& logical_positions, int purpose, Tensor& output,
                        Tensor* probabilities, const Tensor& live_rows,
-                       CudaExecutionView execution) {
+                       CudaExecutionView execution, bool proposal = false) {
     constexpr const char* op = "sample_vocabulary_candidates";
     check_keys(candidates, configs, op, execution.device(), RelativeLse,
                /*allow_null_configs=*/true);
@@ -390,7 +416,7 @@ void sample_candidates(const Tensor& candidates, const SamplingConfig* configs,
         static_cast<const unsigned long long*>(candidates.data), candidates.ne[0] - RelativeLse,
         batch, candidates.ne[3], configs, static_cast<const int*>(logical_positions.data), purpose,
         static_cast<int*>(output.data), static_cast<const int*>(live_rows.data),
-        RelativeLse ? static_cast<float*>(probabilities->data) : nullptr);
+        RelativeLse ? static_cast<float*>(probabilities->data) : nullptr, proposal);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -406,6 +432,12 @@ void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig
     else
         sample_candidates<false>(candidates, configs, logical_positions, purpose, output, nullptr,
                                  live_rows, execution);
+}
+
+void propose_vocabulary_candidates(const Tensor& candidates, Tensor& drafts, Tensor& confidence,
+                                    const Tensor& live_rows, CudaExecutionView execution) {
+    sample_candidates<true>(candidates, nullptr, {}, 0, drafts, &confidence, live_rows, execution,
+                            /*proposal=*/true);
 }
 
 void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* configs,

@@ -48,9 +48,10 @@ __device__ __forceinline__ void write_mass(float sum, unsigned long long* output
 }
 
 __device__ __forceinline__ SoftmaxMass read_mass(const unsigned long long* record, int cap) {
-    return record[0] ? SoftmaxMass{score_from_order_key(record[0]),
-                                   __uint_as_float(static_cast<unsigned int>(record[cap]))}
-                     : SoftmaxMass{};
+    return record[0] && !is_numerical_failure_key(record[0])
+               ? SoftmaxMass{score_from_order_key(record[0]),
+                             __uint_as_float(static_cast<unsigned int>(record[cap]))}
+               : SoftmaxMass{};
 }
 
 __device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* src, int available, bool aligned16,
@@ -164,12 +165,11 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                         load_mask8(mask_row, origin + chunk_base, avail);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        if (mask_bits & (1U << j)) {
-                            best = max(best,
-                                       sampling_bf16_tile_sort_key<Compact>(vals[j], chunk_base + j));
-                            if constexpr (RelativeLse)
-                                mass.add(__bfloat162float(vals[j]), temperature);
-                        }
+                        const bool included = (mask_bits & (1U << j)) != 0;
+                        best = max(best, sampling_bf16_tile_sort_key<Compact>(
+                                             vals[j], chunk_base + j, included));
+                        if constexpr (RelativeLse)
+                            if (included) mass.add(__bfloat162float(vals[j]), temperature);
                     }
                 }
             }
@@ -198,7 +198,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     for (int j = 0; j < 8; ++j) {
                         const bool ok  = (mask_bits & (1U << j)) != 0;
                         keys[v * 8 + j] =
-                            ok ? sampling_bf16_tile_sort_key<Compact>(vals[j], chunk_base + j) : 0U;
+                            sampling_bf16_tile_sort_key<Compact>(vals[j], chunk_base + j, ok);
                         if constexpr (RelativeLse)
                             if (ok) mass.add(__bfloat162float(vals[j]), temperature);
                     }
@@ -239,9 +239,15 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                         load_mask8(mask_row, origin + chunk_base, avail);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
+                        const float raw = __bfloat162float(vals[j]);
+                        const int local = chunk_base + j;
+                        const int token = origin + local;
+                        if (!isfinite(raw)) {
+                            best = max(best, static_cast<unsigned long long>(
+                                                 numerical_failure_key(token)));
+                            continue;
+                        }
                         if (mask_bits & (1U << j)) {
-                            const int local = chunk_base + j;
-                            const int token = origin + local;
                             int count       = cnts[j];
                             if (drafts_row) {
                                 if (use_tile_overlay)
@@ -249,10 +255,9 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                                 else
                                     for (int d = 0; d < t; ++d) count += drafts_row[d] == token;
                             }
-                            const float score =
-                                sampling_penalized_logit(__bfloat162float(vals[j]), cfg, count);
+                            const float score = sampling_penalized_logit(raw, cfg, count);
                             best = max(best, static_cast<unsigned long long>(
-                                                 score_id_order_key(score, token)));
+                                                 checked_score_id_order_key(score, token)));
                             if constexpr (RelativeLse) mass.add(score, temperature);
                         }
                     }
@@ -279,9 +284,12 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                         load_mask8(mask_row, origin + chunk_base, avail);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        if (mask_bits & (1U << j)) {
-                            const int local = chunk_base + j;
-                            const int token = origin + local;
+                        const float raw = __bfloat162float(vals[j]);
+                        const int local = chunk_base + j;
+                        const int token = origin + local;
+                        if (!isfinite(raw)) {
+                            keys[v * 8 + j] = numerical_failure_key(token);
+                        } else if (mask_bits & (1U << j)) {
                             int count       = cnts[j];
                             if (drafts_row) {
                                 if (use_tile_overlay)
@@ -289,9 +297,8 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                                 else
                                     for (int d = 0; d < t; ++d) count += drafts_row[d] == token;
                             }
-                            const float score =
-                                sampling_penalized_logit(__bfloat162float(vals[j]), cfg, count);
-                            keys[v * 8 + j] = score_id_order_key(score, token);
+                            const float score = sampling_penalized_logit(raw, cfg, count);
+                            keys[v * 8 + j] = checked_score_id_order_key(score, token);
                             if constexpr (RelativeLse) mass.add(score, temperature);
                         } else {
                             keys[v * 8 + j] = 0ULL;

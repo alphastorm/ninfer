@@ -5,12 +5,6 @@
 namespace ninfer::models::qwen4::detail {
 namespace {
 using Kind = ComputeTransaction::Kind;
-
-bool reached_dead_end(const RowResult& row) {
-    const auto count   = row.tokens.size();
-    const auto reached = count >= 32 ? UINT32_MAX : (std::uint32_t{1} << count) - 1;
-    return (row.dead_positions & reached) != 0;
-}
 } // namespace
 
 void SessionImpl::finish_result(ComputeResult result) {
@@ -54,8 +48,9 @@ void SessionImpl::finish_result(ComputeResult result) {
             batch.stride_ = std::max<std::uint32_t>(batch.stride_, row.tokens.size());
         batch.tokens_.resize(batch.stride_ * tx.members.size());
         batch.counts_.resize(tx.members.size());
-        batch.failed_.resize(tx.members.size());
+        batch.failures_.resize(tx.members.size());
         if (prefill) batch.sampled_.resize(tx.members.size());
+        const auto vocabulary = definition->resources().text.public_token_count;
         for (std::size_t b = 0; b < tx.members.size(); ++b) {
             const auto& row    = tx.result->rows[b];
             const bool sampled = !row.tokens.empty();
@@ -64,7 +59,7 @@ void SessionImpl::finish_result(ComputeResult result) {
             batch.counts_[b] = row.tokens.size();
             std::copy(row.tokens.begin(), row.tokens.end(),
                       batch.tokens_.begin() + b * batch.stride_);
-            batch.failed_[b]              = reached_dead_end(row);
+            if (sampled) batch.failures_[b] = row.generation_failure(vocabulary);
             sequence(tx.members[b]).phase = Phase::Pending;
         }
         if (prefill) {
@@ -199,12 +194,13 @@ CommitResult Session::commit(PendingBatch&& batch,
                 throw std::logic_error("invalid unsampled prefill decision");
             continue;
         }
-        if ((decision.cancelled && decision.failed) || (decision.failed && !batch.failed_[b]) ||
+        const bool failed = batch.failures_[b].has_value();
+        if ((decision.cancelled && decision.failed) || (decision.failed && !failed) ||
             ((decision.cancelled || decision.failed)
                  ? (!decision.terminal || decision.accepted_tokens != 0)
                  : (!decision.accepted_tokens || decision.accepted_tokens > produced ||
                     (!decision.terminal && decision.accepted_tokens != produced) ||
-                    batch.failed_[b])))
+                    failed)))
             throw std::logic_error("invalid generated-prefix decision");
     }
     CommitResult result;
@@ -265,7 +261,7 @@ CommitResult Session::commit(PendingBatch&& batch,
         auto& s              = p.sequence(tx.members[b]);
         const auto& decision = decisions[b];
         auto& row            = result.rows[b];
-        if (batch.decode_ && p.shape.draft_tokens) {
+        if (batch.decode_ && p.shape.draft_tokens && !batch.numerical_failed(b)) {
             const auto& output = tx.result->rows[b];
             auto* feedback     = p.shape.length_policy == SpeculativeLengthPolicy::Adaptive
                                      ? &s.speculative_state

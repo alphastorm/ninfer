@@ -652,6 +652,38 @@ int run_full2048(QType qtype, std::span<const std::size_t> selected) {
                                                 "full 2048 hidden");
     return failures;
 }
+
+int nonfinite_full2048() {
+    constexpr int width = 2048, columns = 2, fault_row = 196607;
+    auto fixture = make_fp8(width);
+    constexpr std::uint8_t negative_one = 0xb8; // E4M3FN -1
+    constexpr std::uint16_t large_scale = 0x7f7f; // largest finite BF16
+    fixture.payload.copy_from_host(&negative_one, 1, std::size_t(fault_row) * width);
+    fixture.payload.copy_from_host(&large_scale, sizeof(large_scale),
+                                   fixture.scale_offset + fault_row * sizeof(large_scale));
+    std::vector<std::uint16_t> activations(width * columns);
+    activations[0] = f32_to_bf16(2);
+    auto hidden = to_device(activations);
+    GuardedDeviceBuffer ids(kTopK * columns * sizeof(int));
+    GuardedDeviceBuffer scores(kTopK * columns * sizeof(float));
+    GuardedDeviceBuffer scratch(ops::linear_topk_workspace_capacity_bytes(
+        fixture.weight.qtype, kFullRows, width, columns, columns));
+    MemoryArena workspace(scratch.span());
+    Tensor x(hidden.span(), DType::BF16, {width, columns});
+    Tensor out(ids.span(), DType::I32, {kTopK, columns});
+    Tensor top(scores.span(), DType::FP32, {kTopK, columns});
+    ops::linear_topk(x, fixture.weight, kValidRows, out, top, workspace,
+                     cuda_environment().default_execution);
+    cuda_synchronize();
+    const auto tokens = from_device<int>(ids.data(), kTopK * columns);
+    const auto values = from_device<float>(scores.data(), kTopK * columns);
+    int failures = tokens[0] != fault_row || !std::isnan(values[0]);
+    for (int i = 0; i < kTopK; ++i)
+        failures += tokens[kTopK + i] != i || values[kTopK + i] != 0.0f;
+    if (failures) std::cerr << "draft-head overflow was dropped or affected a healthy column\n";
+    return failures + ids.verify_guards("draft-head IDs") +
+           scores.verify_guards("draft-head scores");
+}
 #endif
 
 } // namespace
@@ -662,6 +694,9 @@ int main(int argc, char** argv) {
     linear_suite::Suite suite;
     add_topk_keys_cases(suite);
 #if NINFER_TARGET_RTX5090
+    suite.add(linear_suite::make_case("fp8", kFullRows, kFull2048Width, 2,
+                                     ops::LinearPolicy::A16Only, linear_suite::Execution::Eager,
+                                     "nonfinite"), nonfinite_full2048);
     for (const auto qtype : {QType::FP8_E4M3FN_ROW_BF16, QType::Q4_G64_FP16}) {
         std::vector<linear_suite::Case> cases;
         for (int columns : kFull2048Columns) {
