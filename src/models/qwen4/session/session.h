@@ -21,6 +21,7 @@
 
 namespace ninfer::models::qwen4 {
 class Session;
+class ReclaimProjection;
 class ModelDefinition;
 
 namespace detail {
@@ -448,6 +449,7 @@ public:
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,
                                                   const ContextDemand&) const;
+    [[nodiscard]] ReclaimProjection project_reclaim() const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
                   const ContextDemand&) const;
@@ -504,6 +506,41 @@ private:
     start_decode_round(std::span<const SequenceHandle>, speculative::DecodeRoundRequest,
                        std::span<const std::uint8_t> constrained);
     std::shared_ptr<detail::SessionImpl> impl_;
+    friend class ReclaimProjection;
+};
+
+// Synchronous planner-only ownership view. No executor, erase or permission API.
+class ReclaimProjection {
+public:
+    explicit ReclaimProjection(const Session&);
+    ~ReclaimProjection();
+    bool valid_checkpoint(CheckpointHandle) const;
+    ContextAssessment assess(const ContextDemand&, const ContextReleaseSet& = {}) const;
+    ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
+        std::span<const CheckpointHandle>, const ContextDemand&) const;
+    context::ReleasePlan<ContextRelease, ContextReleaseSet> plan_releases(
+        std::span<const CheckpointHandle>, std::span<const CheckpointHandle>, const ContextDemand&) const;
+    std::uint64_t released_bytes(const ContextReleaseSet&, const ContextAssessment&) const;
+    std::uint64_t useful_release_bytes(const ContextReleaseSet&, const ContextAssessment&) const;
+    runtime::ContextReleaseMeasure release_measure(const ContextReleaseSet&, const ContextAssessment&) const;
+    std::vector<std::uint64_t> release_limits(const ContextAssessment& a) const { return session_.release_limits(a); }
+    std::optional<ContextDemand> watermark_demand(const ContextAssessment&, std::uint32_t) const;
+    bool can_place_host(const Session::HostRequirement&, const ContextReleaseSet& = {}) const;
+    Session::HostRequirement demotion_host_requirements(const ContextDemotion&) const;
+    bool host_replica(context::StateId) const;
+    bool host_replica(context::PageId) const;
+    std::vector<Session::RecoveryPoint> recovery_points(const ContextReleaseSet& = {},
+                                                        std::span<const CheckpointHandle> = {}) const;
+    std::vector<runtime::ContextTransferRequirement> demotion_work(
+        const ContextDemotion&, const ContextReleaseSet& = {}) const;
+    void project_demotion(const ContextDemotion&, std::span<const CheckpointHandle>,
+                          const ContextReleaseSet&);
+    std::size_t release_redundant_host(std::span<const CheckpointHandle>);
+    struct State;
+private:
+    friend class detail::SessionImpl;
+    const Session& session_;
+    std::unique_ptr<State> state_;
 };
 
 } // namespace ninfer::models::qwen4

@@ -8,6 +8,73 @@
 #include <unordered_map>
 #include <unordered_set>
 
+namespace ninfer::models::qwen4 {
+
+struct ReclaimProjection::State {
+    explicit State(const context::RecordDomains& base) : records(base) {}
+    context::RecordDomains::Projection records;
+    std::vector<CheckpointHandle> retired;
+    ContextReleaseSet logical, moved, dropped_host;
+    // Original Device record -> newly materialized Host record (if it needed a copy).
+    std::map<std::pair<std::uint32_t, std::uint32_t>, context::RecordRelease> destinations;
+    static auto key(context::RecordRelease r) { return std::pair{r.allocation.pool_id, r.allocation.index}; }
+
+    context::PhysicalReclaim facts(const detail::SessionImpl& s,
+        std::span<const context::ReclaimPool> pools, std::span<const CheckpointHandle> allowed,
+        std::span<const CheckpointHandle> excluded) const {
+        // Include the already-paid holders when asking Native about last references;
+        // then partition the surviving physical objects by their *remaining* holders.
+        std::vector<CheckpointHandle> all(allowed.begin(), allowed.end());
+        all.insert(all.end(), retired.begin(), retired.end());
+        context::PhysicalReclaim facts(s.checkpoints, s.directory, pools, all, excluded);
+        if (retired.empty() && moved.empty() && dropped_host.empty()) return facts;
+        auto inventory = std::make_shared<context::ReleaseInventory<ContextReleaseSet>>(s.checkpoints.size());
+        std::map<std::vector<std::uint32_t>, context::PhysicalReclaim::Group> groups;
+        for (auto& group : facts.groups) {
+            std::erase_if(group.sources, [&](auto h) { return std::ranges::find(retired, h) != retired.end(); });
+            if (group.sources.empty()) continue;
+            std::vector<std::uint32_t> ids;
+            for (auto h : group.sources) {
+                inventory->include(h);
+                ids.push_back(h.index);
+            }
+            auto& live = groups[ids];
+            if (live.sources.empty()) {
+                live.sources = group.sources;
+                live.pages.resize(pools.size());
+            }
+            for (auto image : group.states)
+                if (std::ranges::find(moved.states, image) == moved.states.end()) live.states.push_back(image);
+            for (std::size_t i = 0; i < pools.size(); ++i)
+                for (auto page : group.pages[i])
+                    if (std::ranges::find(moved.pages, page.handle) == moved.pages.end())
+                        live.pages[i].push_back(page);
+            auto& rr = group.released.records;
+            std::erase_if(rr, [&](auto& r) {
+                if (records.pool(r.domain).valid(r.allocation)) return false;
+                if (auto it = destinations.find(key(r)); it != destinations.end()) {
+                    r = it->second;
+                    return false;
+                }
+                return true;
+            });
+            live.released.append(group.released);
+        }
+        facts.groups.clear();
+        for (auto& [ids, group] : groups) {
+            for (auto& pages : group.pages)
+                std::stable_sort(pages.begin(), pages.end(),
+                                 [](auto a, auto b) { return a.position > b.position; });
+            group.released.normalize();
+            inventory->add(group.sources, group.released);
+            facts.groups.push_back(std::move(group));
+        }
+        facts.inventory = std::move(inventory);
+        return facts;
+    }
+};
+} // namespace ninfer::models::qwen4
+
 namespace ninfer::models::qwen4::detail {
 namespace {
 
@@ -160,7 +227,8 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
                                              const context::PhysicalReclaim::Group& group,
                                              const ContextDemand& demand, bool needs_state = false,
                                              bool needs_kv               = false,
-                                             bool has_device_state_group = false) {
+                                             bool has_device_state_group = false,
+                                             const ReclaimProjection* view = nullptr) {
     struct Candidate {
         Image image;
         context::PageId page;
@@ -181,7 +249,7 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
         }
         const auto begin = static_cast<std::uint32_t>(candidate_records.size());
         std::size_t bytes = 0;
-        const bool needs_copy = !states.host_resident(image);
+        const bool needs_copy = !(view ? view->host_replica(image) : states.host_resident(image));
         for (const auto& record : states.allocations(image)) {
             if (record.domain.memory != context::ContextMemory::Device) continue;
             candidate_records.push_back(record);
@@ -205,7 +273,7 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
             }
             const auto begin      = static_cast<std::uint32_t>(candidate_records.size());
             std::size_t bytes     = 0;
-            const bool needs_copy = !pages.host_replica_current(page);
+            const bool needs_copy = !(view ? view->host_replica(page) : pages.host_replica_current(page));
             for (const auto& part : parts) {
                 if (const auto rec = pages.record(page, context::ContextMemory::Device, part.rank)) {
                     candidate_records.push_back(*rec);
@@ -253,7 +321,10 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
         ends.push_back(released.records.size());
     }
     std::size_t count = candidates.size();
-    if (session.directory.assess(demand, released).feasible()) {
+    const auto fits = [&](const ContextReleaseSet& r) {
+        return (view ? view->assess(demand, r) : session.directory.assess(demand, r)).feasible();
+    };
+    if (fits(released)) {
         std::size_t low = 1, high = count;
         ContextReleaseSet prefix;
         prefix.records.reserve(released.records.size());
@@ -261,7 +332,7 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
             const auto middle = low + (high - low) / 2;
             prefix.records.assign(released.records.begin(),
                                   released.records.begin() + ends[middle]);
-            if (session.directory.assess(demand, prefix).feasible())
+            if (fits(prefix))
                 high = middle;
             else
                 low = middle + 1;
@@ -485,8 +556,9 @@ SessionImpl::plan_releases(std::span<const CheckpointHandle> allowed,
 
 ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> allowed,
                                              std::span<const CheckpointHandle> excluded,
-                                             const ContextDemand& demand) const {
-    auto facts = physical_facts(*this, allowed, excluded);
+                                             const ContextDemand& demand, const ReclaimProjection* view) const {
+    auto facts = view ? view->state_->facts(*this, reclaim_pools(*this), allowed, excluded)
+                      : physical_facts(*this, allowed, excluded);
     ContextReclaimPlan result;
     result.inventory = facts.inventory;
     if (operation) return result;
@@ -512,8 +584,11 @@ ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> a
                     }
                 }
             }
-            if (!state_only.empty()) needs_state = !directory.assess(state_only).feasible();
-            if (!kv_only.empty()) needs_kv = !directory.assess(kv_only).feasible();
+            const auto needs = [&](const ContextDemand& d) {
+                return !d.empty() && !(view ? view->assess(d) : directory.assess(d)).feasible();
+            };
+            needs_state = needs(state_only);
+            needs_kv = needs(kv_only);
             if (needs_state && !needs_kv) {
                 const auto& states = directory.states();
                 for (const auto& group : facts.groups) {
@@ -531,8 +606,10 @@ ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> a
         }
         for (const auto& group : facts.groups) {
             if (auto plan = demotion_for_group(*this, group, demand, needs_state, needs_kv,
-                                               has_device_state_group)) {
-                result.demotions.push_back(describe_demotion(std::move(plan)));
+                                               has_device_state_group, view)) {
+                auto quote = describe_demotion(std::move(plan));
+                if (view) quote.host_bytes = directory.host_write_bytes(view->demotion_host_requirements(quote));
+                result.demotions.push_back(std::move(quote));
             }
         }
     }
@@ -632,6 +709,136 @@ runtime::ContextStart SessionImpl::try_pending_maintenance() {
 } // namespace ninfer::models::qwen4::detail
 
 namespace ninfer::models::qwen4 {
+
+ReclaimProjection Session::project_reclaim() const { return ReclaimProjection(*this); }
+
+ReclaimProjection::ReclaimProjection(const Session& s)
+    : session_(s), state_(std::make_unique<State>(s.impl_->directory.records())) {}
+ReclaimProjection::~ReclaimProjection() = default;
+
+bool ReclaimProjection::valid_checkpoint(CheckpointHandle h) const {
+    return session_.valid_checkpoint(h) && std::ranges::find(state_->retired, h) == state_->retired.end();
+}
+
+ContextAssessment ReclaimProjection::assess(const ContextDemand& demand, const ContextReleaseSet& delta) const {
+    auto released = state_->logical;
+    released.merge(delta);
+    return session_.impl_->directory.assess(demand, released, &state_->records);
+}
+
+std::optional<ContextDemand> ReclaimProjection::watermark_demand(const ContextAssessment& a, std::uint32_t lanes) const {
+    return session_.impl_->directory.watermark_demand(a, lanes, state_->logical, &state_->records);
+}
+
+ContextReclaimPlan ReclaimProjection::plan_reclaim(std::span<const CheckpointHandle> allowed,
+    std::span<const CheckpointHandle> excluded, const ContextDemand& demand) const {
+    return session_.impl_->plan_reclaim(allowed, excluded, demand, this);
+}
+
+context::ReleasePlan<ContextRelease, ContextReleaseSet>
+ReclaimProjection::plan_releases(std::span<const CheckpointHandle> allowed,
+    std::span<const CheckpointHandle> excluded, const ContextDemand&) const {
+    auto& s = *session_.impl_;
+    auto facts = state_->facts(s, detail::reclaim_pools(s), allowed, excluded);
+    context::ReleasePlan<ContextRelease, ContextReleaseSet> result{{}, facts.inventory};
+    for (auto& group : context::release_groups(facts)) result.releases.push_back({std::move(group)});
+    return result;
+}
+
+std::uint64_t ReclaimProjection::released_bytes(const ContextReleaseSet& release, const ContextAssessment& a) const {
+    std::uint64_t bytes = 0;
+    for (const auto& r : release.records)
+        if (std::ranges::any_of(a.placement.domains, [&](const auto& d) { return d.domain == r.domain; }))
+            bytes += state_->records.pool(r.domain).resolve(r.allocation).bytes;
+    return bytes;
+}
+
+std::uint64_t ReclaimProjection::useful_release_bytes(const ContextReleaseSet& r, const ContextAssessment& a) const {
+    return session_.impl_->directory.useful_release_bytes(r, a, &state_->records);
+}
+runtime::ContextReleaseMeasure ReclaimProjection::release_measure(const ContextReleaseSet& r, const ContextAssessment& a) const {
+    return session_.impl_->directory.release_measure(r, a, &state_->records);
+}
+bool ReclaimProjection::can_place_host(const Session::HostRequirement& w, const ContextReleaseSet& r) const {
+    return assess(session_.host_demand(w), r).feasible();
+}
+bool ReclaimProjection::host_replica(context::StateId image) const {
+    return session_.impl_->directory.states().host_resident(image) &&
+           std::ranges::find(state_->dropped_host.states, image) == state_->dropped_host.states.end();
+}
+bool ReclaimProjection::host_replica(context::PageId page) const {
+    return session_.impl_->directory.pool(page.pool_id).pages().host_replica_current(page) &&
+           std::ranges::find(state_->dropped_host.pages, page) == state_->dropped_host.pages.end();
+}
+Session::HostRequirement ReclaimProjection::demotion_host_requirements(const ContextDemotion& plan) const {
+    Session::HostRequirement host;
+    host.kv_pages.resize(session_.impl_->directory.pool_count());
+    for (auto image : plan.impl->images) host.state_images += !host_replica(image);
+    for (std::size_t i = 0; i < host.kv_pages.size(); ++i)
+        for (auto page : plan.impl->pages[i]) host.kv_pages[i] += !host_replica(page);
+    return host;
+}
+std::vector<Session::RecoveryPoint> ReclaimProjection::recovery_points(
+    const ContextReleaseSet& additional, std::span<const CheckpointHandle> selected) const {
+    auto removed = state_->moved;
+    removed.merge(additional);
+    auto points = session_.recovery_points(removed, selected);
+    std::erase_if(points, [&](const auto& p) { return !valid_checkpoint(p.handle); });
+    return points;
+}
+std::vector<runtime::ContextTransferRequirement> ReclaimProjection::demotion_work(
+    const ContextDemotion& plan, const ContextReleaseSet& victims) const {
+    const auto host = demotion_host_requirements(plan);
+    auto work = context::host_write_work(session_.impl_->directory, host);
+    auto moves = context::maintenance_work(assess(session_.host_demand(host), victims));
+    work.insert(work.end(), moves.begin(), moves.end());
+    return work;
+}
+
+void ReclaimProjection::project_demotion(const ContextDemotion& plan,
+    std::span<const CheckpointHandle> victims, const ContextReleaseSet& released) {
+    auto& v = *state_;
+    const auto& directory = session_.impl_->directory;
+    v.retired.insert(v.retired.end(), victims.begin(), victims.end());
+    auto logical = released;
+    for (auto r : logical.records) v.records.write(r.domain).release(r.allocation);
+    logical.records.clear();
+    v.logical.merge(logical);
+
+    // Reserve the complete destination batch before dropping *any* Device source.
+    // Use the real allocator and its record classes; the clones own no payload.
+    for (const auto& rank : directory.records().ranks()) {
+        const context::ContextDomainId host{rank.rank, context::ContextMemory::Host};
+        std::vector<RecordRequest> requests;
+        std::vector<context::RecordRelease> copies;
+        for (auto r : plan.released.records) {
+            if (r.domain.rank != rank.rank) continue;
+            const auto page = directory.page_for_allocation(r.allocation);
+            const bool current = page ? host_replica(*page)
+                                      : host_replica(*directory.states().image_for_allocation(r.allocation));
+            if (current) continue;
+            const auto cls = directory.records().pool(r.domain).resolve(r.allocation).record_class;
+            requests.push_back({cls, 1});
+            copies.push_back(r);
+        }
+        if (copies.empty()) continue;
+        auto& pool = v.records.write(host);
+        auto reserved = pool.reserve(requests);
+        if (!reserved.reservation) throw std::logic_error("projected demotion lost its Host destination");
+        if (pool.has_maintenance()) {
+            pool.begin_maintenance();
+            pool.complete_maintenance();
+        }
+        for (std::size_t i = 0; i < copies.size(); ++i)
+            v.destinations.emplace(State::key(copies[i]), context::RecordRelease{
+                host, reserved.reservation->materialize(requests[i].record_class)});
+    }
+    for (auto r : plan.released.records) v.records.write(r.domain).release(r.allocation);
+    v.moved.merge(plan.released);
+    v.moved.states.insert(v.moved.states.end(), plan.impl->images.begin(), plan.impl->images.end());
+    for (const auto& pages : plan.impl->pages)
+        v.moved.pages.insert(v.moved.pages.end(), pages.begin(), pages.end());
+}
 
 ContextAssessment Session::assess(const ContextDemand& demand,
                                   const ContextReleaseSet& released) const {
@@ -744,9 +951,10 @@ bool Session::can_place_host(const HostRequirement& write,
     return impl_->directory.plan_host(write, released).feasible();
 }
 
-std::size_t Session::release_redundant_host(std::span<const CheckpointHandle> excluded,
-                                            std::optional<SequenceHandle> keep) {
-    auto& session = *impl_;
+namespace {
+template<class DropState, class DropPage>
+std::size_t release_redundant(detail::SessionImpl& session, std::span<const CheckpointHandle> excluded,
+                              std::optional<SequenceHandle> keep, DropState drop_state, DropPage drop_page) {
     if (!detail::has_host(session)) return 0;
     std::unordered_set<std::uint32_t> protected_images;
     for (const auto image : session.checkpoint_images(excluded))
@@ -764,7 +972,7 @@ std::size_t Session::release_redundant_host(std::span<const CheckpointHandle> ex
         const auto records =
             session.directory.state_release(image).replicas(context::ContextMemory::Host);
         const auto bytes = session.directory.released_bytes(records);
-        if (session.directory.states().drop_host_replica(image)) released_bytes += bytes;
+        if (drop_state(image, records)) released_bytes += bytes;
     }
     for (std::uint16_t pool = 0; pool < session.directory.pool_count(); ++pool) {
         std::unordered_set<std::uint32_t> protected_pages;
@@ -779,11 +987,40 @@ std::size_t Session::release_redundant_host(std::span<const CheckpointHandle> ex
                                       .pool(record.domain)
                                       .resolve(record.allocation)
                                       .bytes;
-                if (pages.drop_host_replica(page, record.domain.rank)) released_bytes += size;
+                if (drop_page(page, record)) released_bytes += size;
             }
         }
     }
     return released_bytes;
+}
+} // namespace
+
+std::size_t Session::release_redundant_host(std::span<const CheckpointHandle> excluded,
+                                          std::optional<SequenceHandle> keep) {
+    auto& d = impl_->directory;
+    return release_redundant(*impl_, excluded, keep,
+        [&](auto image, const auto&) { return d.states().drop_host_replica(image); },
+        [&](auto page, auto r) { return d.pool(page.pool_id).pages().drop_host_replica(page, r.domain.rank); });
+}
+
+std::size_t ReclaimProjection::release_redundant_host(std::span<const CheckpointHandle> excluded) {
+    auto& state = *state_;
+    const auto& d = session_.impl_->directory;
+    return release_redundant(*session_.impl_, excluded, {}, [&](auto image, const auto& records) {
+        if (!d.states().can_drop_host_replica(image) || !host_replica(image) ||
+            std::ranges::find(state.moved.states, image) != state.moved.states.end() ||
+            std::ranges::find(state.logical.states, image) != state.logical.states.end()) return false;
+        for (auto r : records.records) state.records.write(r.domain).release(r.allocation);
+        state.dropped_host.states.push_back(image);
+        return true;
+    }, [&](auto page, auto r) {
+        if (!d.pool(page.pool_id).pages().can_drop_host_replica(page, r.domain.rank) ||
+            !state.records.pool(r.domain).valid(r.allocation) ||
+            std::ranges::find(state.moved.pages, page) != state.moved.pages.end()) return false;
+        state.records.write(r.domain).release(r.allocation);
+        state.dropped_host.pages.push_back(page);
+        return true;
+    });
 }
 
 } // namespace ninfer::models::qwen4

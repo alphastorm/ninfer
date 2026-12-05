@@ -111,8 +111,11 @@ struct Fixture {
     fs::path root;
     Fixture(const char* root, std::shared_ptr<const q4::ModelDefinition> model, const q4::WorkContract& spec,
             runtime::Executor<q4::ExecutionTypes>& executor, unsigned states = 32, unsigned host_bytes = arena,
-            bool draft = false)
-        : options(plan(spec,rank,states,host_bytes,draft)), s(q4::prepare_session(std::move(model),options),executor), root(root) {}
+            bool draft = false, unsigned device_bytes = arena)
+        : options(plan(spec,rank,states,host_bytes,draft)), s(q4::prepare_session(std::move(model), [&] {
+              options.context.ranks.front().device_bytes = device_bytes;
+              return options;
+          }()),executor), root(root) {}
     q4::RequestBasePlan prompt(unsigned count, TokenId token, unsigned output = 1) {
         return s.plan_request(prepared(std::vector<TokenId>(count,token)),
                               {.requested_output_tokens=output,.allow_prefix_reuse=true});
@@ -163,6 +166,95 @@ struct Fixture {
         rank->barrier = nullptr;
     }
 };
+
+// Compare a complete settlement quote with independently executed native bindings.
+// Different classes occupy whole blocks; an old Host page also owns a State slot.
+void native_settlement_geometries(const char* root, std::shared_ptr<const q4::ModelDefinition> model,
+    const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
+    using Progress = runtime::ReclaimProgress;
+    unsigned waited = 0, refused = 0, moves = 0;
+    for (unsigned host_pages : {1U, 2U, 3U})
+        for (unsigned device_blocks : {8U, 9U})
+            for (unsigned bind_pages : {4U, 5U, 6U}) {
+                bool possible = false, deferred = false;
+                for (bool stored : {false, true}) {
+                    Fixture f(root, model, spec, executor, 32, (host_pages + 1) * page_bytes,
+                              false, device_blocks * page_bytes);
+                    runtime::ResourceManager<q4::RuntimeTypes> cache(true,
+                        {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
+                    auto lineage = std::make_shared<runtime::CheckpointGate>("lineage");
+                    unsigned order = 0;
+                    auto point = [&](unsigned n, TokenId token, auto gate, const char* tag, bool acknowledge, bool reused) {
+                        auto seq = f.bind(n, token, 0);
+                        f.grant(seq, n);
+                        auto h = f.finish(seq);
+                        auto base = f.prompt(n, token);
+                        auto owner = cache.adopt(f.s, cache.candidates(f.s, base).back(), base, ++order, false);
+                        if (reused) {
+                            cache.observe_committed(base, 2 * order, 0, n, {&n, 1}, owner);
+                            cache.observe_committed(base, 2 * order + 1, 0, n, {&n, 1}, owner);
+                        }
+                        cache.publish(f.s, owner, h);
+                        cache.finish(f.s, owner, base, order);
+                        cache.finished_candidate(owner, gate, tag);
+                        if (acknowledge) cache.resolve_candidate(gate->digest, tag, true);
+                        return h;
+                    };
+                    auto old = point(64 * host_pages - 1, 21, lineage, "old", true, false);
+                    q4::ContextDemand full;
+                    full.add_history(0, device_blocks, Memory::Device, {}, 0);
+                    while (f.s.checkpoint_state_on_device(old) ||
+                           !f.s.plan_reclaim({&old, 1}, {}, full).demotions.empty()) {
+                        auto plans = f.s.plan_reclaim({&old, 1}, {}, full);
+                        require(!plans.demotions.empty() &&
+                                f.s.start_demote(plans.demotions.front()) == runtime::ContextStart::Started,
+                                "could not populate old Host endpoint");
+                        while (f.s.has_context_operation()) (void)f.s.poll();
+                    }
+                    point(3, 22, lineage, "new", false, false);
+                    for (unsigned i = 0; i != 2; ++i)
+                        point(126, 30 + i, std::make_shared<runtime::CheckpointGate>(std::to_string(i)),
+                              "keep", true, true);
+                    const auto n = 64 * bind_pages - 1;
+                    auto base = f.prompt(n, 40);
+                    auto source = f.s.inspect_source(base, {}).value();
+                    auto bind = [&] { return f.s.start_binding(base, {0}, source, nullptr, Kind::Prefill, n); };
+                    auto cursor = cache.begin_reclaim(f.s);
+                    auto advance = [&](bool settled) {
+                        for (unsigned step = 0; step < 20; ++step) {
+                            auto placed = bind();
+                            if (placed) {
+                                (void)next<q4::ContextProgress>(f.s);
+                                return Progress::Retry;
+                            }
+                            const auto revision = f.s.residency_revision();
+                            const auto catalog = f.s.checkpoint_catalog_revision();
+                            auto result = cache.reclaim(f.s, placed.assessment, {}, cursor);
+                            if (result == Progress::Changed || result == Progress::Transferring) {
+                                if (settled && result == Progress::Transferring) ++moves;
+                                while (f.s.has_context_operation()) (void)f.s.poll();
+                                continue;
+                            }
+                            require(revision == f.s.residency_revision() && catalog == f.s.checkpoint_catalog_revision(),
+                                    "refusal quote changed native ownership");
+                            return result;
+                        }
+                        throw std::runtime_error("reclaim did not terminate on bounded native geometry");
+                    };
+                    const auto result = advance(false);
+                    if (result == Progress::Retry) break; // No settlement needed.
+                    if (stored) require(deferred == (result == Progress::Deferred), "nondeterministic quote");
+                    deferred = result == Progress::Deferred;
+                    cache.resolve_candidate(lineage->digest, "new", stored);
+                    possible |= advance(true) == Progress::Retry;
+                    if (stored) {
+                        require(deferred == possible, "native quote and real settlement/bind disagree");
+                        deferred ? ++waited : ++refused;
+                    }
+                }
+            }
+    require(waited && refused && moves, "native geometries missed a refusal, wait or real transfer");
+}
 
 // Raw-token input and output only; admission, scheduling, recovery and the codec all
 // run on the production EngineCore and Qwen4 Session. No device arithmetic is needed.
@@ -810,6 +902,10 @@ void import_cancel(Fixture& f,bool common) {
 
 void durable_admission(std::string_view name,const char* root,std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec,runtime::Executor<q4::ExecutionTypes>& executor) {
+    if (name == "native_settlement_geometries") {
+        native_settlement_geometries(root, std::move(model), spec, executor);
+        return;
+    }
     if (name == "import_nonfinite_draft") {
         Fixture f(root, std::move(model), spec, executor, 32, arena, true);
         const auto point = f.seed('A');

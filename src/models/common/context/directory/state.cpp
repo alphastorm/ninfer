@@ -674,13 +674,17 @@ bool StateDirectory::drop_device_replica(StateId handle) noexcept {
     return true;
 }
 
-bool StateDirectory::drop_host_replica(StateId handle) noexcept {
+bool StateDirectory::can_drop_host_replica(StateId handle) const noexcept {
     if (!valid(handle)) return false;
+    const auto& object = objects_[handle.index];
+    return object.role == StateRole::CheckpointImmutable && device_resident(handle) &&
+           host_resident(handle) && !object.source_pins && !object.destination_pinned &&
+           !has_pending_replica(object);
+}
+
+bool StateDirectory::drop_host_replica(StateId handle) noexcept {
+    if (!can_drop_host_replica(handle)) return false;
     auto& object = objects_[handle.index];
-    if (object.role != StateRole::CheckpointImmutable || !device_resident(handle) ||
-        !host_resident(handle) || object.source_pins || object.destination_pinned ||
-        has_pending_replica(object))
-        return false;
     for (auto& part : object.parts) part.host.reset();
     --host_images_;
     ++residency_revision_;

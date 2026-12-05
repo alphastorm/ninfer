@@ -335,7 +335,7 @@ public:
     [[nodiscard]] ContextDemotion combine_demotions(std::span<const ContextDemotion>) const;
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,
-                                                  const ContextDemand&) const;
+                                                  const ContextDemand&, const ReclaimProjection* = nullptr) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
                   const ContextDemand&) const;

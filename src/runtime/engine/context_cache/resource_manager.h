@@ -297,6 +297,17 @@ public:
         bool protected_named = false;
         bool settling_named = false;
         std::optional<Settlement> settlement; // Read-only projection; never a grant.
+        // Only a native adapter supporting durable checkpoints needs a mutable
+        // placement overlay. Its API deliberately cannot execute a transaction.
+        template<class S> static auto view_type(int) -> decltype(std::declval<S&>().project_reclaim());
+        template<class S> static S view_type(...);
+        using View = decltype(view_type<Session>(0));
+        View* view = nullptr;
+        decltype(auto) read(Session& live, auto&& fn) const {
+            if constexpr (!std::is_same_v<View, Session>)
+                if (view) return fn(*view);
+            return fn(live);
+        }
         std::optional<std::vector<Handle>> retained;
         std::optional<Recovery> recovery;
 
@@ -347,6 +358,7 @@ public:
             protected_named = false;
             settling_named = false;
             settlement.reset();
+            view = nullptr;
             retained.reset();
             recovery.reset();
             host.reset();
@@ -1697,10 +1709,11 @@ public:
             }
         }
 
-        const auto trial = [&](bool use_watermark, Evaluation& evaluation) -> std::optional<ReclaimProgress> {
-            const auto& target_assessment = use_watermark ? *watermark_assessment : current;
+        const auto trial = [&](auto& view, ReclaimCursor& cursor, const ContextAssessment& current,
+                               const ContextAssessment& target_assessment, bool use_watermark,
+                               Evaluation& evaluation) -> std::optional<ReclaimProgress> {
             const auto& target_demand     = target_assessment.demand;
-            auto plans                    = session.plan_reclaim(allowed, excluded, target_demand);
+            auto plans                    = view.plan_reclaim(allowed, excluded, target_demand);
             using Demotion = typename decltype(plans.demotions)::value_type;
 
             struct Action {
@@ -1726,13 +1739,13 @@ public:
 
             const bool needs_host_cleanup =
                 std::any_of(plans.demotions.begin(), plans.demotions.end(), [&](const auto& plan) {
-                    return !session.can_place_host(session.demotion_host_requirements(plan));
+                    return !view.can_place_host(view.demotion_host_requirements(plan));
                 });
             const bool existing_host_destination =
                 std::any_of(plans.demotions.begin(), plans.demotions.end(),
                             [](const auto& plan) { return plan.host_bytes == 0; });
-            if (!evaluation.settlement && needs_host_cleanup && !existing_host_destination &&
-                session.release_redundant_host(excluded))
+            if (needs_host_cleanup && !existing_host_destination &&
+                view.release_redundant_host(excluded))
                 return ReclaimProgress::Changed;
 
             std::vector<Action> actions;
@@ -1741,7 +1754,7 @@ public:
             group2.reserve(plans.demotions.size());
             for (std::size_t plan_idx = 0; plan_idx < plans.demotions.size(); ++plan_idx) {
                 auto& plan       = plans.demotions[plan_idx];
-                const auto bytes = session.released_bytes(plan.released, target_assessment);
+                const auto bytes = view.released_bytes(plan.released, target_assessment);
                 if (!bytes) continue;
                 auto facts = action_facts(session, plan.sources, cursor, evaluation);
                 if (!admits(session, plan.sources, facts, cursor.admission, cursor, evaluation,
@@ -1749,9 +1762,9 @@ public:
                     continue;
                 auto preservation =
                     preservation_admission(session, plan.sources, cursor, facts.priority);
-                auto host         = session.demotion_host_requirements(plan);
-                const auto useful = session.useful_release_bytes(plan.released, target_assessment);
-                if (session.can_place_host(host)) {
+                auto host         = view.demotion_host_requirements(plan);
+                const auto useful = view.useful_release_bytes(plan.released, target_assessment);
+                if (view.can_place_host(host)) {
                     auto rank = rank_action(session, plan.sources, facts, useful, evaluation, true);
                     const auto quote =
                         quote_demotion(session, plan, {}, cursor, evaluation, current);
@@ -1771,7 +1784,7 @@ public:
                                        .original_index = plan_idx});
                 } else {
                     const auto d2h = price_context_transfer_requirements(
-                        costs_, session.demotion_work(plan, {}));
+                        costs_, view.demotion_work(plan, {}));
                     auto lb = rank_action(session, plan.sources, facts, useful, evaluation, true);
                     lb.loss = 0;
                     lb.action_cost = d2h;
@@ -1837,7 +1850,7 @@ public:
 
             const auto tighten_group2 = [&](PendingGroup2& cand) -> bool {
                 const auto demand          = session.host_demand(cand.host);
-                const auto host_assessment = session.assess(demand);
+                const auto host_assessment = view.assess(demand);
                 if (host_assessment.impossible() || host_assessment.waiting()) return false;
                 if (host_assessment.feasible()) return true;
                 const auto& bounds =
@@ -1848,7 +1861,7 @@ public:
                 std::uint64_t self_loss = 0;
                 {
                     const auto points =
-                        session.recovery_points(cand.demotion.released, cand.demotion.sources);
+                        view.recovery_points(cand.demotion.released, cand.demotion.sources);
                     auto projection = values.project(points);
                     self_loss =
                         recovery_cost_increase(cursor.ledger->loss_after, values.total_loss({}));
@@ -1973,37 +1986,13 @@ public:
                 actions.insert(pos, std::move(action));
             };
 
-            // A hypothetical move must leave room for its Host writes as well as the
-            // request. Direct releases cannot sell its sources or count its victims twice.
-            const auto projected_demotion_fits = [&](const Demotion& plan, std::span<const Handle> victims,
-                                                      const ContextReleaseSet& host_released) {
-                auto demand = current.demand;
-                demand.add_host(session.demotion_host_requirements(plan));
-                auto released = plan.released;
-                released.merge(host_released);
-                const auto remaining = session.assess(demand, released);
-                if (remaining.feasible()) return true;
-                if (cursor.admission || remaining.impossible()) return false;
-                auto keep = plan.sources;
-                keep.insert(keep.end(), victims.begin(), victims.end());
-                ReclaimSelection<ResourceManager> rest(*this, session, remaining, cursor, evaluation,
-                    *plans.inventory, plans.releases, admissions, keep);
-                while (const auto next = rest.best()) {
-                    rest.commit(*next);
-                    auto combined = rest.released();
-                    combined.merge(released);
-                    if (session.assess(demand, combined).feasible()) return true;
-                }
-                return false;
-            };
-            std::optional<Demotion> projected_moves;
             bool retry_plan = false;
             for (;;) {
-                const auto projected = session.assess(target_demand, selection.released());
+                const auto projected = view.assess(target_demand, selection.released());
                 if (projected.feasible()) break;
                 const bool minimal_met =
                     use_watermark &&
-                    session.assess(current.demand, selection.released()).feasible();
+                    view.assess(current.demand, selection.released()).feasible();
                 const auto next_release = selection.best();
                 if (minimal_met) {
                     if (!next_release || next_release->rank.priority.reused() ||
@@ -2069,36 +2058,6 @@ public:
                         retry_plan = true;
                         break;
                     }
-                    if (evaluation.settlement) {
-                        if (projected_demotion_fits(action.demotion, action.host_victims,
-                                                   action.host_released)) return ReclaimProgress::Deferred;
-                        // Several moves may use space from the same victims. Re-quote their
-                        // joint Host requirement instead of summing overlapping releases.
-                        if (!cursor.admission && projected_moves) {
-                            const std::array parts{*projected_moves, action.demotion};
-                            auto joint = session.combine_demotions(parts);
-                            const auto host = session.demotion_host_requirements(joint);
-                            auto keep = joint.sources;
-                            keep.insert(keep.end(), excluded.begin(), excluded.end());
-                            const auto priority = action_priority(session, joint.sources, cursor, evaluation);
-                            const auto preserve = preservation_admission(session, joint.sources, cursor, priority);
-                            auto victims = host_victims_in_order(session, host, {}, {}, keep, preserve,
-                                                                 cursor, evaluation);
-                            if (victims && (preserve.demand.reused() ||
-                                (!waiting_ticket(*victims) &&
-                                 !action_priority(session, *victims, cursor, evaluation).reused()))) {
-                                const ContextReleaseSet empty;
-                                if (projected_demotion_fits(joint, *victims,
-                                        victims->empty() ? empty : evaluation.host->released))
-                                    return ReclaimProgress::Deferred;
-                                projected_moves = std::move(joint);
-                            }
-                        } else if (!cursor.admission) {
-                            projected_moves = std::move(actions.front().demotion);
-                        }
-                        actions.erase(actions.begin());
-                        continue;
-                    }
                     // Earlier tentative deletions remain uncommitted. A preservation action
                     // uses the current directory, including all of those surviving sources.
                     auto plan = action.demotion;
@@ -2109,11 +2068,11 @@ public:
                         constexpr std::size_t kMaxForegroundDemoteBytes = 64ULL << 20;
                         for (std::size_t next = 1;
                              next < actions.size() &&
-                             !session.assess(target_demand, plan.released).feasible();
+                             !view.assess(target_demand, plan.released).feasible();
                              ++next) {
                             const bool plan_minimal_met =
                                 use_watermark &&
-                                session.assess(current.demand, plan.released).feasible();
+                                view.assess(current.demand, plan.released).feasible();
                             if (!actions[next].host_victims.empty() ||
                                 (next_release && less_rank(next_release->rank, actions[next].rank)))
                                 break;
@@ -2126,8 +2085,8 @@ public:
                                 break;
                             const std::array parts{plan, actions[next].demotion};
                             auto combined = session.combine_demotions(parts);
-                            if (!session.can_place_host(
-                                    session.demotion_host_requirements(combined)))
+                            if (!view.can_place_host(
+                                    view.demotion_host_requirements(combined)))
                                 break;
                             if (cursor.admission) {
                                 const auto quote = quote_demotion(session, combined, {}, cursor,
@@ -2147,27 +2106,34 @@ public:
                             plan = std::move(combined);
                         }
                     }
-                    const auto host = session.demotion_host_requirements(plan);
+                    const auto host = view.demotion_host_requirements(plan);
                     if (!action.host_victims.empty()) {
                         if (evaluation.host) {
                             evaluation.host->selected = action.host_victims;
                             evaluation.host->released = action.host_released;
                         }
-                    } else if (!session.can_place_host(host)) {
+                    } else if (!view.can_place_host(host)) {
                         actions.erase(actions.begin());
                         continue;
                     }
-                    if (use_watermark && touches_named(action.host_victims)) {
+                    if (use_watermark && touches_named(action.host_victims, evaluation.settlement)) {
                         retry_plan = true;
                         break;
                     }
                     if (!may_revoke(action.host_victims, cursor.rights))
                         throw std::logic_error("demotion lacks Host victim revocation rights");
-                    const auto host_assessment = session.assess(session.host_demand(host));
-                    if (host_assessment.requires_maintenance())
+                    const auto host_assessment = view.assess(session.host_demand(host));
+                    if (!evaluation.settlement && host_assessment.requires_maintenance())
                         return maintain(session, host_assessment, cursor);
                     const auto quote   = quote_demotion(session, plan, action.host_victims, cursor,
                                                         evaluation, current);
+                    if constexpr (requires { view.project_demotion(plan, action.host_victims, action.host_released); }) {
+                        view.project_demotion(plan, action.host_victims, action.host_released);
+                        auto changed = plan.sources;
+                        changed.insert(changed.end(), action.host_victims.begin(), action.host_victims.end());
+                        cursor.ledger->accept(changed, action.host_victims, quote.loss_after, quote.action_cost, quote.budgeted);
+                        return ReclaimProgress::Changed;
+                    }
                     auto permission = permit(action.host_victims);
                     if (!permission)
                         return permission.access == CheckpointAccess::Pending ? ReclaimProgress::Deferred
@@ -2204,7 +2170,7 @@ public:
                 }
                 selection.commit(*next_release);
             }
-            if (retry_plan || (use_watermark && touches_named(selection.handles()))) return {};
+            if (retry_plan || (use_watermark && touches_named(selection.handles(), evaluation.settlement))) return {};
             if (evaluation.settlement) return ReclaimProgress::Deferred;
             auto permission = permit(selection.handles());
             if (!permission)
@@ -2215,20 +2181,48 @@ public:
         };
         if (watermark_assessment) {
             Evaluation watermark{.cursor = &cursor};
-            if (auto progress = trial(true, watermark)) return *progress;
+            if (auto progress = trial(session, cursor, current, *watermark_assessment, true, watermark)) return *progress;
         }
         bool settling, protected_named;
         {
             Evaluation actual{.cursor = &cursor};
-            if (auto progress = trial(false, actual)) return *progress;
+            if (auto progress = trial(session, cursor, current, current, false, actual)) return *progress;
             settling = actual.settling_named;
             protected_named = actual.protected_named;
         }
         const auto could_fit = [&](const Owner* promoted) {
-            Evaluation projected{.cursor = &cursor, .settlement = Settlement{promoted}};
-            if (!trial(false, projected)) return false;
-            waiting_for_checkpoint = true;
-            return true;
+            if constexpr (requires { session.project_reclaim(); }) {
+                auto view = session.project_reclaim();
+                ReclaimCursor decision{.victims = cursor.victims, .owners = cursor.owners,
+                    .admission = cursor.admission, .id = cursor.id,
+                    .ledger = std::make_unique<Ledger>(session, *cursor.ledger),
+                    .ledger_catalog_revision = cursor.ledger_catalog_revision,
+                    .rights = cursor.rights, .protected_points = cursor.protected_points};
+                auto need = current;
+                while (!need.feasible()) {
+                    if (need.impossible() || need.waiting()) return false;
+                    const auto step = [&](const ContextAssessment& target, bool watermark) {
+                        Evaluation projected{.cursor = &decision, .settlement = Settlement{promoted}, .view = &view};
+                        return trial(view, decision, need, target, watermark, projected);
+                    };
+                    std::optional<ReclaimProgress> progress;
+                    if (!cursor.admission && has_cold_allowed)
+                        if (auto wm = view.watermark_demand(need, active_lanes)) {
+                            auto target = view.assess(*wm);
+                            if (!target.feasible() && !target.waiting() && !target.impossible())
+                                progress = step(target, true);
+                        }
+                    if (!progress) progress = step(need, false);
+                    if (!progress) return false;
+                    // Direct retirement is quoted only for a complete placement. Each
+                    // other step dropped a Device or redundant Host replica in this view.
+                    if (*progress == ReclaimProgress::Deferred) break;
+                    need = view.assess(current.demand);
+                }
+                return waiting_for_checkpoint = true;
+            } else {
+                return false;
+            }
         };
         if (settling && could_fit(nullptr)) return ReclaimProgress::Deferred;
         if (protected_named && !cursor.admission && cursor.rights.purpose != ReclaimPurpose::OptionalWrite) {
@@ -2335,11 +2329,15 @@ private:
         return access;
     }
 
-    bool touches_named(std::span<const Handle> handles) const {
+    bool touches_named(std::span<const Handle> handles,
+                       const std::optional<Settlement>& settlement = {}) const {
         return std::ranges::any_of(handles, [&](Handle h) {
             const auto refs = references_.find(h);
             return refs != references_.end() && std::ranges::any_of(refs->second.owners,
-                [&](auto id) { return bool(find_owner(id)->gate); });
+                [&](auto id) {
+                    const auto& owner = *find_owner(id);
+                    return owner.gate && !(settlement && settlement->clears(owner));
+                });
         });
     }
 
@@ -2741,7 +2739,9 @@ private:
                                                   Evaluation& evaluation) const {
         if (!evaluation.host || evaluation.host->allowed != allowed)
             evaluation.host.emplace(
-                typename Evaluation::Host{allowed, session.plan_releases(allowed, {}, demand)});
+                typename Evaluation::Host{allowed, evaluation.read(session, [&](auto& v) {
+                    return v.plan_releases(allowed, {}, demand);
+                })});
         auto& host_cache = *evaluation.host;
         const auto& plan = host_cache.plan;
         if (!host_cache.measured_assessment ||
@@ -2749,7 +2749,9 @@ private:
             host_cache.measures.clear();
             host_cache.measures.reserve(plan.inventory->objects().size());
             for (const auto& object : plan.inventory->objects())
-                host_cache.measures.push_back(session.release_measure(object.released, assessment));
+                host_cache.measures.push_back(evaluation.read(session, [&](auto& v) {
+                    return v.release_measure(object.released, assessment);
+                }));
             host_cache.measured_assessment = assessment;
             host_cache.bounds.reset();
         }
@@ -2816,7 +2818,11 @@ private:
     }
 
     [[nodiscard]] std::span<const Handle> retained(Session& session, Evaluation& evaluation) const {
-        if (!evaluation.retained) { evaluation.retained = advertised(session); }
+        if (!evaluation.retained) {
+            evaluation.retained = advertised(session);
+            if (evaluation.view)
+                std::erase_if(*evaluation.retained, [&](Handle h) { return !evaluation.view->valid_checkpoint(h); });
+        }
         return *evaluation.retained;
     }
 
@@ -2875,10 +2881,16 @@ private:
 
     [[nodiscard]] Recovery& recovery(Session& session, Evaluation& evaluation) const {
         if (evaluation.cursor) prepare_ledger(session, *evaluation.cursor);
-        if (!evaluation.recovery)
-            evaluation.recovery.emplace(
-                session, retained(session, evaluation),
-                evaluation.cursor ? evaluation.cursor->ledger.get() : nullptr, costs_);
+        if (!evaluation.recovery) {
+            auto* ledger = evaluation.cursor ? evaluation.cursor->ledger.get() : nullptr;
+            if (evaluation.view) {
+                auto points = evaluation.view->recovery_points();
+                evaluation.recovery.emplace(session, retained(session, evaluation), ledger, costs_,
+                                            std::span<const RecoveryPoint<Handle>>{}, &points);
+            } else {
+                evaluation.recovery.emplace(session, retained(session, evaluation), ledger, costs_);
+            }
+        }
         if (evaluation.cursor && evaluation.cursor->admission) {
             auto& ledger = *evaluation.cursor->ledger;
             if (!ledger.initial_gain) {
@@ -2994,7 +3006,8 @@ private:
                     if (owner) {
                         const auto frontier = recovery_index.frontier(h);
                         for (const auto& point : owner->points) {
-                            if (removed(point.handle) || !recovery_index.contains(point.handle))
+                            if (removed(point.handle) || !recovery_index.contains(point.handle) ||
+                                (evaluation.view && !evaluation.view->valid_checkpoint(point.handle)))
                                 continue;
                             const auto candidate = recovery_index.frontier(point.handle);
                             if (candidate >= proof.proven_frontier && candidate <= frontier &&
@@ -3151,7 +3164,7 @@ private:
                                       Evaluation& evaluation,
                                       const ContextAssessment& target) const {
         auto& values      = recovery(session, evaluation);
-        const auto points = session.recovery_points(plan.released, plan.sources);
+        const auto points = evaluation.read(session, [&](auto& v) { return v.recovery_points(plan.released, plan.sources); });
         auto projection   = values.project(points);
         const ContextReleaseSet empty_release;
         const auto& host_released = [&]() -> const ContextReleaseSet& {
@@ -3168,10 +3181,13 @@ private:
                 cursor.ledger->revision,
                 {victims.begin(), victims.end()},
                 values.total_loss(victims),
-                price_context_transfer_requirements(costs_,
-                                                    session.demotion_work(plan, host_released)),
+                price_context_transfer_requirements(costs_, evaluation.read(session, [&](auto& v) {
+                    return v.demotion_work(plan, host_released);
+                })),
                 needs_budget(cursor, victims) || needs_budget(cursor, plan.sources),
-                action_cost(session.maintenance_work(session.assess(target.demand, released)))};
+                action_cost(session.maintenance_work(evaluation.read(session, [&](auto& v) {
+                    return v.assess(target.demand, released);
+                })))};
     }
 
     [[nodiscard]] std::uint64_t recovery_gain(Session& session, const Admission& admission,
@@ -3242,7 +3258,7 @@ private:
                           std::span<const Handle> excluded, std::optional<Admission> admission,
                           const ReclaimCursor& cursor, Evaluation& evaluation) const {
         const auto demand     = session.host_demand(write);
-        const auto assessment = session.assess(demand);
+        const auto assessment = evaluation.read(session, [&](auto& v) { return v.assess(demand); });
         if (assessment.feasible()) return std::vector<Handle>{};
         if (assessment.impossible() || assessment.waiting()) return std::nullopt;
         if (!admission && incoming) {
@@ -3284,7 +3300,7 @@ private:
                                                     *plan.inventory, plan.releases, admissions,
                                                     protected_sources, later_snapshots,
                                                     host_cache.measures);
-        while (!session.can_place_host(write, selection.released())) {
+        while (!evaluation.read(session, [&](auto& v) { return v.can_place_host(write, selection.released()); })) {
             const auto next = selection.best();
             if (!next) return std::nullopt;
             selection.commit(*next);

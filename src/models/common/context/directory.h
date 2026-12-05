@@ -227,19 +227,24 @@ public:
     }
 
     [[nodiscard]] ContextAssessment assess(const ContextDemand&,
-                                           const ContextReleaseSet& = {}) const;
+                                           const ContextReleaseSet& = {},
+                                           const RecordDomains::Projection* = nullptr) const;
     [[nodiscard]] std::optional<ContextDemand> watermark_demand(const ContextAssessment&,
-                                                                std::uint32_t active_lanes) const;
+        std::uint32_t active_lanes, const ContextReleaseSet& = {},
+        const RecordDomains::Projection* = nullptr) const;
     [[nodiscard]] bool device_needs_proactive_demote() const noexcept;
     [[nodiscard]] ContextReserveResult reserve(const ContextDemand&);
     [[nodiscard]] std::optional<ContextReservation>
     try_reserve_optional(const ContextDemand&, OptionalAdmissionWork* work = nullptr);
-    [[nodiscard]] std::size_t released_bytes(const ContextReleaseSet&) const;
+    [[nodiscard]] std::size_t released_bytes(const ContextReleaseSet&,
+                                             const RecordDomains::Projection* = nullptr) const;
     [[nodiscard]] std::vector<std::uint64_t> release_limits(const ContextAssessment&) const;
     [[nodiscard]] runtime::ContextReleaseMeasure release_measure(const ContextReleaseSet&,
-                                                                 const ContextAssessment&) const;
+                                                                 const ContextAssessment&,
+                                                                 const RecordDomains::Projection* = nullptr) const;
     [[nodiscard]] std::size_t useful_release_bytes(const ContextReleaseSet&,
-                                                   const ContextAssessment&) const;
+                                                   const ContextAssessment&,
+                                                   const RecordDomains::Projection* = nullptr) const;
     [[nodiscard]] ContextReleaseSet state_release(StateId) const;
     [[nodiscard]] ContextReleaseSet page_release(PageId) const;
     void append_page_release(PageId, ContextReleaseSet&) const;
@@ -284,7 +289,8 @@ private:
     void require_stable_addresses() const;
     ContextAssessment assess_impl(const ContextDemand&, const ContextReleaseSet&,
                                   OptionalAdmissionWork*,
-                                  ProtectedMetadataSegments* = nullptr) const;
+                                  ProtectedMetadataSegments* = nullptr,
+                                  const RecordDomains::Projection* = nullptr) const;
     std::optional<ContextReservation> reserve_assessed(const ContextDemand&,
                                                        OptionalAdmissionWork* = nullptr);
     [[nodiscard]] std::vector<RecordDemand> record_demand(const ContextDemand&) const;
