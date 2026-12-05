@@ -93,9 +93,11 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
     group->reserve_control_capacity(protocol::control_transport_limits(
         codec.control_budget(), setup.capacity(), setup.topology().ranks.size(), true));
     LoadSummary load;
-    if (needs_price_profile(options))
+    if (needs_price_profile(options)) {
         load.price_rank_profiles = rank_price_profiles(*group, prepared,
             std::chrono::milliseconds(options.deployment->connect_timeout_ms));
+        load.price_parallel_plan = price_profile::digest(setup.parallel_plan());
+    }
     activate_execution_group(*group, prepared,
                              std::chrono::milliseconds(options.deployment->connect_timeout_ms));
     auto executor =

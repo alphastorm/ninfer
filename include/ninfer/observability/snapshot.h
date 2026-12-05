@@ -161,6 +161,7 @@ struct LoadSummary {
     ContextCostSummary context_cost;
     // Present only for an explicit speculative price import/export, in physical rank order.
     std::vector<std::string> price_rank_profiles;
+    std::string price_parallel_plan;
 };
 
 struct RankDescriptor {

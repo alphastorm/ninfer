@@ -29,6 +29,7 @@ Json table_key(const CostModelConfig& c, const EngineOptions& o, const EngineDes
                const LoadSummary& load, std::span<const std::byte> artifact,
                std::span<const std::uint32_t> widths) {
     if (execution.ranks.empty() || load.prefill_signature.empty() ||
+        (execution.ranks.size() > 1 && load.price_parallel_plan.empty()) ||
         load.price_rank_profiles.size() != execution.ranks.size() ||
         std::ranges::any_of(load.price_rank_profiles, [](const auto& p) { return p.empty(); }))
         throw std::invalid_argument("cost table requires an identified executor and load plan");

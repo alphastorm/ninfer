@@ -17,6 +17,7 @@ public:
     [[nodiscard]] const auto& definition() const { return definition_; }
 
     [[nodiscard]] const auto& topology() const { return parallel_.topology; }
+    [[nodiscard]] const ParallelPlan& parallel_plan() const { return parallel_; }
 
     [[nodiscard]] Frontend frontend(const EngineOptions&) const;
     [[nodiscard]] std::vector<distributed::wire::Bytes> requests(const EngineOptions&,

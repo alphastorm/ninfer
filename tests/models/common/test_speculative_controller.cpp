@@ -1,5 +1,8 @@
 #include "models/common/speculative/calibration.h"
 #include "models/common/speculative/controller.h"
+#include "runtime/engine/rank_price_profile.h"
+#include "models/glm5next/program/planning.h"
+#include "distributed/communication.h"
 #include "ninfer/types.h"
 #include "fixtures/durable/posix_test.h"
 
@@ -164,6 +167,17 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
     base.execution.ranks = {{.hardware = "GPU A"}, {.rank = 1, .node = 1, .hardware = "GPU A"}};
     base.execution.placements = {{0, {0, 1}}};
     base.load.prefill_signature = "resident";
+    base.load.price_parallel_plan = "same parallel plan";
+    glm5next::ExecutionPlan plan{};
+    plan.shape.index_format = KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0;
+    distributed::ResolvedGroupRoute group{{}, {
+        {{{distributed::Collective::AllReduce, DType::BF16, 64, 1024, 64},
+          CommunicationBackend::Native}}, CommunicationBackend::Native}};
+    auto& routes = group.routing;
+    const auto rank = [&] {
+        return runtime::rank_price_profile(runtime::PriceDevice{}, plan, price_profile::digest(group));
+    };
+    base.load.price_rank_profiles = {rank(), rank()};
     base.load.ple = PleLoadSummary{ResolvedPlePlacement::Device, 4096};
     const std::array artifact{std::byte{42}};
     const std::array widths{1U, 4U, 8U};
@@ -210,6 +224,21 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
         change(other);
         mismatch(base, other);
     }
+    // Change only the resolved worker plan, not requested options, topology or GPU.
+    {
+        auto other = base;
+        plan.shape.index_format = KvCacheVectorFormat::BFloat16;
+        other.load.price_rank_profiles[1] = rank();
+        mismatch(base, other);
+        plan.shape.index_format = KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0;
+        routes.collectives.front().backend = CommunicationBackend::Nccl;
+        other.load.price_rank_profiles[1] = rank();
+        mismatch(base, other);
+        routes.collectives.front().backend = CommunicationBackend::Native;
+        routes.peers = CommunicationBackend::Nccl;
+        other.load.price_rank_profiles[1] = rank();
+        mismatch(base, other);
+    }
     for (const auto a : {ResolvedPlePlacement::Device, ResolvedPlePlacement::Host})
         for (const auto b : {ResolvedPlePlacement::Host, ResolvedPlePlacement::Disk}) {
             if (a == b) continue;
@@ -230,6 +259,7 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
     }
     for (const auto corrupt : {
              +[](nlohmann::json& j) { j["format"] = "ninfer.speculative-cost.v1"; },
+             +[](nlohmann::json& j) { j["format"] = "ninfer.speculative-cost.v2"; },
              +[](nlohmann::json& j) { j.erase("weights"); },
              +[](nlohmann::json& j) { j["weights"].erase(0); },
              +[](nlohmann::json& j) { j["weights"][0] = -0.1; },

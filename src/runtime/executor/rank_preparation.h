@@ -222,19 +222,17 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
             if (!accepted || capacity != allocated_capacity)
                 throw std::logic_error("rank price profile requires an accepted plan");
             price_profile::Fingerprint transport;
-            transport.append(topology);
             for (const auto& g : topology.groups) {
                 if (std::ranges::find(g.members, connection.bootstrap().identity.rank) ==
                     g.members.end()) continue;
                 const auto& route = connection.communication().group(g.id);
-                transport.append(route.requirements());
-                transport.append(route.routing());
-                transport.append(route.supports_graph_gating());
+                transport.append(route.execution_route());
             }
             wire::Encoder out;
             out.u64(topology.plan);
             out.u32(attempt);
-            out.string(rank_price_profile(device, preparing->price_plan(), transport.finish()));
+            out.string(rank_price_profile(price_device(device), preparing->price_plan(),
+                                          transport.finish()));
             connection.send(wire::Kind::Allocated, std::move(out).take());
             continue;
         }

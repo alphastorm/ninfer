@@ -186,7 +186,8 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     const auto& definition = setup.definition()->resource_stats();
     LoadSummary load;
     if (needs_price_profile(options))
-        load.price_rank_profiles.push_back(rank_price_profile(*device, instance->program->plan()));
+        load.price_rank_profiles.push_back(
+            rank_price_profile(price_device(*device), instance->program->plan()));
     load.architecture           = models::architecture_name(setup.architecture());
     load.model_name             = setup.definition()->info().name;
     load.prefill_signature      = setup.prefill_signature(options.prefill_chunk);

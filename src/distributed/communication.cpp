@@ -126,7 +126,7 @@ void validate_communication_preparation(const ExecutionTopology& topology,
     }
 }
 
-struct Group::Impl {
+struct Group::Impl : ResolvedGroupRoute {
     enum class State { Created, Prepared, Selected, Connected, Ready, Closed };
 
     struct BackendState {
@@ -169,9 +169,6 @@ struct Group::Impl {
     Device device;
     std::shared_ptr<std::atomic<bool>> stop;
     State state = State::Created;
-    GroupRequirements requirements;
-    GroupRouting routing;
-    bool graph_gating = false;
     std::vector<BackendState> backends;
     CommunicationGraphWork* capture = nullptr;
 };
@@ -188,8 +185,7 @@ std::uint32_t Group::size() const noexcept { return impl_->description.members.s
 
 Device Group::device() const noexcept { return impl_->device; }
 
-const GroupRequirements& Group::requirements() const noexcept { return impl_->requirements; }
-const GroupRouting& Group::routing() const noexcept { return impl_->routing; }
+const ResolvedGroupRoute& Group::execution_route() const noexcept { return *impl_; }
 
 CommunicationStatistics Group::statistics() const {
     CommunicationStatistics out{id(), size(), {}};

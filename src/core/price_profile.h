@@ -5,6 +5,7 @@
 #include <bit>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -12,6 +13,7 @@
 #include <tuple>
 #include <type_traits>
 #include <variant>
+#include <vector>
 
 namespace ninfer::price_profile {
 
@@ -58,6 +60,15 @@ template<class T> constexpr bool is_variant = false;
 template<class... T> constexpr bool is_variant<std::variant<T...>> = true;
 template<class T> constexpr bool is_callback = false;
 template<class R, class... A> constexpr bool is_callback<std::function<R(A...)>> = true;
+template<class T> constexpr bool is_sequence = std::is_array_v<T>;
+template<class T, std::size_t N> constexpr bool is_sequence<std::array<T, N>> = true;
+template<class T, std::size_t N> constexpr bool is_sequence<std::span<T, N>> = true;
+template<class T, class A> constexpr bool is_sequence<std::vector<T, A>> = true;
+template<class K, class V, class C, class A>
+constexpr bool is_sequence<std::map<K, V, C, A>> = true;
+template<class T> constexpr bool is_tuple = false;
+template<class... T> constexpr bool is_tuple<std::tuple<T...>> = true;
+template<class A, class B> constexpr bool is_tuple<std::pair<A, B>> = true;
 
 class Fingerprint {
     crypto::Sha256 hash_;
@@ -90,10 +101,10 @@ public:
             tag(value ? '+' : '0'); if (value) append(*value);
         } else if constexpr (is_variant<T>) {
             tag('v'); number(value.index()); std::visit([&](const auto& v) { append(v); }, value);
-        } else if constexpr (std::ranges::sized_range<T>) {
+        } else if constexpr (is_sequence<T>) {
             tag('r'); number(std::ranges::size(value));
             for (const auto& v : value) append(v);
-        } else if constexpr (requires { std::tuple_size<T>::value; }) {
+        } else if constexpr (is_tuple<T>) {
             tag('t'); number(std::tuple_size_v<T>);
             std::apply([&](const auto&... v) { (append(v), ...); }, value);
         } else if constexpr (std::is_aggregate_v<T>) {
