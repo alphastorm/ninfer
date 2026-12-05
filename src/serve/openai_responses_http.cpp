@@ -151,9 +151,7 @@ void redact_input_image_urls(Json& item) {
         }
     };
     if (item.contains("content")) { redact_parts(item["content"]); }
-    if (item.value("type", "") == "function_call_output" && item.contains("output")) {
-        redact_parts(item["output"]);
-    }
+    if (item.contains("output")) { redact_parts(item["output"]); }
 }
 
 std::string path_response_id(const httplib::Request& request) {

@@ -427,6 +427,11 @@ int main() {
                   default_thinking_start.find("unresolved") == std::string::npos,
               "default thinking state leaks an internal resolution detail");
     const Json started = Json::parse(format_request_start_json("serve-test", 2000, context));
+    auto forced = context;
+    forced.tool_choice.mode = ToolChoiceMode::Required;
+    failures += check(Json::parse(format_request_start_json("serve-test", 2000, forced))
+                              .at("request").at("tool_choice") == "required",
+                      "required tool policy was not recorded");
     failures +=
         check(started.at("request").at("request_id") == 7, "request id missing from start record");
     failures += check(started.at("request").at("client_identity") == Json{{"session_sha256", *request.client_session_sha256},
