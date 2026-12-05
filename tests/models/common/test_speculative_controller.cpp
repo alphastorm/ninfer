@@ -3,6 +3,8 @@
 #include "ninfer/types.h"
 #include "fixtures/durable/posix_test.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -150,6 +152,102 @@ double resident_latency(const CostQuery& q) {
            .03 * q.mtp_steps;
 }
 
+void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
+    durable_test::Temp dir;
+    const auto path = dir.path / "prices.json";
+    struct Profile {
+        EngineOptions options;
+        EngineDescription execution;
+        LoadSummary load;
+    };
+    Profile base;
+    base.execution.ranks = {{.hardware = "GPU A"}, {.rank = 1, .node = 1, .hardware = "GPU A"}};
+    base.execution.placements = {{0, {0, 1}}};
+    base.load.prefill_signature = "resident";
+    base.load.ple = PleLoadSummary{ResolvedPlePlacement::Device, 4096};
+    const std::array artifact{std::byte{42}};
+    const std::array widths{1U, 4U, 8U};
+    const auto save = [&](const Profile& p) {
+        auto options = p.options;
+        options.save_speculative_cost_table = path;
+        measured.pin_startup_table(options, p.execution, p.load, artifact, widths);
+    };
+    SpeculativeCostModel loaded(measured.config());
+    const auto load = [&](const Profile& p, std::byte id = std::byte{42}) {
+        auto options = p.options;
+        options.speculative_cost_table = path;
+        loaded.pin_startup_table(options, p.execution, p.load, std::array{id}, widths);
+    };
+    const auto must_refuse = [](auto attempt) {
+        try { attempt(); } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error("accepted incompatible or malformed measured costs");
+    };
+    save(base);
+    load(base);
+    const auto price = measured.predict_ms(query);
+    measured.observe_retired_step(query, .01 * price);
+    loaded.observe_retired_step(query, 100.0 * price);
+    require(measured.predict_ms(query) == price && loaded.predict_ms(query) == price &&
+                loaded.weights() == measured.weights(),
+            "measured prices did not round-trip or were changed by online timing");
+    must_refuse([&] { load(base, std::byte{43}); });
+    // Each direction imports a genuine export, not a hand-edited key.
+    const auto mismatch = [&](const Profile& a, const Profile& b) {
+        for (const auto [from, to] : {std::pair{&a, &b}, std::pair{&b, &a}}) {
+            std::filesystem::remove(path);
+            save(*from);
+            must_refuse([&] { load(*to); });
+        }
+    };
+    for (const auto change : {
+             +[](Profile& p) { p.execution.ranks[1].hardware = "GPU B"; },
+             +[](Profile& p) { p.execution.ranks[1].tp = {1, 2}; },
+             +[](Profile& p) { p.execution.placements = {{0, {0}}, {1, {1}}}; },
+             +[](Profile& p) { p.load.prefill_signature = "host-experts"; },
+             +[](Profile& p) { p.execution.swa_kv_cache = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0; },
+         }) {
+        auto other = base;
+        change(other);
+        mismatch(base, other);
+    }
+    for (const auto a : {ResolvedPlePlacement::Device, ResolvedPlePlacement::Host})
+        for (const auto b : {ResolvedPlePlacement::Host, ResolvedPlePlacement::Disk}) {
+            if (a == b) continue;
+            auto left = base, right = base; // Both requests use Auto.
+            left.load.ple->placement = a;
+            right.load.ple->placement = b;
+            mismatch(left, right);
+        }
+    std::filesystem::remove(path);
+    auto missing = base;
+    missing.execution.ranks[1].hardware.clear();
+    must_refuse([&] { save(missing); });
+    save(base);
+    const auto valid = nlohmann::json::parse(durable_test::read(path));
+    for (const auto& bytes : {std::string("{"), std::string("{}"), std::string(8193, ' ')}) {
+        durable_test::write(path, bytes);
+        must_refuse([&] { load(base); });
+    }
+    for (const auto corrupt : {
+             +[](nlohmann::json& j) { j["format"] = "ninfer.speculative-cost.v1"; },
+             +[](nlohmann::json& j) { j.erase("weights"); },
+             +[](nlohmann::json& j) { j["weights"].erase(0); },
+             +[](nlohmann::json& j) { j["weights"][0] = -0.1; },
+             +[](nlohmann::json& j) { j["weights"][0] = true; },
+         }) {
+        auto invalid = valid;
+        corrupt(invalid);
+        durable_test::write(path, invalid.dump());
+        must_refuse([&] { load(base); });
+    }
+    durable_test::write(path, "existing operator file");
+    try {
+        save(base);
+        throw std::runtime_error("export replaced an existing file");
+    } catch (const std::filesystem::filesystem_error&) {}
+    require(durable_test::read(path) == "existing operator file", "failed export damaged the file");
+}
+
 void cost_fit_and_online() {
     const Rounds mtp({Backend::Mtp, 7, 2, 256, 8});
     SpeculativeCostModel model(mtp.config);
@@ -205,27 +303,7 @@ void cost_fit_and_online() {
     auto second_fit = SpeculativeCostModel(mtp.config);
     second_fit.fit(anchors);
     require(model.weights() == second_fit.weights(), "startup fit was nondeterministic");
-    {
-        durable_test::Temp dir;
-        EngineOptions options;
-        options.save_speculative_cost_table = dir.path / "prices.json";
-        const std::array artifact{std::byte{42}};
-        const std::array widths{1U, 4U, 8U};
-        second_fit.pin_startup_table(options, artifact, widths);
-        options.speculative_cost_table = std::exchange(options.save_speculative_cost_table, {});
-        SpeculativeCostModel loaded(mtp.config);
-        loaded.pin_startup_table(options, artifact, widths);
-        const auto price = model.predict_ms(q);
-        second_fit.observe_retired_step(q, .01 * price);
-        loaded.observe_retired_step(q, 100.0 * price);
-        require(second_fit.predict_ms(q) == price && loaded.predict_ms(q) == price &&
-                    loaded.weights() == model.weights(),
-                "measured prices did not round-trip or were changed by online timing");
-        try {
-            loaded.pin_startup_table(options, std::array{std::byte{43}}, widths);
-            throw std::runtime_error("accepted costs measured for another artifact");
-        } catch (const std::invalid_argument&) {}
-    }
+    pinned_tables(second_fit, q);
     check_monotone(model);
     for (const auto batch : {8u, 16u})
         for (const auto depth : {0u, 1u, 3u, 7u})

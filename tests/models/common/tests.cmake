@@ -73,7 +73,7 @@ ninfer_add_test(ninfer_speculative_round_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_round_plan.cpp"
   LIBRARIES ninfer_model_control)
 ninfer_add_test(ninfer_speculative_controller_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_controller.cpp")
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_controller.cpp" LIBRARIES ninfer::json)
 if(NINFER_ENABLE_DISTRIBUTED)
   target_link_libraries(ninfer_speculative_controller_test PRIVATE ninfer_model_control)
 else()

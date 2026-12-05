@@ -67,7 +67,8 @@ public:
     using Clock              = std::chrono::steady_clock;
 
     EngineCore(Instance& instance, const EngineOptions& options,
-               ContextMachineCostModel context_cost)
+               ContextMachineCostModel context_cost, const EngineDescription& execution = {},
+               const LoadSummary& load = {})
         : instance_(instance), max_context_(options.max_context),
           max_concurrency_(options.max_concurrency),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
@@ -113,7 +114,7 @@ public:
         std::promise<std::optional<SpeculativeStartupSummary>> startup;
         auto started = startup.get_future();
         worker_ =
-            std::thread([this, &options, &observer = options.startup_observer,
+            std::thread([this, &options, &execution, &load, &observer = options.startup_observer,
                          startup = std::move(startup)]() mutable {
                 try {
                     instance_.executor->bind_to_current_thread();
@@ -124,7 +125,7 @@ public:
                             std::fprintf(stderr, "warning: GPU keep-warm disabled: %s\n", error.what());
                         }
                     }
-                    auto summary = prepare_speculative_startup(options, observer);
+                    auto summary = prepare_speculative_startup(options, execution, load, observer);
                     StartupPhaseScope phase(observer, StartupPhase::EngineFinalize);
                     publish_runtime_stats();
                     phase.complete();
@@ -818,8 +819,8 @@ private:
     void worker_loop() noexcept;
 
     std::optional<SpeculativeStartupSummary>
-    prepare_speculative_startup(const EngineOptions& engine,
-                                const StartupObserver& observer) {
+    prepare_speculative_startup(const EngineOptions& engine, const EngineDescription& execution,
+                                const LoadSummary& load_summary, const StartupObserver& observer) {
         const auto& options = engine.speculative;
         const bool load = !engine.speculative_cost_table.empty();
         const bool save = !engine.save_speculative_cost_table.empty();
@@ -843,7 +844,8 @@ private:
         if (load || save) {
             if constexpr (requires { instance_.definition->artifact_id(); }) {
                 instance_.session->startup_cost_model().pin_startup_table(
-                    engine, instance_.definition->artifact_id(), summary.target_widths);
+                    engine, execution, load_summary, instance_.definition->artifact_id(),
+                    summary.target_widths);
             } else {
                 throw std::logic_error("a speculative cost table requires an identified model");
             }

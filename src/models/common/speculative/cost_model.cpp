@@ -1,5 +1,6 @@
 #include "models/common/speculative/cost_model.h"
 
+#include "models/common/frontend/digest.h"
 #include "models/common/speculative/cost_query.h"
 #include "ninfer/types.h"
 
@@ -24,7 +25,8 @@ bool usable_time(double total_ms) { return total_ms > 0.0 && std::isfinite(total
 
 using Json = nlohmann::json;
 
-Json table_key(const CostModelConfig& c, const EngineOptions& o, std::span<const std::byte> artifact,
+Json table_key(const CostModelConfig& c, const EngineOptions& o, const EngineDescription& execution,
+               const LoadSummary& load, std::span<const std::byte> artifact,
                std::span<const std::uint32_t> widths) {
     std::string id;
     constexpr std::string_view digits = "0123456789abcdef";
@@ -33,13 +35,33 @@ Json table_key(const CostModelConfig& c, const EngineOptions& o, std::span<const
         id += digits[n >> 4];
         id += digits[n & 15];
     }
+    if (execution.ranks.empty() || load.prefill_signature.empty())
+        throw std::invalid_argument("cost table requires an identified executor and load plan");
+    const auto coordinate = [](ParallelCoordinate c) { return Json::array({c.rank, c.size}); };
+    Json ranks = Json::array(), placements = Json::array();
+    for (const auto& r : execution.ranks) {
+        if (r.hardware.empty())
+            throw std::invalid_argument("cost table requires an identified GPU for every rank");
+        // Ordinals are process-local; the hardware class and rank's role are not.
+        ranks.push_back({r.rank, r.node, r.hardware, r.shared_physical_memory, coordinate(r.tp),
+                         coordinate(r.ep), coordinate(r.dp), coordinate(r.pp), coordinate(r.adp)});
+    }
+    for (const auto& p : execution.placements) placements.push_back({p.id, p.attention_ranks});
+    // Keep pins bounded even for many ranks or a per-layer expert-priority override.
+    const auto digest = [](const Json& j) { return frontend::sha256_hex(frontend::sha256(j.dump())); };
     return {{"artifact", id}, {"backend", c.backend}, {"draft_tokens", c.max_drafts},
             {"owners", c.owner_count}, {"experts", c.num_experts},
             {"experts_per_token", c.experts_per_token}, {"hybrid_max_tokens", c.hybrid_max_tokens},
             {"proposal_head", o.speculative.proposal_head}, {"graph", o.use_cuda_graph},
+            {"topology", digest(Json::array({std::move(ranks), std::move(placements)}))},
+            {"load_plan", load.prefill_signature}, {"cuda_sync_mode", load.cuda_sync_mode},
+            {"expert_priority", o.moe.expert_priority ? Json(digest(*o.moe.expert_priority)) : Json(nullptr)},
+            {"ple", load.ple ? Json(load.ple->placement) : Json(nullptr)},
+            {"prefill_chunk", execution.prefill_chunk}, {"gpu_timing", o.observability.gpu_timing},
             {"max_context", o.max_context}, {"max_concurrency", o.max_concurrency},
             {"target_widths", std::vector<std::uint32_t>(widths.begin(), widths.end())},
-            {"kv_cache", o.kv_cache}, {"linear_state_dtype", o.linear_state_dtype}};
+            {"kv_cache", execution.kv_cache}, {"swa_kv_cache", execution.swa_kv_cache},
+            {"linear_state_dtype", execution.linear_state_dtype}};
 }
 
 // Publish a complete document without replacing an operator's existing pin or another export.
@@ -287,10 +309,12 @@ void SpeculativeCostModel::observe_retired_step(const CostQuery& q, double total
 }
 
 void SpeculativeCostModel::pin_startup_table(const EngineOptions& options,
+                                            const EngineDescription& execution,
+                                            const LoadSummary& load,
                                             std::span<const std::byte> artifact,
                                             std::span<const std::uint32_t> widths) {
-    constexpr std::string_view format = "ninfer.speculative-cost.v1";
-    const auto key = table_key(config_, options, artifact, widths);
+    constexpr std::string_view format = "ninfer.speculative-cost.v2";
+    const auto key = table_key(config_, options, execution, load, artifact, widths);
     if (!options.save_speculative_cost_table.empty()) {
         if (!calibration_.fitted)
             throw std::runtime_error("cannot export a speculative cost table without a measured fit");
@@ -304,15 +328,21 @@ void SpeculativeCostModel::pin_startup_table(const EngineOptions& options,
         file.read(bytes.data(), bytes.size());
         if (!file.eof() || file.bad())
             throw std::invalid_argument("unreadable or oversized speculative cost table");
-        const auto doc = Json::parse(bytes.begin(), bytes.begin() + file.gcount());
-        if (doc.at("format") != format || doc.at("key") != key)
+        const auto doc = Json::parse(bytes.begin(), bytes.begin() + file.gcount(), nullptr, false);
+        if (!doc.contains("format") || doc["format"] != format || !doc.contains("key") ||
+            doc["key"] != key)
             throw std::invalid_argument("incompatible speculative cost table");
-        const auto& coefficients = doc.at("weights");
-        if (!coefficients.is_array() || coefficients.size() != weights_.size())
+        const auto coefficients = doc.find("weights");
+        if (coefficients == doc.end() || !coefficients->is_array() ||
+            coefficients->size() != weights_.size())
             throw std::invalid_argument("invalid speculative cost table dimensions");
-        const auto weights = coefficients.get<Features>();
-        if (!std::ranges::all_of(weights, [](double w) { return w >= 0 && std::isfinite(w); }))
-            throw std::invalid_argument("invalid speculative cost table coefficient");
+        Features weights;
+        for (std::size_t i = 0; i < weights.size(); ++i) {
+            const auto& value = (*coefficients)[i];
+            if (!value.is_number() || !std::isfinite(weights[i] = value.get<double>()) ||
+                weights[i] < 0)
+                throw std::invalid_argument("invalid speculative cost table coefficient");
+        }
         weights_ = weights;
         calibration_ = {.fitted = true};
     }

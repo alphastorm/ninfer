@@ -162,6 +162,9 @@ that calibration and uses the configured window subject to request and capacity 
 To repeat greedy runs without timing-dependent verification geometry, run once with
 `--spec-length-policy adaptive --save-spec-cost-table costs.json`. Use `--spec-cost-table costs.json`
 instead of the save flag in subsequent runs with the same artifact and execution configuration.
+The fit is bound to the GPU class and topology of the participating ranks, the resolved load plan
+(including expert offload and PLE placement), and the cache and state representations. Regenerate
+the table if any of those change; older tables without this information are rejected.
 Requests still adapt to draft confidence, available capacity, and accepted tokens. Pinning does not
 promise identical results across different batch membership, hardware, or model builds. The table
 is optional; an incompatible or malformed input is an error, not a request to recalibrate.

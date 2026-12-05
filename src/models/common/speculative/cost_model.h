@@ -6,7 +6,9 @@
 #include <array>
 
 namespace ninfer {
+struct EngineDescription;
 struct EngineOptions;
+struct LoadSummary;
 }
 
 namespace ninfer::models::speculative {
@@ -74,7 +76,8 @@ public:
     [[nodiscard]] const Features& weights() const noexcept { return weights_; }
 
     void fit(std::span<const TimedCostAnchor>, double elapsed_ms = 0.0);
-    void pin_startup_table(const EngineOptions&, std::span<const std::byte> artifact,
+    void pin_startup_table(const EngineOptions&, const EngineDescription&, const LoadSummary&,
+                           std::span<const std::byte> artifact,
                            std::span<const std::uint32_t> target_widths);
     [[nodiscard]] double base_predict_ms(const CostQuery&) const;
     [[nodiscard]] double predict_ms(const CostQuery&) const;
