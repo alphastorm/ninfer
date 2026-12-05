@@ -375,6 +375,19 @@ void HttpServer::stop_stats_reporter() {
     stats_thread_.join();
 }
 
+void register_checkpoint_routes(httplib::Server& server) {
+    const auto unavailable = [](const httplib::Request&, httplib::Response& res) {
+        write_openai_error(res, {.status = 503, .type = "server_error",
+            .message = "Durable checkpoints are unavailable in this build", .code = "checkpoints_unavailable"});
+        res.set_header("Cache-Control", "no-store");
+    };
+    server.Post("/v1/ninfer/checkpoints", unavailable);
+    server.Get("/v1/ninfer/checkpoints/status", unavailable);
+    server.Get(R"(/v1/ninfer/checkpoints/([0-9a-f]{64})/status)", unavailable);
+    server.Delete("/v1/ninfer/checkpoints", unavailable);
+    server.Delete(R"(/v1/ninfer/checkpoints/([0-9a-f]{64}))", unavailable);
+}
+
 void HttpServer::register_routes() {
     server_.set_error_handler([this](const httplib::Request& request, httplib::Response& response) {
         return handle_unrendered_http_error(options_, request, response);
@@ -476,16 +489,7 @@ void HttpServer::register_routes() {
         res.set_content(format_status_json(options_, service_->engine_options(), public_model_id_,
             service_->description(), service_->startup_report().load, snapshot.runtime, available), "application/json");
     });
-    const auto unavailable = [](const httplib::Request&, httplib::Response& res) {
-        write_openai_error(res, {.status = 503, .type = "server_error",
-            .message = "Durable checkpoints are unavailable in this build", .code = "checkpoints_unavailable"});
-        res.set_header("Cache-Control", "no-store");
-    };
-    server_.Post("/v1/ninfer/checkpoints", unavailable);
-    server_.Get("/v1/ninfer/checkpoints/status", unavailable);
-    server_.Get(R"(/v1/ninfer/checkpoints/([0-9a-f]{64})/status)", unavailable);
-    server_.Delete("/v1/ninfer/checkpoints", unavailable);
-    server_.Delete(R"(/v1/ninfer/checkpoints/([0-9a-f]{64}))", unavailable);
+    register_checkpoint_routes(server_);
     register_monitor_routes();
     server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
         const bool available = service_ != nullptr && service_->is_available();

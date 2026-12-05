@@ -1,4 +1,5 @@
 #include "serve/operational_log.h"
+#include "serve/cache_observations.h"
 #include "product/statistics.h"
 
 #include "product/logging/pretty_format.h"
@@ -88,23 +89,6 @@ const char* finish_reason_name(ninfer::FinishReason reason) noexcept {
     return "unknown";
 }
 
-const char* prefix_reuse_path_name(ninfer::PrefixReusePath path) noexcept {
-    switch (path) {
-    case ninfer::PrefixReusePath::Root:
-        return "root";
-    case ninfer::PrefixReusePath::Checkpoint:
-        return "checkpoint";
-    case ninfer::PrefixReusePath::PrivateEndpoint:
-        return "private_endpoint";
-    case ninfer::PrefixReusePath::PrivateInputReplay:
-        return "private_input_replay";
-    case ninfer::PrefixReusePath::PrivateLongAnchor:
-        return "private_long_anchor";
-    case ninfer::PrefixReusePath::SharedStablePrefix:
-        return "shared_stable_prefix";
-    }
-    return "unknown";
-}
 
 std::string_view requested_effort_name(const RequestLogContext& context) noexcept {
     if (context.requested_reasoning_effort)

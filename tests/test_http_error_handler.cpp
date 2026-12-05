@@ -9,6 +9,7 @@
 
 #include <iostream>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -117,6 +118,29 @@ int main() {
     catch (const std::runtime_error&) { entropy_refused = true; }
     failures += check(entropy_refused, "failed cryptographic entropy used a predictable fallback");
 
+    {
+        httplib::Server server;
+        register_checkpoint_routes(server);
+        const int port = server.bind_to_any_port("127.0.0.1");
+        if (port < 0) return check(false, "cannot bind checkpoint route test");
+        std::thread worker([&] { server.listen_after_bind(); });
+        server.wait_until_ready();
+        httplib::Client client("127.0.0.1", port);
+        const std::string base = "/v1/ninfer/checkpoints";
+        const auto unavailable = [&](const httplib::Result& result) {
+            const auto body = result ? Json::parse(result->body, nullptr, false) : Json();
+            return result && result->status == 503 && body.is_object() && body.contains("error") &&
+                body["error"].value("code", "") == "checkpoints_unavailable" &&
+                result->get_header_value("Cache-Control") == "no-store";
+        };
+        failures += check(unavailable(client.Get(base + "/status")) &&
+            unavailable(client.Get(base + "/" + session + "/status")) &&
+            unavailable(client.Post(base, "{}", "application/json")) &&
+            unavailable(client.Delete(base)) && unavailable(client.Delete(base + "/" + session)),
+            "disabled checkpoints must return an explicit, non-cacheable unavailable result on every route");
+        server.stop();
+        worker.join();
+    }
     ServeOptions options;
     options.max_request_bytes = 1234;
 

@@ -1,4 +1,5 @@
 #include "serve/request_log.h"
+#include "serve/cache_observations.h"
 #include "ninfer/build_info.h"
 #include "product/statistics.h"
 #include "product/constraint_observation.h"
@@ -115,24 +116,6 @@ const char* context_capacity_mode_name(ninfer::ContextCapacityMode mode) {
 
 const char* proposal_head_name(ninfer::ProposalHead proposal) {
     return proposal == ninfer::ProposalHead::Optimized ? "optimized" : "full";
-}
-
-const char* prefix_reuse_path_name(ninfer::PrefixReusePath path) {
-    switch (path) {
-    case ninfer::PrefixReusePath::Root:
-        return "root";
-    case ninfer::PrefixReusePath::Checkpoint:
-        return "checkpoint";
-    case ninfer::PrefixReusePath::PrivateEndpoint:
-        return "private_endpoint";
-    case ninfer::PrefixReusePath::PrivateInputReplay:
-        return "private_input_replay";
-    case ninfer::PrefixReusePath::PrivateLongAnchor:
-        return "private_long_anchor";
-    case ninfer::PrefixReusePath::SharedStablePrefix:
-        return "shared_stable_prefix";
-    }
-    return "unknown";
 }
 
 Json event_base(const std::string& server_instance_id, std::uint64_t timestamp, const char* event) {
@@ -649,14 +632,7 @@ format_request_scheduling_json(const std::string& server_instance_id,
 std::string format_status_json(const product::ServeOptions& options, const EngineOptions& engine,
                                const std::string& public_model_id, const EngineDescription& description,
                                const LoadSummary& load, const RuntimeStats& runtime, bool available) {
-    std::uint64_t device_states = 0, host_states = 0, host_history_bytes = 0;
-    for (const auto& resource : runtime.context_resources) {
-        if (!resource.history_pool) {
-            (resource.domain == ContextMemoryDomain::Host ? host_states : device_states) += resource.live_records;
-        } else if (resource.domain == ContextMemoryDomain::Host) {
-            host_history_bytes += resource.live_bytes;
-        }
-    }
+    const auto [device_states, host_states, host_history_bytes] = cache_resource_occupancy(runtime);
     Json acceptance_ratio = nullptr;
     if (runtime.speculative_draft_tokens != 0) {
         acceptance_ratio = static_cast<double>(runtime.speculative_accepted_tokens) /

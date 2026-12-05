@@ -88,8 +88,15 @@ int main() {
     observations.first_token(1, {.prepare_seconds = 0.05, .elapsed_since_submit_seconds = 0.2});
     running.runtime.speculative_attempted_per_position = {11, 7};
     running.runtime.speculative_accepted_per_position = {8, 3};
+    running.runtime.context_resources = {{.domain = ContextMemoryDomain::Device, .live_records = 3},
+        {.domain = ContextMemoryDomain::Host, .live_records = 2},
+        {.domain = ContextMemoryDomain::Host, .history_pool = 0, .live_records = 6, .live_bytes = 8192}};
     const auto live =
         metrics.render(observations.normalize(running), observations.snapshot(), true);
+    check(live.find("ninfer_device_state_used_slots 3\n") != std::string::npos &&
+          live.find("ninfer_host_state_images 2\n") != std::string::npos &&
+          live.find("ninfer_host_kv_used_bytes 8192\n") != std::string::npos,
+          "state and KV physical resource gauges must remain disjoint");
     check(live.find("ninfer_spec_decode_position_tokens_total{position=\"0\",kind=\"attempted\"} 3\n") != std::string::npos &&
           live.find("ninfer_spec_decode_position_tokens_total{position=\"1\",kind=\"accepted\"} 1\n") != std::string::npos,
           "draft positions must exclude pre-service verification work");

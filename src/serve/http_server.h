@@ -43,6 +43,9 @@ void resolve_http_client_identity(const httplib::Request& request, bool authenti
 void apply_client_session_header(const httplib::Request& request, bool authentication_configured,
                                  GenerationRequest& generation);
 
+// The availability of checkpoint services is independent of route discovery.
+void register_checkpoint_routes(httplib::Server& server);
+
 class HttpServer {
 public:
     HttpServer(product::ServeOptions options, std::shared_ptr<spdlog::logger> logger);
