@@ -41,6 +41,17 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
     if (decision && decision->sequence != *request->sequence) { decision.reset(); }
     if (checkpoint_boundary()) return false;
     CheckpointPressure::Selection selecting(resources_.pressure, request->id, CheckpointPressure::Purpose::Capture);
+    const auto reserve_with_victims = [&](std::span<const Checkpoint> victims, CaptureStorage storage,
+                                          auto&& retire) {
+        return resources_.try_destructive(victims, [&] {
+            const auto retry = instance_.session->prepare_capture(*request->sequence, victims, storage);
+            if (retry && !retry->retired_points.empty()) {
+                retire(retry->retired_points);
+                request_admission_check();
+            }
+            return retry && retry->reserved;
+        });
+    };
     while (const auto capture = instance_.session->prepare_capture(*request->sequence)) {
         if (scheduler_.progress_owner()) {
             instance_.session->skip_capture(*request->sequence);
@@ -68,8 +79,15 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                 continue;
             }
         }
-        // Native zero-copy capture with available storage needs no catalog evaluation.
-        if (capture->reserved && !decision && !resources_.action_cost(cost.work)) return true;
+        // Available storage needs no full-catalog ledger: verify exact payback against
+        // only matching prefix ancestors in O(depth).
+        if (capture->reserved && !decision) {
+            if (resources_.affords_reserved_capture(*instance_.session, *request->base_plan,
+                                                    capture->frontier, cost))
+                return true;
+            instance_.session->skip_capture(*request->sequence);
+            continue;
+        }
         if (!capture->reserved && !allow_reclaim) {
             // A piggyback capture can use an in-place reservation without starting
             // maintenance or transfers to acquire one.
@@ -82,6 +100,57 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
             instance_.session->capture_is_input(*request->sequence) ? CheckpointRole::InputReplay
                                                                     : CheckpointRole::SharedPrefix,
             instance_.session->placement(*request->sequence), &cost);
+        // Cold optional capture fast gate when Device & Host are full: preserve waiting()
+        // first, and never trigger Host eviction, sync D2H preservation, maintenance, or
+        // full-catalog reclaim for an unseen cold optional write.
+        const bool cold_capture = !admission.demand.reused() &&
+                                  !has_shared_candidate_evidence(
+                                      capture->evidence, SharedCandidateEvidence::ExplicitBoundary);
+        if (!capture->reserved && !decision && cold_capture) {
+            if (capture->assessment.waiting() || instance_.session->has_context_operation())
+                return false;
+            if (!capture->assessment.impossible() && !capture->assessment.requires_maintenance()) {
+                const auto victims =
+                    resources_.cold_capture_candidates(*instance_.session, admission, 4);
+                bool reserved_fast = false;
+                for (const auto victim : victims) {
+                    const bool is_own_replacement =
+                        admission.replacement && victim == *admission.replacement;
+                    const std::array<Checkpoint, 1> excluded_self{victim};
+                    const auto check_excluded = is_own_replacement
+                                                    ? std::span<const Checkpoint>(excluded_self)
+                                                    : std::span<const Checkpoint>{};
+                    if (!resources_.affords_reserved_capture(*instance_.session,
+                                                             *request->base_plan, capture->frontier,
+                                                             cost, check_excluded))
+                        continue;
+                    if (!is_own_replacement) {
+                        const auto victim_frontier =
+                            instance_.session->checkpoint_metadata(victim).frontier;
+                        const auto min_upgrade =
+                            victim_frontier + std::max<std::uint32_t>(256U, victim_frontier / 2U);
+                        if (capture->frontier < min_upgrade) continue;
+                        auto temp_cursor = resources_.begin_reclaim(*instance_.session, admission);
+                        typename ResourceManagement::Evaluation fast_eval{.cursor = &temp_cursor};
+                        if (!resources_.quote_capture(*instance_.session, cost, temp_cursor,
+                                                      {&victim, 1}, &fast_eval))
+                            continue;
+                    }
+                    const auto reserved = reserve_with_victims(
+                        {&victim, 1}, CaptureStorage::Device, [&](const auto& retired) {
+                            resources_.forget_retired(*instance_.session, retired);
+                        });
+                    if (!reserved) return false;
+                    if (*reserved) {
+                        reserved_fast = true;
+                        break;
+                    }
+                }
+                if (reserved_fast) continue;
+            }
+            instance_.session->skip_capture(*request->sequence);
+            continue;
+        }
         if (!decision || decision->frontier != capture->frontier) {
             decision.emplace(
                 CaptureDecision{*request->sequence,
@@ -90,9 +159,10 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                                 {}});
         }
         decision->reclaim.admission = admission;
+        typename ResourceManagement::Evaluation eval{.cursor = &decision->reclaim};
         if (capture->reserved) {
             decision->pending =
-                resources_.quote_capture(*instance_.session, cost, decision->reclaim);
+                resources_.quote_capture(*instance_.session, cost, decision->reclaim, {}, &eval);
             if (decision->pending) return true;
             instance_.session->skip_capture(*request->sequence);
             decision.reset();
@@ -104,33 +174,31 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                 *request->sequence, capture->frontier, CaptureStorage::Host);
             decision->reclaim.admission->target         = host_cost.retained;
             decision->reclaim.admission->pending_action = resources_.action_cost(host_cost.work);
-            if (resources_.quote_capture(*instance_.session, host_cost, decision->reclaim)) {
-                if (!instance_.session->can_place_host(capture->host))
-                    (void)instance_.session->release_redundant_host({}, request->sequence);
+            if (resources_.quote_capture(*instance_.session, host_cost, decision->reclaim, {},
+                                         &eval)) {
+                if (!instance_.session->can_place_host(capture->host) &&
+                    instance_.session->release_redundant_host({}, request->sequence))
+                    eval.reset(&decision->reclaim);
                 if (const auto victims = resources_.host_victims(
                         *instance_.session, capture->host, std::nullopt, {}, {},
-                        decision->reclaim.admission, &decision->reclaim);
+                        decision->reclaim.admission, &decision->reclaim, {}, &eval);
                     victims && resources_.quote_capture(*instance_.session, host_cost,
-                                                        decision->reclaim, *victims)) {
-                    auto quote =
-                        resources_.quote_release(*instance_.session, *victims, decision->reclaim);
-                    const auto reserved = resources_.try_destructive(*victims, [&] {
-                        const auto retry = instance_.session->prepare_capture(
-                            *request->sequence, *victims, CaptureStorage::Host);
-                        if (retry && !retry->retired_points.empty()) {
-                            resources_.adopt_release(*instance_.session, retry->retired_points,
-                                                     decision->reclaim, std::move(quote));
-                            request_admission_check();
-                        }
-                        return retry && retry->reserved;
-                    });
+                                                        decision->reclaim, *victims, &eval)) {
+                    auto quote = resources_.quote_release(*instance_.session, *victims,
+                                                          decision->reclaim, &eval);
+                    const auto reserved = reserve_with_victims(
+                        *victims, CaptureStorage::Host, [&](const auto& retired) {
+                            resources_.adopt_release(*instance_.session, retired, decision->reclaim,
+                                                     std::move(quote));
+                            eval.reset(&decision->reclaim);
+                        });
                     if (!reserved) return false;
                     if (*reserved) continue;
                 }
             }
             decision->reclaim.admission = admission;
             const auto preserved        = resources_.preserve_capture(
-                *instance_.session, capture->assessment, decision->reclaim);
+                *instance_.session, capture->assessment, decision->reclaim, &eval);
             if (preserved == ReclaimProgress::Transferring ||
                 preserved == ReclaimProgress::Deferred)
                 return false;
@@ -138,8 +206,8 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                 continue;
         }
         if (capture->assessment.requires_maintenance()) {
-            const auto progress =
-                resources_.maintain(*instance_.session, capture->assessment, decision->reclaim);
+            const auto progress = resources_.maintain(*instance_.session, capture->assessment,
+                                                      decision->reclaim, &eval);
             if (progress == ReclaimProgress::Transferring || progress == ReclaimProgress::Deferred)
                 return false;
             if (progress == ReclaimProgress::Changed || progress == ReclaimProgress::Retry)
@@ -147,20 +215,16 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
         }
         if (capture->assessment.waiting()) return false;
         if (const auto victims = resources_.capture_victims(*instance_.session, capture->assessment,
-                                                            decision->reclaim);
-            victims &&
-            resources_.quote_capture(*instance_.session, cost, decision->reclaim, *victims)) {
-            auto quote = resources_.quote_release(*instance_.session, *victims, decision->reclaim);
-            const auto reserved = resources_.try_destructive(*victims, [&] {
-                const auto retry = instance_.session->prepare_capture(*request->sequence, *victims,
-                                                                      CaptureStorage::Device);
-                if (retry && !retry->retired_points.empty()) {
-                    resources_.adopt_release(*instance_.session, retry->retired_points,
-                                             decision->reclaim, std::move(quote));
-                    request_admission_check();
-                }
-                return retry && retry->reserved;
-            });
+                                                            decision->reclaim, &eval);
+            victims && resources_.quote_capture(*instance_.session, cost, decision->reclaim,
+                                                *victims, &eval)) {
+            auto quote =
+                resources_.quote_release(*instance_.session, *victims, decision->reclaim, &eval);
+            const auto reserved = reserve_with_victims(
+                *victims, CaptureStorage::Device, [&](const auto& retired) {
+                    resources_.adopt_release(*instance_.session, retired, decision->reclaim,
+                                             std::move(quote));
+                });
             if (!reserved) return false;
             if (*reserved) continue;
         }
@@ -340,9 +404,14 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
         request_admission_check();
         return ReclaimProgress::Changed;
     }
+    std::uint32_t active_lanes = 0;
+    for (const auto& slot : slots_)
+        if (slot && slot->sequence) ++active_lanes;
     const auto progress =
-        cursor ? resources_.reclaim(*instance_.session, assessment, excluded, *cursor)
-               : resources_.reclaim(*instance_.session, assessment, excluded);
+        cursor ? resources_.reclaim(*instance_.session, assessment, excluded, *cursor,
+                                    std::max<std::uint32_t>(1, active_lanes))
+               : resources_.reclaim(*instance_.session, assessment, excluded,
+                                    std::max<std::uint32_t>(1, active_lanes));
     if (progress != ReclaimProgress::Blocked) {
         if (progress == ReclaimProgress::Changed) { request_admission_check(); }
         return progress;
@@ -433,6 +502,8 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
         struct Candidate {
             std::size_t index;
             std::vector<Checkpoint> victims;
+            PauseCostQuote native_quote;
+            std::optional<typename ResourceManagement::ReclaimActionQuote> receipt;
             std::uint64_t cost;
         };
 
@@ -467,23 +538,33 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
                 if (!candidate) continue;
                 victims = std::move(*candidate);
             }
-            const auto quote =
+            auto quote =
                 instance_.session->pause_cost(*request->sequence, option, sources, victims);
-            const auto cost =
-                resources_.pause_cost(*instance_.session, quote, option, victims, reclaim);
-            if (!best || cost < best->cost) best = Candidate{i, std::move(victims), cost};
+            std::optional<typename ResourceManagement::ReclaimActionQuote> receipt;
+            std::uint64_t cost = 0;
+            if (reclaim && (!victims.empty() || option.host_write)) {
+                receipt = resources_.quote_pause_action(*instance_.session, quote, option, victims,
+                                                        *reclaim);
+                cost    = resources_.pause_cost_from_receipt(quote, *receipt, *reclaim);
+            } else {
+                cost = resources_.pause_cost(*instance_.session, quote, option, victims, reclaim);
+            }
+            if (!best || cost < best->cost)
+                best = Candidate{i, std::move(victims), std::move(quote), std::move(receipt), cost};
         }
         if (!best) return false;
         const auto& option  = options[best->index];
         const auto& victims = best->victims;
-        const auto native_quote =
-            instance_.session->pause_cost(*request->sequence, option, sources, victims);
         const auto receipt =
-            reclaim ? std::optional{resources_.quote_pause_action(*instance_.session, native_quote,
-                                                                  option, victims, *reclaim)}
-                    : std::nullopt;
+            (reclaim && best->receipt && reclaim->ledger &&
+             best->receipt->revision == reclaim->ledger->revision)
+                ? best->receipt
+                : (reclaim ? std::optional{resources_.quote_pause_action(
+                                 *instance_.session, best->native_quote, option, victims, *reclaim)}
+                           : std::nullopt);
         const auto prepared = resources_.try_destructive(victims, [&] {
-            if (!instance_.session->prepare_pause(*request->sequence, option.action, victims)) return false;
+            if (!instance_.session->prepare_pause(*request->sequence, option.action, victims))
+                return false;
             for (auto handle : victims) {
                 if (resources_.erase_permitted(*instance_.session, handle, reclaim->rights)) continue;
                 const auto owner = std::find_if(paused_.begin(), paused_.end(), [&](const auto& other) {
@@ -1113,17 +1194,27 @@ void EngineCore<Instance>::reserve_resident_units() {
         if (priority == a || priority == b) return priority == a;
         return slots_[a]->id < slots_[b]->id;
     });
+    bool allow_reclaim = true;
     for (const auto lane : candidates) {
+        if (!owner && scheduler_.progress_owner()) return;
         auto unit = execution_unit(*slots_[lane]);
         if (lane == primary) unit.tokens = selected.grants.front().max_tokens;
-        const auto result = reserve_resident_unit(lane, unit);
-        if (result == ResidentReservation::Pending ||
-            (priority == lane && result != ResidentReservation::Ready))
-            return;
+        const auto result = reserve_resident_unit(lane, unit, allow_reclaim);
+        if (result == ResidentReservation::Pending) {
+            if (owner || scheduler_.progress_owner() || priority == lane) return;
+            // Do not stall other ready decode/control lanes behind one lane's background
+            // context transfer; permit remaining lanes that fit without reclaim.
+            allow_reclaim = false;
+            if (lane == primary) prefill_excluded_[lane] = true;
+            continue;
+        }
+        if (priority == lane && result != ResidentReservation::Ready) return;
         if (lane == primary && result == ResidentReservation::Unavailable)
             prefill_excluded_[lane] = true;
     }
-    if (!primary || !prefill_excluded_[*primary]) return;
+    if (!allow_reclaim || !primary || !prefill_excluded_[*primary] ||
+        (!owner && scheduler_.progress_owner()))
+        return;
     // Protect the first available fallback before fresh admissions.
     while (true) {
         build_prefill_membership(policy);
@@ -1361,6 +1452,35 @@ template <class Instance>
             break;
         case CycleStep::Boundary:
             break;
+        }
+    }
+    if constexpr (requires(const typename Instance::Session& s) {
+                      s.device_needs_proactive_demote();
+                  }) {
+        if (submitted && compute_ && !instance_.session->has_context_operation() &&
+            !scheduler_.progress_owner() && paused_.empty() && !context_owner_ && !materializing_ &&
+            !admission_decision_ && !checkpoint_mailbox_.pending() &&
+            instance_.session->device_needs_proactive_demote()) {
+            bool busy = false;
+            for (const auto& req : slots_) {
+                if (req && (req->capture_pending || req->terminal_reason || req->terminal_error ||
+                            req->cancelled.load(std::memory_order_acquire))) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) {
+                std::lock_guard lock(queue_mutex_);
+                busy = !pending_.empty();
+            }
+            if (!busy) {
+                const auto previous_work = active_exposure_set();
+                set_host_work_class(HostWorkClass::Control);
+                auto boundary = begin_host_phase();
+                (void)resources_.try_proactive_demote(*instance_.session);
+                finish_engine_phase(boundary, EngineHostPhase::Boundary);
+                if (previous_work) restore_host_work_class(*previous_work);
+            }
         }
     }
     return submitted;

@@ -14,15 +14,19 @@ ninfer_add_test(ninfer_placement_policy_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_placement_policy.cpp"
   LIBRARIES ninfer_runtime_support)
 
-ninfer_add_test(ninfer_resource_manager_test
+add_library(ninfer_resource_manager_test_support STATIC
+  "${PROJECT_SOURCE_DIR}/src/models/common/context/prefix.cpp"
+  "${PROJECT_SOURCE_DIR}/src/models/common/context/request_ledger.cpp")
+ninfer_test_includes(ninfer_resource_manager_test_support)
+target_link_libraries(ninfer_resource_manager_test_support PUBLIC ninfer_runtime_support)
+
+ninfer_add_test(ninfer_resource_manager_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_resource_manager.cpp"
-  LIBRARIES ninfer_runtime_support ninfer_model_control)
+  LIBRARIES ninfer_resource_manager_test_support)
 
 ninfer_add_test(ninfer_durable_engine_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_durable_engine.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/common/context/prefix.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/common/context/request_ledger.cpp"
-  LIBRARIES ninfer_runtime_support)
+  LIBRARIES ninfer_resource_manager_test_support)
 foreach(case IN ITEMS stopped_boundary_refuses_commit busy_borrow_yields_to_compute
                       cancelled_pressure_releases_generation publication_deadline_releases_credit
                       bounded_pressure_loss rejected_proof_releases_quota_before_retry)

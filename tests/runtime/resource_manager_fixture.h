@@ -215,6 +215,8 @@ struct Program {
     std::vector<Handle> demoted;
     std::size_t demotion_submissions = 0;
     std::size_t device_capacity      = 4096;
+    std::size_t watermark_device_bytes = 0;
+    bool proactive_demote_needed       = false;
     bool transfer_in_progress        = false;
     std::vector<Handle> placement_holders;
     std::uint64_t checkpoint_revision                = 1;
@@ -458,6 +460,27 @@ struct Program {
 
     std::uint64_t checkpoint_catalog_revision() const { return checkpoint_revision; }
 
+    bool has_host_context() const noexcept { return host_capacity != 0; }
+
+    bool checkpoint_state_on_device(Handle h) const noexcept {
+        return valid_checkpoint(h) && contents[h.index].device_state;
+    }
+
+    std::optional<Demand> watermark_demand(const Assessment& assessment, std::uint32_t) const {
+        if (!watermark_device_bytes || assessment.available || assessment.exceeds_capacity ||
+            assessment.pending_dependency || !assessment.demand.device_bytes)
+            return std::nullopt;
+        const auto target =
+            std::min(device_capacity, assessment.demand.device_bytes + watermark_device_bytes);
+        if (target <= assessment.demand.device_bytes) return std::nullopt;
+        Demand expanded       = assessment.demand;
+        expanded.device_bytes = target;
+        if (assess(expanded).impossible()) return std::nullopt;
+        return expanded;
+    }
+
+    bool device_needs_proactive_demote() const noexcept { return proactive_demote_needed; }
+
     std::vector<ninfer::runtime::ContextTransferRequirement>
     checkpoint_restore_requirements(Handle h) const {
         return inspect_source(Base{contents[h.index].tokens}, h)->transfers;
@@ -621,7 +644,7 @@ struct Program {
                                                          std::span<const Handle> excluded,
                                                          Demand demand) const {
         std::vector<Demotion> result;
-        if (!demand.device_bytes) return result;
+        if (demand.host_bytes && !demand.device_bytes) return result;
         for (const auto handle : allowed) {
             const auto& content = contents.at(handle.index);
             if (!content.alive || !content.evictable || content.leased || !content.demotion_bytes ||

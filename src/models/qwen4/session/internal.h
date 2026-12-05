@@ -125,6 +125,7 @@ struct Demotion {
     struct PageVersion {
         std::uint64_t epoch;
         std::uint32_t columns;
+        std::uint32_t position = UINT32_MAX;
     };
 
     const SessionImpl* owner = nullptr;

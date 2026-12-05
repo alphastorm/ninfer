@@ -1,7 +1,8 @@
 # Upstream integration: the RTX 5090 Qwen4 engine line
 
-Base: upstream `Neroued/ninfer` master `7475be956c7e6e59875a955f49117318944a9d96` (2026-12-04).
+Base: upstream `Neroued/ninfer` master `8c115d92dbb1b11701acc0073e265142281f4227` (2026-12-05).
 Integration branch: `rebase/upstream-7475be95` in `alphastorm/ninfer`. The release lead owns merges and rulings.
+The integration branch keeps its original name after this upstream merge.
 
 Founder decision (2026-12-05): the RTX 5090 lane moves to Qwen4-35B-A3B on this line. The RTX 4090 and
 RTX 3090 native lanes stay on the shipped fork line `ca4c39179921e85defa9141db5fff7c2b05d7136`

@@ -489,22 +489,24 @@ void test_rewind_evaluation_preserves_sources_until_binding() {
     auto choice = f.source(rewritten, replay);
     require(f.cache.prepare_source(f.program, rewritten, choice), "rewind source became invalid");
     require(f.program.valid_checkpoint(endpoint) && f.program.valid_checkpoint(deeper) &&
-                choice.source.retired_points == std::vector<Handle>({endpoint, deeper}) &&
+                !choice.take_over && choice.source.retired_points.empty() &&
                 f.program.valid_checkpoint(replay) && f.program.valid_checkpoint(anchor) &&
                 f.program.valid_checkpoint(leased) && f.program.valid_checkpoint(shared) &&
                 !f.cache.retention(owner).reused(),
-            "read-only rewind evaluation retired history or granted retirement of a reader");
+            "read-only rewind granted retirement from a borrowed donor");
     require(choice.source.private_points == std::vector<Handle>({replay, anchor}),
             "rewind preparation bypassed Native inspection of the remaining compatible points");
 
+    f.program.contents[leased.index].leased = false;
     auto early = f.source(rewritten, anchor);
     require(f.cache.prepare_source(f.program, rewritten, early),
             "anchor rewind source became invalid");
     require(f.program.valid_checkpoint(replay) && f.program.valid_checkpoint(anchor) &&
-                early.source.retired_points == std::vector<Handle>({replay, endpoint, deeper}) &&
+                early.take_over &&
+                early.source.retired_points == std::vector<Handle>({replay, endpoint, deeper, leased}) &&
                 f.program.valid_checkpoint(leased) && f.program.valid_checkpoint(shared) &&
                 early.source.private_points == std::vector<Handle>{anchor},
-            "anchor rewind retained a deeper input replay or released its leased history");
+            "rewind after lease retirement did not quote the deeper history without releasing it");
 }
 
 void test_waiting_source_survives_catalog_replacement_and_transfers_ownership() {
@@ -2719,8 +2721,188 @@ void test_host_chain_uses_lazy_bounded_source_search() {
     }
 }
 
+void test_group2_branch_and_bound_prunes_dominated_host_search() {
+    namespace rt = ninfer::runtime;
+    Fixture f(16);
+    rt::ContextMachineCostModel costs;
+    costs.prefill.token_ns_q32        = rt::kContextCostQ32One;
+    costs.transfer[0].ns_per_byte_q32 = rt::kContextCostQ32One;
+    costs.transfer[1].ns_per_byte_q32 = rt::kContextCostQ32One;
+    f.cache                           = Fixture::Cache(true, costs);
+    // Cheap cold release (loss=5) vs 8 Group-2 Device demotions (d2h=100 each) when Host is full.
+    const auto cheap = f.program.add(tokens(5, 100));
+    f.publish(cheap);
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto h                               = f.program.add(tokens(500, 1000 + i * 1000));
+        f.program.contents[h.index].demotion_bytes = 100;
+        f.publish(h);
+    }
+    const auto host = f.program.add(tokens(200, 90000), {f.program.host_block(16)});
+    f.program.contents[host.index].device_state = false;
+    f.publish(host);
+    require(f.cache.reclaim(f.program, f.program.pressure(1)) == rt::ReclaimProgress::Changed &&
+                !f.program.valid_checkpoint(cheap) && f.program.demoted.empty() &&
+                f.program.host_plan_builds == 0,
+            "branch-and-bound did not prune Group-2 Host search when release beat d2h lower bound");
+}
+
+void test_watermark_batching_protects_reused_cache() {
+    namespace rt = ninfer::runtime;
+    {
+        Fixture f(0);
+        const auto cold = f.program.add({1});
+        const auto named = f.program.add({2, 3}, {}, Role::Continuation);
+        f.publish(cold);
+        const auto gate = std::make_shared<rt::CheckpointGate>(std::string(64, 'a'));
+        f.cache.finished_candidate(f.publish(named), gate, "endpoint");
+        f.program.watermark_device_bytes = 4;
+        require(f.cache.reclaim(f.program, f.program.pressure(1)) == rt::ReclaimProgress::Changed &&
+                    !f.program.valid_checkpoint(cold) && f.program.valid_checkpoint(named) &&
+                    !f.cache.waiting_for_checkpoint,
+                "watermark required checkpoint retirement for an independently satisfiable demand");
+    }
+    // Part 1: Cold-only Device cache expands eviction to watermark batch size.
+    {
+        Fixture f(0);
+        const auto c1 = f.program.add(tokens(10, 100));
+        const auto c2 = f.program.add(tokens(10, 200));
+        const auto c3 = f.program.add(tokens(10, 300));
+        const auto h1 = f.program.add(tokens(10, 400));
+        f.publish(c1);
+        f.publish(c2);
+        f.publish(c3);
+        f.publish(h1);
+        f.use_shared(h1); // h1 is Tier-2 reused!
+        // Ask for 1 device unit, watermark asks for 4 (which covers c1, c2, c3, and would touch
+        // h1).
+        f.program.watermark_device_bytes = 4;
+        require(f.cache.reclaim(f.program, f.program.pressure(1)) == rt::ReclaimProgress::Changed,
+                "watermark batch reclaim failed");
+        require(!f.program.valid_checkpoint(c1) && !f.program.valid_checkpoint(c2) &&
+                    !f.program.valid_checkpoint(c3) && f.program.valid_checkpoint(h1),
+                "watermark batch either failed to batch cold victims or violated Tier-2 reused "
+                "protection");
+    }
+    // Part 2: When ALL victims are Tier-2 reused, watermark drops back to strict minimal 1 unit!
+    {
+        Fixture f(0);
+        const auto h1 = f.program.add(tokens(10, 100));
+        const auto h2 = f.program.add(tokens(10, 200));
+        const auto h3 = f.program.add(tokens(10, 300));
+        f.publish(h1);
+        f.publish(h2);
+        f.publish(h3);
+        f.use_shared(h1);
+        f.use_shared(h2);
+        f.use_shared(h3);
+        f.program.watermark_device_bytes = 3;
+        require(f.cache.reclaim(f.program, f.program.pressure(1)) == rt::ReclaimProgress::Changed,
+                "minimal fallback reclaim on reused cache failed");
+        const int surviving = f.program.valid_checkpoint(h1) + f.program.valid_checkpoint(h2) +
+                              f.program.valid_checkpoint(h3);
+        require(
+            surviving == 2,
+            "watermark over-evicted Tier-2 reused checkpoints instead of falling back to minimal");
+    }
+    // Part 3: Minimal shortage requires 1 cold + 1 reused; watermark must fall back to minimal 2
+    // and never touch the second Tier-2 reused checkpoint.
+    {
+        Fixture f(0);
+        const auto c1 = f.program.add(tokens(10, 100));
+        const auto h1 = f.program.add(tokens(10, 200));
+        const auto h2 = f.program.add(tokens(10, 300));
+        f.publish(c1);
+        f.publish(h1);
+        f.publish(h2);
+        f.use_shared(h1);
+        f.use_shared(h2);
+        f.program.watermark_device_bytes = 4;
+        require(f.cache.reclaim(f.program, f.program.pressure(3)) == rt::ReclaimProgress::Changed,
+                "mixed minimal fallback reclaim failed");
+        const int surviving_hot = f.program.valid_checkpoint(h1) + f.program.valid_checkpoint(h2);
+        require(!f.program.valid_checkpoint(c1) && surviving_hot == 1,
+                "watermark fallback failed to preserve remaining Tier-2 reused checkpoint");
+    }
+}
+
+void test_affords_reserved_capture_and_cold_candidates() {
+    namespace rt = ninfer::runtime;
+    Fixture f(64);
+    rt::ContextMachineCostModel costs;
+    costs.prefill.token_ns_q32        = rt::kContextCostQ32One;
+    costs.transfer[2].ns_per_byte_q32 = rt::kContextCostQ32One;
+    f.cache                           = Fixture::Cache(true, costs);
+
+    const auto old_cold  = f.program.add(tokens(50, 100));
+    const auto hot       = f.program.add(tokens(50, 200));
+    const auto host_only = f.program.add(tokens(50, 300), {f.program.host_block(16)});
+    f.program.contents[host_only.index].device_state = false;
+    const auto own_prev = f.program.add(tokens(20, 400), {}, Role::InputReplay);
+    f.publish(old_cold);
+    f.publish(hot);
+    f.publish(host_only);
+    const auto owner = f.publish(own_prev);
+    f.use_shared(hot);
+
+    const Base req{tokens(40, 400)}; // extends own_prev (20 -> 40)
+    const rt::CaptureCostQuote cheap_cap{
+        f.program.recovery_target(req, 40, {}),
+        {{.direction = rt::ContextTransferDirection::DeviceToDevice, .work = {5, 1}}}};
+    const rt::CaptureCostQuote pricey_cap{
+        f.program.recovery_target(req, 40, {}),
+        {{.direction = rt::ContextTransferDirection::DeviceToDevice, .work = {25, 1}}}};
+    // With own_prev at 20, gain = 40 - 20 = 20.
+    require(f.cache.affords_reserved_capture(f.program, req, 40, cheap_cap) &&
+                !f.cache.affords_reserved_capture(f.program, req, 40, pricey_cap),
+            "affords_reserved_capture miscomputed ancestor-adjusted gain");
+    // Excluding own_prev (replacement), gain = 40 > 25!
+    require(f.cache.affords_reserved_capture(f.program, req, 40, pricey_cap, {&own_prev, 1}),
+            "affords_reserved_capture ignored replacement exclusion");
+    auto private_req = req;
+    private_req.advice.reuse_scope = 9;
+    require(f.cache.affords_reserved_capture(f.program, private_req, 40, pricey_cap),
+            "another session's private ancestor suppressed an independent capture");
+
+    const auto admission = f.cache.capture_admission(f.program, owner, req, 40, Role::InputReplay);
+    const auto cands     = f.cache.cold_capture_candidates(f.program, admission, 4);
+    require(
+        cands.size() == 2 && cands[0] == own_prev && cands[1] == old_cold,
+        "cold_capture_candidates did not prioritize own replacement + Device-resident cold only");
+}
+
+void test_proactive_demote_only_touches_cold_cache() {
+    Fixture f(64);
+    const auto cold                               = f.program.add(tokens(100, 100));
+    const auto hot                                = f.program.add(tokens(100, 200));
+    f.program.contents[cold.index].demotion_bytes = 16;
+    f.program.contents[hot.index].demotion_bytes  = 16;
+    f.publish(cold);
+    f.publish(hot);
+    f.use_shared(hot);
+    f.program.proactive_demote_needed = false;
+    require(!f.cache.try_proactive_demote(f.program),
+            "proactive demote fired while Device headroom was healthy");
+    f.program.proactive_demote_needed = true;
+    require(f.cache.try_proactive_demote(f.program) &&
+                f.program.demoted == std::vector<Handle>{cold},
+            "proactive demote failed to demote cold-only state");
+    // Second call drains cold's remaining Device KV page; third call sees only Tier-2 reused hot.
+    require(f.cache.try_proactive_demote(f.program) &&
+                f.program.demoted == std::vector<Handle>{cold, cold},
+            "proactive demote failed to demote cold-only KV page");
+    require(!f.cache.try_proactive_demote(f.program) &&
+                f.program.demoted == std::vector<Handle>{cold, cold} &&
+                f.program.contents[hot.index].device_state &&
+                f.program.contents[hot.index].main_pages == 1,
+            "proactive demote touched Tier-2 reused checkpoint");
+}
+
 int main() {
     try {
+        test_group2_branch_and_bound_prunes_dominated_host_search();
+        test_watermark_batching_protects_reused_cache();
+        test_affords_reserved_capture_and_cold_candidates();
+        test_proactive_demote_only_touches_cold_cache();
         test_replay_preparation_is_priced_only_for_later_targets();
         test_host_chain_uses_lazy_bounded_source_search();
         test_lazy_cursor_survives_external_retirement();
