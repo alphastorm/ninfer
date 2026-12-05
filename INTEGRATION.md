@@ -51,8 +51,9 @@ cover goes to the lead with the command output that shows it.
   internal contracts. External contracts are the OpenAI/Anthropic protocols and the product
   contract above.
 - **R9 Prefix-cache isolation.** Retained prefixes are never reused across principals: reuse is
-  keyed by (scope, prefix identity). WP3 derives the scope from principal and session and owns the
-  request-level scope field; WP6a enforces it where the runtime selects reuse.
+  keyed by (scope, prefix identity). WP4 owns the scope fields and their propagation into prepared
+  keys, WP3 sets them from principal and session, and WP6a enforces them where the runtime selects
+  reuse.
 
 ## Work packages
 
@@ -74,9 +75,10 @@ files asks that owner or the lead, it does not edit them.
 | WP3 (moved) | A | `src/core/sha256.*` (byte-identical fork port; phase B consumes it) |
 
 Public headers under `include/ninfer/**` are lead-owned. Approved additive edits: WP4 adds
-`ToolKind {Function, Custom}` and a `kind` member on the tool-call types in `types.h`; WP3 adds the
-request-level reuse-scope fields to `types.h`; WP2 adds `EngineOptions::gpu_keep_warm_ms`; WP6a adds
-`RuntimeStats::last_selected_reuse_path` to `observability/snapshot.h`. Anything else needs the lead.
+`ToolKind {Function, Custom}` with a `kind` member on the tool-call types and
+`ContextCacheHints::{reuse_scope, shared_reuse_scope}` in `types.h`; WP2 adds
+`EngineOptions::gpu_keep_warm_ms`; WP6a adds `RuntimeStats::last_selected_reuse_path` to
+`observability/snapshot.h`. Anything else needs the lead.
 
 Tests: a package owns the tests it adds or changes for its own files.
 
