@@ -22,7 +22,7 @@ jobs:
     env:
       CUDA_PATH: /usr/local/cuda-13.1
       CUDA_VISIBLE_DEVICES: ''
-      CCACHE_DIR: ${{ runner.temp }}/ninfer-ccache
+      CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_MAXSIZE: 2G
     steps:
