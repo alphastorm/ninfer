@@ -244,6 +244,14 @@ cli.prompt = 'hello'
                     file.launch.engine.context_capacity.explicit_bytes == (2ULL << 30),
                 "file headroom was lost with explicit Context capacity");
         for (const auto* capacity : {"auto", "2GiB"}) {
+            if (entry == EntryPoint::Serve) {
+                require(rejection([&] {
+                            parse_shared({"ninfer-serve", "--config", path.string(),
+                                          "--memory-headroom", "0B", "--context-capacity", capacity});
+                        }).find("at least 256MiB") != std::string::npos,
+                        "server headroom floor was bypassed by the context capacity policy");
+                continue;
+            }
             const auto overridden =
                 parse_shared({"ninfer", "--config", path.string(), "--memory-headroom", "0B",
                               "--context-capacity", capacity});

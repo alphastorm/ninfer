@@ -26,6 +26,7 @@ enum class Field {
     MaxConcurrency,
     MaxPendingRequests,
     PendingTimeout,
+    GpuKeepWarm,
     PrefixReuse,
     CheckpointInterval,
     HostCapacity,
@@ -51,11 +52,26 @@ enum class Field {
     ServerHost,
     ServerPort,
     ApiKey,
+    ApiKeyFile,
     ModelId,
     Cors,
     MaxRequestSize,
+    BinarySha256,
+    ArtifactSha256,
+    ConfigSha256,
+    DeploymentProfile,
+    StopEvent,
     ResponseRecords,
     ResponseSize,
+    CheckpointDirectory,
+    CheckpointQuota,
+    CheckpointStagingCapacity,
+    CheckpointWriteBufferCapacity,
+    CheckpointMinTokens,
+    CheckpointAutosave,
+    CheckpointRequireOriginAuth,
+    CheckpointPressureSave,
+    ShutdownReport,
     LogLevel,
     StatsInterval,
     RequestJsonl,
@@ -86,6 +102,7 @@ struct FieldSpec {
     std::string_view description;
     Scope scope            = Scope::Generation;
     ConfigurationUnit unit = ConfigurationUnit::None;
+    bool requires_durability = false;
 };
 
 struct DefaultValue {};

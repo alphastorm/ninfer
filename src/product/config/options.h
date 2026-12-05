@@ -90,6 +90,11 @@ struct ServeOptions {
     std::string host     = "127.0.0.1";
     int port             = 8080;
     std::string api_key;
+    std::string binary_sha256;
+    std::string artifact_sha256;
+    std::string config_sha256;
+    std::string deployment_profile;
+    std::string stop_event;
     std::optional<std::string> model_id_override;
     bool enable_cors                       = false;
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;

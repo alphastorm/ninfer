@@ -3,6 +3,8 @@
 #include "product/speculative_options.h"
 
 #include <algorithm>
+#include <array>
+#include <fstream>
 #include <iterator>
 #include <random>
 #include <sstream>
@@ -13,6 +15,26 @@ namespace ninfer::product {
 namespace {
 
 using namespace config_detail;
+
+constexpr auto kMinimumServeHeadroomBytes = 256ULL << 20;
+
+std::string read_api_key_file(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::invalid_argument("authentication key file is not readable");
+    std::array<char, 4097> bytes;
+    input.read(bytes.data(), bytes.size());
+    if (input.bad()) throw std::invalid_argument("could not read authentication key file");
+    if (input.gcount() == bytes.size())
+        throw std::invalid_argument("authentication key file exceeds 4096 bytes");
+    std::string_view key(bytes.data(), static_cast<std::size_t>(input.gcount()));
+    if (key.ends_with('\n')) {
+        key.remove_suffix(1);
+        if (key.ends_with('\r')) key.remove_suffix(1);
+    }
+    if (key.empty() || key.find_first_of(std::string_view("\r\n\0", 3)) != key.npos)
+        throw std::invalid_argument("authentication key file must contain one nonempty line");
+    return std::string(key);
+}
 
 struct Argument {
     Field field = Field::Count;
@@ -113,9 +135,9 @@ CommandLine read_arguments(int argc, char** argv, EntryPoint entry,
             argument = has_value ? value() : flag == spec->negative_flag ? "false" : "true";
         } else
             argument = value();
-        if (spec->field == Field::ApiKey) {
+        if (spec->field == Field::ApiKey || spec->field == Field::ApiKeyFile) {
             if (has_value)
-                result.argv[position] = "--api-key=<redacted>";
+                result.argv[position] = std::string(flag) + "=<redacted>";
             else if (i != position)
                 result.argv[i] = "<redacted>";
         }
@@ -183,6 +205,8 @@ StartupPatch command_patch(const CommandLine& command) {
             break;
         }
         auto& destination = assignment(patch, argument.field);
+        if (destination && (argument.field == Field::ApiKey || argument.field == Field::ApiKeyFile))
+            field_error(spec, source, {}, "specify only one authentication key source per layer");
         if (list_field(argument.field) && destination) {
             if (argument.field == Field::StopIds) {
                 auto& out         = std::get<std::vector<std::uint32_t>>(destination->value);
@@ -207,6 +231,9 @@ void check_layer(const StartupPatch& patch, EntryPoint entry, const std::filesys
     const auto fail = [&](Field field, std::string_view message) {
         field_error(field_spec(field), assignment(patch, field)->source, path, message);
     };
+    if (entry == EntryPoint::Serve && assignment(patch, Field::ApiKey) &&
+        assignment(patch, Field::ApiKeyFile))
+        fail(Field::ApiKeyFile, "specify only one of server.api_key and server.api_key_file per layer");
     if (const auto& backend = assignment(patch, Field::SpecBackend);
         backend && applies_to(field_spec(Field::SpecBackend), entry) &&
         std::get<std::string>(backend->value) == "none") {
@@ -253,6 +280,10 @@ void merge_layer(StartupPatch& merged, StartupPatch layer, EntryPoint entry) {
         assignment(merged, Field::DraftTokens)  = Assignment{std::uint64_t{0}, backend->source};
         assignment(merged, Field::ProposalHead) = Assignment{std::string("full"), backend->source};
         assignment(merged, Field::SpecLengthPolicy) = Assignment{DefaultValue{}, backend->source};
+    }
+    if (entry == EntryPoint::Serve) {
+        if (assignment(layer, Field::ApiKey)) assignment(merged, Field::ApiKeyFile).reset();
+        if (assignment(layer, Field::ApiKeyFile)) assignment(merged, Field::ApiKey).reset();
     }
     if (entry == EntryPoint::Cli) {
         if (assignment(layer, Field::Prompt) || assignment(layer, Field::Messages)) {
@@ -331,6 +362,7 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
     auto& engine                  = launch.engine;
     auto& generation              = launch.generation;
     auto& sampling                = generation.sampling;
+    std::filesystem::path api_key_file;
     if (entry == EntryPoint::Bench) {
         const auto& limit = assignment(merged, Field::MaxTokens);
         if (limit && std::holds_alternative<std::uint64_t>(limit->value) &&
@@ -345,6 +377,8 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
     for (const auto& spec : fields()) {
         const auto& setting = assignment(merged, spec.field);
         if (!setting || !applies_to(spec, entry)) continue;
+        if (spec.requires_durability)
+            field_error(spec, setting->source, command.config_path, "not available in this build");
         launch.provenance.fields.emplace(spec.key, setting->source);
         const auto& value = setting->value;
         if (std::holds_alternative<DefaultValue>(value)) continue;
@@ -400,6 +434,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
                 engine.context_capacity = ContextCapacityPolicy::automatic();
             break;
         case Field::MemoryHeadroom:
+            if (entry == EntryPoint::Serve && u64() < kMinimumServeHeadroomBytes)
+                field_error(spec, setting->source, command.config_path,
+                            "server memory headroom must be at least 256MiB");
             engine.memory_headroom_bytes = u64();
             break;
         case Field::PrefillChunk:
@@ -419,6 +456,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
             break;
         case Field::PendingTimeout:
             engine.pending_timeout_ms = u32();
+            break;
+        case Field::GpuKeepWarm:
+            engine.gpu_keep_warm_ms = u32();
             break;
         case Field::PrefixReuse:
             engine.context_cache.enabled = boolean();
@@ -499,6 +539,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::ApiKey:
             parsed.serve.api_key = string();
             break;
+        case Field::ApiKeyFile:
+            api_key_file = path();
+            break;
         case Field::ModelId:
             if (!string().empty()) parsed.serve.model_id_override = string();
             break;
@@ -508,11 +551,37 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::MaxRequestSize:
             parsed.serve.max_request_bytes = u64();
             break;
+        case Field::BinarySha256:
+            parsed.serve.binary_sha256 = string();
+            break;
+        case Field::ArtifactSha256:
+            parsed.serve.artifact_sha256 = string();
+            break;
+        case Field::ConfigSha256:
+            parsed.serve.config_sha256 = string();
+            break;
+        case Field::DeploymentProfile:
+            parsed.serve.deployment_profile = string();
+            break;
+        case Field::StopEvent:
+            parsed.serve.stop_event = string();
+            break;
         case Field::ResponseRecords:
             parsed.serve.response_store_max_records = u64();
             break;
         case Field::ResponseSize:
             parsed.serve.response_store_max_bytes = u64();
+            break;
+        case Field::CheckpointDirectory:
+        case Field::CheckpointQuota:
+        case Field::CheckpointStagingCapacity:
+        case Field::CheckpointWriteBufferCapacity:
+        case Field::CheckpointMinTokens:
+        case Field::CheckpointAutosave:
+        case Field::CheckpointRequireOriginAuth:
+        case Field::CheckpointPressureSave:
+        case Field::ShutdownReport:
+            // Reserved durability fields were refused before applying settings.
             break;
         case Field::LogLevel:
             launch.logging.level = parse_log_level(string());
@@ -596,6 +665,11 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
     if (entry != EntryPoint::Serve && applies_to(field_spec(Field::ThinkingBudget), entry) &&
         generation.enable_thinking == false && generation.thinking_budget)
         fail(Field::ThinkingBudget, "requires thinking to be enabled");
+    if (!api_key_file.empty()) {
+        try {
+            parsed.serve.api_key = read_api_key_file(api_key_file);
+        } catch (const std::invalid_argument& error) { fail(Field::ApiKeyFile, error.what()); }
+    }
     return parsed;
 }
 
@@ -657,7 +731,9 @@ std::string startup_usage_text(std::string_view executable, EntryPoint entry) {
         out << "  " << spec.flag;
         if (!spec.negative_flag.empty()) out << " / " << spec.negative_flag;
         if (!spec.argument.empty()) out << ' ' << spec.argument;
-        out << "\n      " << spec.description << '\n';
+        out << "\n      " << spec.description;
+        if (spec.requires_durability) out << " Not available in this build.";
+        out << '\n';
     }
     if (entry == EntryPoint::Cli)
         out << "  --json-object\n      Constrain output to a JSON object.\n";
@@ -671,6 +747,7 @@ std::string startup_usage_text(std::string_view executable, EntryPoint entry) {
         << "Context capacity defaults to auto; KV and State share each rank's Device budget.\n";
     if (applies_to(field_spec(Field::HostCapacity), entry))
         out << "Host context: CLI 0B; serve RTX 5090 8GiB + 8 StateImages, Spark 0B.\n";
+    if (entry == EntryPoint::Serve) out << "Serve memory headroom: at least 256MiB.\n";
     out << "Environment: NINFER_VRAM_BUDGET_MIB, NINFER_CUDA_SYNC.\n";
     return out.str();
 }
