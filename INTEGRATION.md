@@ -67,7 +67,7 @@ files asks that owner or the lead, it does not edit them.
 | WP1 Infra | A | `Dockerfile`, `.dockerignore`, `.github/workflows/**`, `cmake/{BuildIdentity,verify_build_source,CudaDeterminism}.cmake`, `cmake/ninfer_build_info_config.h.in`, `include/ninfer/build_info.h`, `src/core/build_info.cpp`, `tools/{env,release,lifecycle}/**` (including the seccomp profile) |
 | WP2 Config | A | `src/product/config/**`, `apps/serve/main.cpp` (sole editor), `src/serve/stop_event.*` |
 | WP3 Serve | A | `src/serve/**` except WP2's and the phase B durable files (`session_checkpoint_*`, `automatic_checkpoint_queue.*`, `checkpoint_policy.h`, `checkpoint_identity.*`); `src/product/{logging,observations.cpp,statistics.*}` |
-| WP4 Frontend | A | `src/models/common/qwen/frontend/**`, `src/models/common/frontend/**`, `src/text/**`, `third_party/xgrammar/**`; in phase A also `src/models/qwen4/session/commit.cpp` for grammar-failure isolation only |
+| WP4 Frontend | A | `src/models/common/qwen/frontend/**`, `src/models/common/frontend/**`, `src/text/**`, `third_party/xgrammar/**` |
 | WP6a Engine stats | A | `src/runtime/engine/**`, `src/runtime/executor/**` (runtime statistics for status schema 2, GPU keep-warm, R9 enforcement in the runtime prefix index) |
 | WP9 Harness | A | `tools/smoke/**`, `tools/bench/**` and their tests |
 | WP-D Durability design | B design | `docs/durable/**` |
@@ -75,14 +75,25 @@ files asks that owner or the lead, it does not edit them.
 | WP3 (moved) | A | `src/core/sha256.*` (byte-identical fork port; phase B consumes it) |
 
 Public headers under `include/ninfer/**` are lead-owned. Approved additive edits: WP4 adds
-`ToolKind {Function, Custom}` with a `kind` member on the tool-call types and
-`ContextCacheHints::{reuse_scope, shared_reuse_scope}` in `types.h`; WP2 adds
-`EngineOptions::gpu_keep_warm_ms`; WP6a adds `RuntimeStats::last_selected_reuse_path` to
-`observability/snapshot.h` and the `PrefixReusePath` values `PrivateEndpoint`, `PrivateInputReplay`,
-`PrivateLongAnchor`, `SharedStablePrefix` to `observability/execution.h` (status schema 2 serializes
-them with the fork's exact strings). Anything else needs the lead. Upstream's model-level prefix
-store shares identity metadata only (state and history are borrowed from the candidate checkpoint
-the runtime passes), so R9 enforcement in the runtime index is sufficient.
+`ToolKind {Function, Custom}` with a `kind` member on the tool-call types,
+`ContextCacheHints::{reuse_scope, shared_reuse_scope}`, and the fork's
+`ToolCallParseFallbackReason::{SchemaMismatch, DuplicateParameter}` with the
+`empty_arguments_omitted` counter in `types.h`; WP2 adds `EngineOptions::gpu_keep_warm_ms`; WP6a
+adds `RuntimeStats::last_selected_reuse_path` to `observability/snapshot.h` and the `PrefixReusePath`
+values `PrivateEndpoint`, `PrivateInputReplay`, `PrivateLongAnchor`, `SharedStablePrefix` to
+`observability/execution.h` (status schema 2 serializes them with the fork's exact strings).
+Anything else needs the lead. Upstream's model-level prefix store shares identity metadata only
+(state and history are borrowed from the candidate checkpoint the runtime passes), so R9
+enforcement in the runtime index is sufficient.
+
+Grammar-failure isolation (F6) uses the existing zero-token terminal cancelled row at the execution
+boundary, surfaced as `RequestError` `ConstraintDeadEnd`, for every model session; session and work
+validators stay intact and no model's commit path gets a hook. WP4 no longer edits
+`src/models/qwen4/**`.
+
+Phase B design (#140) decisions D1–D4 are accepted as recommended. D2's condition: if WP8 cannot
+prove the local transfer object's lifetime through cancel and teardown with the same bytes on both
+routes, executor-submitted copies are chosen before the adapter lands.
 
 Tests: a package owns the tests it adds or changes for its own files.
 
