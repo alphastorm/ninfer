@@ -78,7 +78,11 @@ Public headers under `include/ninfer/**` are lead-owned. Approved additive edits
 `ToolKind {Function, Custom}` with a `kind` member on the tool-call types and
 `ContextCacheHints::{reuse_scope, shared_reuse_scope}` in `types.h`; WP2 adds
 `EngineOptions::gpu_keep_warm_ms`; WP6a adds `RuntimeStats::last_selected_reuse_path` to
-`observability/snapshot.h`. Anything else needs the lead.
+`observability/snapshot.h` and the `PrefixReusePath` values `PrivateEndpoint`, `PrivateInputReplay`,
+`PrivateLongAnchor`, `SharedStablePrefix` to `observability/execution.h` (status schema 2 serializes
+them with the fork's exact strings). Anything else needs the lead. Upstream's model-level prefix
+store shares identity metadata only (state and history are borrowed from the candidate checkpoint
+the runtime passes), so R9 enforcement in the runtime index is sufficient.
 
 Tests: a package owns the tests it adds or changes for its own files.
 
