@@ -302,14 +302,13 @@ struct PressureObserver {
 // A named native endpoint selected by real reclaim, backed by the service's queue and disk oracle.
 struct PressureEndpoint {
     Fixture native{0};
-    rt::CheckpointPressure pressure{[](auto& proof, const auto&) {
-        validate(*proof.reader());
-        return true;
-    }, [] {}};
+    rt::CheckpointPressure pressure;
     rt::CheckpointPressure::Selection selection{&pressure, 1, rt::CheckpointPressure::Purpose::Admission};
     Handle point;
     unsigned fences = 0;
-    explicit PressureEndpoint(const std::shared_ptr<sv::SessionCheckpointService>& service) {
+    explicit PressureEndpoint(const std::shared_ptr<sv::SessionCheckpointService>& service,
+                              std::function<void()> wake = [] {})
+        : pressure([](auto& proof, const auto&) { validate(*proof.reader()); return true; }, std::move(wake)) {
         pressure.handler(service);
         pressure.oracle(service);
         native.cache.pressure = &pressure;
@@ -418,6 +417,259 @@ void explicit_save_supersedes_pressure_refusal() {
     observer.await_saved(*service);
 }
 
+// Two ordinary generations fit. With the foreign one pinned, a larger response
+// cannot fit even after reclaiming every unpinned byte, but an ordinary save can.
+auto seed_reader(const Temp& temp, const std::shared_ptr<FileReadQueue>& queue) {
+    auto options = store_options(temp.path);
+    check(save(sv::SessionCheckpointStore(options, identity(), queue), snapshot(foreign)).committed(),
+          "seed foreign reader");
+    options.quota_bytes = 2 * ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes() + 512;
+    return options;
+}
+
+auto large_snapshot(const std::string& digest) {
+    auto turn = snapshot(digest);
+    turn.records.front().response["instructions"] = std::string(2048, 'x');
+    return turn;
+}
+
+void expect_explicit_without_producer(const std::shared_ptr<sv::SessionCheckpointService>& service) {
+    std::counting_semaphore<> verdicts{0};
+    PressureEndpoint endpoint(service, [&] { verdicts.release(); });
+    check(endpoint.pending() && verdicts.try_acquire_for(std::chrono::seconds(2)) &&
+          endpoint.reclaim() == rt::ReclaimProgress::Protected,
+          "unadmitted victim without coverage was parked or released");
+    check(service->save(session).at("committed") == true, "exact explicit save did not commit");
+    endpoint.pressure.notified();
+    check(endpoint.pending() && verdicts.try_acquire_for(std::chrono::seconds(2)), "exact proof was not consulted");
+    endpoint.expect_release();
+}
+
+void disabled_pressure() {
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    expect_explicit_without_producer(std::make_shared<sv::SessionCheckpointService>(
+        sv::SessionCheckpointStore(store_options(temp.path), identity(), std::make_shared<FileReadQueue>()),
+        owner.bind(), sv::SessionCheckpointServiceOptions{.principal_scope = principal, .pressure_save = false},
+        [](const Json&) {}));
+}
+
+void full_pin_blocked_table() {
+    Temp temp;
+    const auto queue = std::make_shared<FileReadQueue>();
+    sv::SessionCheckpointStore store(seed_reader(temp, queue), identity(), queue);
+    const auto pin = store.load(foreign).checkpoint;
+    check(bool(pin), "foreign reader missing");
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    std::vector<rt::PressureCheckpointVictim> blocked;
+    constexpr std::string_view hex = "0123456789abcdef";
+    for (unsigned i = 0; i < 64; ++i) {
+        auto key = std::string(62, '0') + hex[i / 16] + hex[i % 16];
+        auto at = owner.live.emplace(key, large_snapshot(key)).first;
+        blocked.push_back({at->first, "resp-a"});
+    }
+    std::counting_semaphore<> refusals{0};
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        store, owner.bind(), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
+        [&](const Json& value) { if (value.at("reason") == "quota") refusals.release(); });
+    service->save_before_eviction(blocked);
+    for (auto& v : blocked) {
+        check(refusals.try_acquire_for(std::chrono::seconds(2)), "missing pinned quota refusal");
+        check(v.outcome == rt::PressureCheckpointOutcome::Pending, "save was not admitted");
+    }
+    expect_explicit_without_producer(service);
+    service->save_before_eviction(blocked);
+    for (auto& v : blocked)
+        check(v.outcome == rt::PressureCheckpointOutcome::Pending, "full table discarded a waiting producer");
+}
+
+enum class Stimulus { Acquire, Release, Storage, Explicit, Budget, Window, Stop, StorageAtBudget, StorageAtWindow };
+
+// Enumerate each external event on either side of first pressure consultation,
+// for each possible initial save result. Compare the observable verdict, receipt
+// and attempt count at every quiescent prefix, including each tick of the budget.
+void pressure_model_trace(Reason refusal, Stimulus event, bool promote_first) {
+    using Outcome = rt::PressureCheckpointOutcome;
+    using Clock = sv::AutomaticCheckpointQueue::Clock;
+    Temp temp;
+    const auto queue = std::make_shared<FileReadQueue>();
+    auto options = seed_reader(temp, queue);
+    if (refusal != Reason::Quota) options.quota_bytes = store_options(temp.path).quota_bytes;
+    sv::SessionCheckpointStore store(options, identity(), queue);
+    auto pin = store.load(foreign).checkpoint;
+    decltype(pin) second_pin;
+    check(bool(pin), "model needs a live pin");
+    Authority owner;
+    const std::string aux(64, 'd');
+    owner.live.emplace(aux, snapshot(aux));
+    owner.live.emplace(session, refusal == Reason::Quota ? large_snapshot(session) : snapshot());
+    PressureObserver observer;
+    auto bindings = observer.bind(owner);
+    std::binary_semaphore held{0}, resume{0};
+    bindings.publication = [&, original = std::move(bindings.publication)](auto key, auto tag) {
+        if (key == "hold") { held.release(); resume.acquire(); }
+        return original(key, tag);
+    };
+    std::atomic<unsigned> attempts{0}, receipts{0}, ms{0};
+    std::atomic<bool> recover{false};
+    bindings.export_session = [&, original = std::move(bindings.export_session)]
+        (auto key, auto tag, auto& writer, const auto& limits, auto intent) {
+        if (key == session && intent == rt::DurableSaveIntent::Automatic) {
+            ++attempts;
+            if (!recover && refusal != Reason::Quota && refusal != Reason::None)
+                return rt::DurableExportResult{.reason = refusal};
+        }
+        return original(key, tag, writer, limits, intent);
+    };
+    bindings.session_digests = [] { return std::vector{session}; };
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        store, std::move(bindings), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
+        [&](const Json& r) { if (r.at("state") == "abandoned") ++receipts; },
+        [&] { return Clock::time_point{} + std::chrono::milliseconds(ms.load()); });
+    unsigned fences = 0, expected_attempts = 1;
+    bool pressed = false, stopped = false, lost = false, saved = refusal == Reason::None;
+    const bool persistent = refusal == Reason::Capacity || refusal == Reason::IoUnavailable;
+    const auto ask = [&] {
+        rt::PressureCheckpointVictim v{session, "resp-a"};
+        service->save_before_eviction(std::span(&v, 1));
+        return v;
+    };
+    const auto inspect = [&] {
+        if (!stopped) {
+            const auto tag = std::to_string(++fences);
+            rt::PressureCheckpointVictim fence{"fence", tag};
+            service->save_before_eviction(std::span(&fence, 1));
+            check(observer.verifier_fence.try_acquire_for(std::chrono::seconds(2)), "missing model fence");
+        }
+        check(attempts == expected_attempts, "missing recovery attempt or spurious retry");
+        check(receipts == unsigned(lost), "loss receipt without persistent exhaustion");
+        if (saved) check(bool(service->pin_recoverable(session, "resp-a")), "settled tag has no exact generation");
+        if (!pressed) return; // A query here would itself promote the automatic entry.
+        const auto v = ask();
+        const auto expected = saved ? Outcome::Settled : lost && !stopped ? Outcome::Abandoned : Outcome::Pending;
+        check(v.outcome == expected && v.reason == (expected == Outcome::Abandoned ? refusal : Reason::None),
+              "pressure answer disagrees with available coverage, retry or Stop");
+    };
+    const auto promote = [&] {
+        pressed = true;
+        (void)ask();
+        if (!stopped && !saved && persistent && expected_attempts == 1 + sv::kCheckpointRetryRearms) lost = true;
+        inspect();
+    };
+    const auto tick = [&](unsigned elapsed) {
+        if (!stopped && !saved && !lost && refusal != Reason::Quota) {
+            if (pressed && persistent && elapsed == sv::kPressureRetryWindow.count()) lost = true;
+            else if (pressed || expected_attempts <= sv::kCheckpointRetryRearms) {
+                ++expected_attempts;
+                if (recover) saved = true;
+                else if (pressed && persistent && expected_attempts == 1 + sv::kCheckpointRetryRearms) lost = true;
+            }
+        }
+        ms += elapsed;
+        service->engine_progress_changed(); // wake, not a change in the admission counter
+        inspect();
+    };
+    const auto stop = [&] {
+        std::unique_ptr<PressureEndpoint> ready;
+        if (lost) {
+            ready = std::make_unique<PressureEndpoint>(service);
+            check(ready->pending(), "loss was not verified asynchronously");
+            ready->verify(observer); // verifier has installed Ready; worker has not consumed it
+        }
+        (void)service->final_save();
+        stopped = true;
+        check(!service->allows_pressure_loss() && (!ready || ready->pending()), "Ready loss survived the Stop latch");
+        inspect();
+    };
+    service->response_stored(session, "resp-a", 65);
+    inspect();
+    if (event == Stimulus::StorageAtBudget || event == Stimulus::StorageAtWindow) {
+        if (event == Stimulus::StorageAtBudget) {
+            for (unsigned i = 0; i < sv::kCheckpointRetryRearms; ++i) tick(sv::kCheckpointRetryFallback.count());
+        } else promote();
+        // Keep the worker off its wait lock while varying the order of the
+        // limit decision and storage notification, rather than racing the scheduler.
+        rt::PressureCheckpointVictim barrier{"hold", "tag"};
+        service->save_before_eviction(std::span(&barrier, 1));
+        check(held.try_acquire_for(std::chrono::seconds(2)), "missing model race barrier");
+        const auto consult_at_limit = [&] {
+            if (event == Stimulus::StorageAtWindow) ms += sv::kPressureRetryWindow.count();
+            pressed = true;
+            return ask().outcome;
+        };
+        Outcome before = Outcome::Pending;
+        if (promote_first) before = consult_at_limit();
+        recover = true;
+        const bool storage_changed = service->save(aux).at("committed") == true;
+        const auto pending = promote_first ? ask().outcome : consult_at_limit();
+        resume.release();
+        check(storage_changed && before == Outcome::Pending && pending == Outcome::Pending,
+              "limit authorized loss with an unconsumed storage signal");
+        ++expected_attempts;
+        saved = true;
+        inspect();
+        return;
+    }
+    if (promote_first) promote();
+    switch (event) {
+    case Stimulus::Acquire:
+        second_pin = store.load(foreign).checkpoint;
+        check(bool(second_pin), "second pin unavailable");
+        break;
+    case Stimulus::Release:
+        pin.reset();
+        if (refusal == Reason::Quota) { ++expected_attempts; saved = true; }
+        break;
+    case Stimulus::Storage:
+        check(service->save(aux).at("committed") == true, "storage change did not commit");
+        if (persistent || refusal == Reason::Quota) ++expected_attempts;
+        break;
+    case Stimulus::Explicit:
+        saved = refusal != Reason::Quota; // the large turn still cannot fit beside its reader
+        check(service->save(session).at("committed") == saved, "unexpected explicit publication");
+        break;
+    case Stimulus::Budget:
+        for (unsigned i = 0; i < sv::kCheckpointRetryRearms; ++i) tick(sv::kCheckpointRetryFallback.count());
+        break;
+    case Stimulus::Window: tick(sv::kPressureRetryWindow.count()); break;
+    case Stimulus::Stop: stop(); break;
+    case Stimulus::StorageAtBudget: case Stimulus::StorageAtWindow: std::terminate(); // handled at the barrier above
+    }
+    inspect();
+    if (!promote_first) promote();
+    // Exercise the promised trigger for every remaining park, without another completed turn.
+    if (!saved && !lost && !stopped) {
+        recover = true;
+        if (refusal == Reason::Quota) {
+            second_pin.reset();
+            pin.reset();
+            ++expected_attempts;
+            saved = true;
+            inspect();
+        } else tick(sv::kCheckpointRetryFallback.count());
+        check(saved, "victim had no live recovery trigger");
+    }
+    if (lost && !stopped) stop();
+}
+
+void pressure_model(Reason result) {
+    for (auto event : {Stimulus::Acquire, Stimulus::Release, Stimulus::Storage, Stimulus::Explicit,
+                       Stimulus::Budget, Stimulus::Window, Stimulus::Stop,
+                       Stimulus::StorageAtBudget, Stimulus::StorageAtWindow}) {
+        if ((event == Stimulus::StorageAtBudget || event == Stimulus::StorageAtWindow) &&
+            result != Reason::Capacity && result != Reason::IoUnavailable) continue;
+        for (bool first : {false, true}) {
+            try { pressure_model_trace(result, event, first); }
+            catch (const std::exception& e) {
+                throw std::runtime_error(std::string(rt::durable_reason_name(result)) + ", event=" +
+                    std::to_string(int(event)) + ", promote_first=" + std::to_string(first) + ": " + e.what());
+            }
+        }
+    }
+}
+
 void receipted_pressure_and_stop(bool stop) {
     Temp temp;
     sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
@@ -427,9 +679,9 @@ void receipted_pressure_and_stop(bool stop) {
     auto b = observer.bind(owner);
     std::function<void()> enumerating;
     b.session_digests = [&, original = std::move(b.session_digests)] { enumerating(); return original(); };
-    std::atomic<bool> drive_retries{false};
+    std::atomic<unsigned> remaining_signals{0};
     owner.refuse_export = [&](auto) {
-        if (drive_retries) ++owner.epoch;
+        if (remaining_signals) { --remaining_signals; ++owner.epoch; }
         return Reason::Capacity;
     };
     std::atomic<unsigned> losses{0};
@@ -444,7 +696,7 @@ void receipted_pressure_and_stop(bool stop) {
     check(endpoint.pending() && retries.try_acquire_for(std::chrono::seconds(2)), "first refusal not reached");
     endpoint.verify(observer);
     check(endpoint.pending(), "retryable capacity licensed loss");
-    drive_retries = true;
+    remaining_signals = sv::kCheckpointRetryRearms - 1;
     ++owner.epoch;
     service->engine_progress_changed();
     observer.await(*service, rt::PressureCheckpointOutcome::Abandoned, Reason::Capacity);
@@ -689,6 +941,13 @@ int main(int argc, char** argv) {
             const std::string_view name = argv[1];
             if (name == "pinned_quota") pinned_pressure_requires_exact_generation();
             else if (name == "explicit_coverage") explicit_save_supersedes_pressure_refusal();
+            else if (name == "full_pin_blocked") full_pin_blocked_table();
+            else if (name == "disabled") disabled_pressure();
+            else if (name == "model_saved") pressure_model(Reason::None);
+            else if (name == "model_quota") pressure_model(Reason::Quota);
+            else if (name == "model_capacity") pressure_model(Reason::Capacity);
+            else if (name == "model_busy") pressure_model(Reason::TransactionBusy);
+            else if (name == "model_io") pressure_model(Reason::IoUnavailable);
             else if (name == "abandoned") receipted_pressure_and_stop(false);
             else if (name == "stop") receipted_pressure_and_stop(true);
             else if (name == "busy_promotion") exhausted_automatic_save_recovers_under_pressure();

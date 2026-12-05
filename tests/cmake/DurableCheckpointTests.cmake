@@ -25,7 +25,8 @@ foreach(part IN ITEMS session_checkpoint_store session_checkpoint_export session
   set_tests_properties(ninfer_${part}_test PROPERTIES TIMEOUT 8)
 endforeach()
 target_link_libraries(ninfer_session_checkpoint_service_test PRIVATE ninfer_resource_manager_test_support)
-foreach(case IN ITEMS pinned_quota explicit_coverage abandoned stop busy_promotion)
+foreach(case IN ITEMS pinned_quota explicit_coverage full_pin_blocked disabled abandoned stop busy_promotion
+                      model_saved model_quota model_capacity model_busy model_io)
   set(test ninfer_checkpoint_pressure_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_session_checkpoint_service_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 8)

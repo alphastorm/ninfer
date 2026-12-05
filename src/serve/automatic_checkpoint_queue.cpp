@@ -34,6 +34,27 @@ AutomaticCheckpointQueue::AutomaticCheckpointQueue(
 
 AutomaticCheckpointQueue::~AutomaticCheckpointQueue() { drain(); }
 
+bool AutomaticCheckpointQueue::Entry::rearm_if_signalled(
+    CheckpointSaveProgress now, std::uint64_t pin_releases) noexcept {
+    const bool storage = now.storage != observed.storage;
+    if ((phase == Phase::PinBlocked && (storage || pin_releases != observed_releases)) ||
+        (phase == Phase::Settled && !abandoned && reason == Reason::Quota && storage) ||
+        (phase == Phase::Exhausted && reason == Reason::Capacity && storage)) {
+        phase = Phase::Ready;
+        return true;
+    }
+    return false;
+}
+
+bool AutomaticCheckpointQueue::Entry::retry_at_limit(CheckpointSaveProgress now, FinalRetry why) noexcept {
+    if (!advanced(progress, observed, now)) return false;
+    // Try the signalled opportunity without resetting the budget. If progress
+    // keeps overtaking failed saves, protect the victim instead of spinning or losing it.
+    phase = final_retry == FinalRetry::Unused ? Phase::Ready : Phase::Settled;
+    final_retry = why;
+    return true;
+}
+
 bool AutomaticCheckpointQueue::make_room() {
     constexpr std::size_t limit = 64;
     if (entries_.size() < limit) return true;
@@ -66,19 +87,23 @@ void AutomaticCheckpointQueue::save_before_eviction(
     std::span<runtime::PressureCheckpointVictim> victims) noexcept {
     std::lock_guard lock(signal_.mutex);
     const auto now = now_();
+    const auto progress = progress_();
     for (auto& victim : victims) {
         victim.outcome = Outcome::Pending;
         victim.reason = Reason::None;
-        if (victim.checkpoint_tag.empty()) continue;
+        if (victim.checkpoint_tag.empty()) {
+            if (!stopping_) {
+                victim.outcome = Outcome::Settled;
+                victim.reason = Reason::EmptyTag;
+            }
+            continue;
+        }
         auto at = entries_.find(victim.session_sha256);
         if (at != entries_.end() && at->second.tag == victim.checkpoint_tag) {
             auto& entry = at->second;
-            // The verifier may beat the coordinator to a storage notification.
-            if (!stopping_ && entry.phase == Phase::Settled && entry.reason == Reason::Quota &&
-                !entry.abandoned && entry.observed.storage != progress_().storage) {
-                entry.phase = Phase::Ready;
+            // The verifier may see progress before the coordinator takes the wait lock.
+            if (!stopping_ && entry.rearm_if_signalled(progress, signal_.pin_releases))
                 signal_.changed.notify_all();
-            }
             if (entry.phase == Phase::Settled && (!stopping_ || entry.reason == Reason::None)) {
                 victim.outcome = entry.abandoned ? Outcome::Abandoned : Outcome::Settled;
                 victim.reason = entry.reason;
@@ -107,13 +132,18 @@ void AutomaticCheckpointQueue::save_before_eviction(
                           (at->second.phase == Phase::Ready || at->second.phase == Phase::Running)))
             continue;
         try {
-            if (at == entries_.end() && !make_room()) continue;
-            Entry entry{.tag = std::string(victim.checkpoint_tag), .revision = next_revision_++,
-                        .pressure = true, .pressed_at = now};
-            if (at == entries_.end()) entries_.emplace(victim.session_sha256, std::move(entry));
-            else at->second = std::move(entry);
-            signal_.changed.notify_all();
+            if (at != entries_.end() || make_room()) {
+                Entry entry{.tag = std::string(victim.checkpoint_tag), .revision = next_revision_++,
+                            .pressure = true, .pressed_at = now};
+                if (at == entries_.end()) entries_.emplace(victim.session_sha256, std::move(entry));
+                else at->second = std::move(entry);
+                signal_.changed.notify_all();
+                continue;
+            }
         } catch (const std::bad_alloc&) {}
+        // No producer owns this tag. Let the verifier use exact disk coverage or protect it.
+        victim.outcome = Outcome::Settled;
+        victim.reason = Reason::Capacity;
     }
     // Do not consume answers here: a peer may still be pending or same-tag proof may fail.
 }
@@ -167,13 +197,10 @@ void AutomaticCheckpointQueue::run() {
         auto selected = entries_.end();
         for (auto at = entries_.begin(); at != entries_.end(); ++at) {
             auto& entry = at->second;
+            entry.rearm_if_signalled(progress, pin_releases);
             bool ready = entry.phase == Phase::Ready || entry.phase == Phase::RecordLoss;
-            if (entry.phase == Phase::PinBlocked)
-                ready = entry.observed_releases != pin_releases || entry.observed.storage != progress.storage;
-            if ((entry.phase == Phase::Settled && entry.reason == Reason::Quota && !entry.abandoned) ||
-                (entry.phase == Phase::Exhausted && entry.reason == Reason::Capacity))
-                ready = entry.observed.storage != progress.storage;
             if (entry.phase == Phase::Deferred) {
+                const bool signalled = advanced(entry.progress, entry.observed, progress);
                 auto fire = entry.progress == Source::Publication ? Clock::time_point::max()
                     : entry.refused_at + kCheckpointRetryFallback;
                 if (entry.window_from) {
@@ -187,7 +214,7 @@ void AutomaticCheckpointQueue::run() {
                 }
                 const auto earliest = entry.pressure && entry.busy && entry.progress != Source::Publication
                     ? entry.refused_at + kBusyPressureRetrySpacing : entry.refused_at;
-                if (advanced(entry.progress, entry.observed, progress)) fire = earliest;
+                if (signalled) fire = earliest;
                 ready = ready || now >= fire;
                 deadline = std::min(deadline, fire);
             }
@@ -204,16 +231,27 @@ void AutomaticCheckpointQueue::run() {
         const auto revision = selected->second.revision;
         if (selected->second.phase == Phase::RecordLoss) {
             auto& entry = selected->second;
-            const PressureAbandonment receipt{entry.reason, entry.loss_limit, entry.attempts,
-                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    now - entry.pressed_at).count()), ++abandoned_total_};
-            lock.unlock();
-            try { abandoned_(receipt); } catch (...) {}
-            lock.lock();
-            const auto live = entries_.find(key);
-            if (stopping_ || live == entries_.end() || live->second.revision != revision) continue;
-            live->second.abandoned = true;
-            live->second.phase = Phase::Settled;
+            if (entry.retry_at_limit(progress, FinalRetry::Signalled)) {
+                if (entry.phase == Phase::Ready) continue;
+            } else if (entry.final_retry == FinalRetry::ReceiptWithdrawn) {
+                entry.phase = Phase::Settled; // the earlier receipt is stale, not a second loss grant
+            } else {
+                const PressureAbandonment receipt{entry.reason, entry.loss_limit, entry.attempts,
+                    static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now - entry.pressed_at).count()), ++abandoned_total_};
+                lock.unlock();
+                try { abandoned_(receipt); } catch (...) {}
+                lock.lock();
+                const auto live = entries_.find(key);
+                if (stopping_ || live == entries_.end() || live->second.revision != revision) continue;
+                auto& current = live->second;
+                if (current.retry_at_limit(progress_(), FinalRetry::ReceiptWithdrawn)) {
+                    if (current.phase == Phase::Ready) continue;
+                } else {
+                    current.abandoned = true;
+                    current.phase = Phase::Settled;
+                }
+            }
         } else {
             const auto tag = selected->second.tag;
             selected->second.phase = Phase::Running;
@@ -242,9 +280,7 @@ void AutomaticCheckpointQueue::run() {
                 entry.phase = Phase::PinBlocked;
                 entry.observed_releases = pin_releases;
                 entry.window_from.reset();
-                continue; // no timer, budget spend or loss while waiting for a reader
-            }
-            if (entry.progress != Source::None) {
+            } else if (entry.progress != Source::None) {
                 const bool unmetered = result.awaiting_publication || (entry.pressure && entry.busy);
                 if (unmetered) entry.window_from.reset();
                 else if (entry.pressure && !entry.window_from) entry.window_from = entry.refused_at;
@@ -258,9 +294,10 @@ void AutomaticCheckpointQueue::run() {
                     }
                     entry.phase = Phase::Deferred;
                 }
-                continue;
-            }
-            entry.phase = Phase::Settled;
+            } else entry.phase = Phase::Settled;
+            // An unclaimed first attempt has finished: a verifier parked on it
+            // can now claim the tag, even if the result itself remains deferred.
+            if (entry.phase != Phase::Settled && !tag.empty()) continue;
         }
         // A refusal which is still pending announces no progress and never wakes itself.
         lock.unlock();

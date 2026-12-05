@@ -374,12 +374,17 @@ Automatic alone has no window; exhaustion waits for a new turn, promotion, or (f
 a successful storage change. Promotion of a tagged automatic entry retains spent *persistent*
 rearms, not automatic busy rearms; an untagged first run remains pending. At the
 64-entry bound prune settled entries without outstanding work before refusing new work.
+If the table cannot admit a victim, or pressure saves are disabled, there is no pending
+producer: require exact current coverage or protect the victim.
 Never synchronously invoke a save on the Engine worker. A completion wakeup cannot count as
 observed progress or arm its own retry.
 
-On exhaustion/failed deferral record **one** pressure abandonment receipt *before* settlement
-becomes visible. Invoke receipt callback outside coordinator lock, then recheck same revision
-and not stopping. Logging failure does not block serving. Retain terminal/abandoned answer for
+At the budget or window limit, try an already-signalled recovery before granting loss; do not
+reset the spent budget. If progress keeps arriving through that final attempt, protect the
+endpoint instead of retrying indefinitely. Record **one** pressure abandonment receipt *before*
+loss becomes visible. Invoke the callback outside the coordinator lock, then recheck the turn,
+Stop and matching progress. A signal that overtakes the receipt withdraws it: never grant loss
+on that stale receipt. Logging failure does not block serving. Retain terminal/abandoned answer for
 that turn; never report it as a saved copy. In drain, retryable and retained non-success answers
 remain pending for synchronous final save. Successful coverage still requires K3 victim proof.
 

@@ -80,7 +80,8 @@ class SessionCheckpointService final : public runtime::PressureCheckpointHandler
 public:
     using Receipt = std::function<void(const nlohmann::json&)>;
     SessionCheckpointService(SessionCheckpointStore, SessionCheckpointBindings,
-                             SessionCheckpointServiceOptions, Receipt);
+                             SessionCheckpointServiceOptions, Receipt,
+                             AutomaticCheckpointQueue::Now = AutomaticCheckpointQueue::Clock::now);
     ~SessionCheckpointService() override;
 
     [[nodiscard]] runtime::DurableImportResult restore(

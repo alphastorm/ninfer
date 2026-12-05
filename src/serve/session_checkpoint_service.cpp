@@ -87,7 +87,8 @@ bool lacks_native_endpoint(Reason reason) {
 } // namespace
 
 SessionCheckpointService::SessionCheckpointService(SessionCheckpointStore store, SessionCheckpointBindings bindings,
-                                                   SessionCheckpointServiceOptions options, Receipt emit)
+                                                   SessionCheckpointServiceOptions options, Receipt emit,
+                                                   AutomaticCheckpointQueue::Now now)
     : store_(std::move(store)), bindings_(require_bindings(std::move(bindings))), options_(std::move(options)),
       emit_(std::move(emit)),
       automatic_(
@@ -95,7 +96,7 @@ SessionCheckpointService::SessionCheckpointService(SessionCheckpointStore store,
           [this](auto session, auto tag) { return automatic_save(session, tag); },
           [this] { return CheckpointSaveProgress{bindings_.engine_progress(), publication_.load(), storage_.load()}; },
           [this] { bindings_.notify_engine(); },
-          [this](const auto& abandonment) { pressure_abandoned(abandonment); }) {
+          [this](const auto& abandonment) { pressure_abandoned(abandonment); }, std::move(now)) {
     if (!emit_) throw std::invalid_argument("checkpoint service requires a receipt sink");
     if (!options_.principal_scope.starts_with("principal:") ||
         !checkpoint_digest(std::string_view(options_.principal_scope).substr(10)))
@@ -405,10 +406,11 @@ AutomaticCheckpointResult SessionCheckpointService::automatic_save(
 }
 
 void SessionCheckpointService::save_before_eviction(std::span<runtime::PressureCheckpointVictim> victims) noexcept {
-    if (options_.pressure_save) automatic_.save_before_eviction(victims);
-    else for (auto& victim : victims) {
-        victim.outcome = runtime::PressureCheckpointOutcome::Pending;
-        victim.reason = Reason::None;
+    if (options_.pressure_save) return automatic_.save_before_eviction(victims);
+    const bool stop = automatic_.stopping();
+    for (auto& victim : victims) {
+        victim.outcome = stop ? runtime::PressureCheckpointOutcome::Pending : runtime::PressureCheckpointOutcome::Settled;
+        victim.reason = stop ? Reason::None : Reason::StoreDisabled;
     }
 }
 

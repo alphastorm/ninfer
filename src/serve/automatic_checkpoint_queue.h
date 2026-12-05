@@ -70,6 +70,7 @@ public:
 
 private:
     enum class Phase { Ready, Running, Deferred, PinBlocked, Exhausted, RecordLoss, Settled };
+    enum class FinalRetry { Unused, Signalled, ReceiptWithdrawn };
     struct Entry {
         std::string tag;
         std::uint64_t revision = 0;
@@ -88,6 +89,9 @@ private:
         Clock::time_point pressed_at{};
         std::optional<Clock::time_point> window_from;
         PressureAbandonLimit loss_limit = PressureAbandonLimit::Budget;
+        FinalRetry final_retry = FinalRetry::Unused;
+        bool rearm_if_signalled(CheckpointSaveProgress, std::uint64_t pin_releases) noexcept;
+        bool retry_at_limit(CheckpointSaveProgress, FinalRetry) noexcept;
     };
     struct DigestHash {
         using is_transparent = void;
