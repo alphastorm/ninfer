@@ -3,6 +3,7 @@
 #include "core/io/durable_file.h"
 #include "runtime/platform/linux/io_uring_checkpoint_backend.h"
 
+#include <sys/file.h>
 #include <sys/random.h>
 
 #include <array>
@@ -145,6 +146,16 @@ void write_synced(const DurableDirectory& dir, const std::string& name, std::str
 struct Current {
     std::string name;
     struct stat entry;
+};
+
+// Catalog evidence survives the last reader, without keeping its fds open or pinning storage.
+struct Publication {
+    Publication(Current current, struct stat directory)
+        : current(std::move(current)), directory(directory) {}
+    const Current current;
+    const struct stat directory;
+    std::atomic<Reason> corrupt{Reason::None};
+    std::weak_ptr<CheckpointGeneration> pin;
 };
 
 std::optional<Current> read_current(const DurableDirectory& session) {
@@ -444,10 +455,10 @@ private:
 
 class CheckpointGeneration {
 public:
-    CheckpointGeneration(std::string digest, Current current, DurableDirectory session,
-                         DurableDirectory dir)
-        : digest(std::move(digest)), current(std::move(current)), session(std::move(session)),
-          dir(std::move(dir)) {}
+    CheckpointGeneration(std::shared_ptr<SessionCheckpointStore::Impl> owner, std::string digest,
+                         std::shared_ptr<Publication> publication, DurableDirectory session, DurableDirectory dir)
+        : owner(std::move(owner)), digest(std::move(digest)), publication(std::move(publication)),
+          session(std::move(session)), dir(std::move(dir)) {}
 
     bool freeze() noexcept {
         unsigned idle = 0;
@@ -456,7 +467,7 @@ public:
     void reopen() noexcept { guards.store(0, std::memory_order_release); }
     bool acquire() const noexcept {
         auto count = guards.load(std::memory_order_acquire);
-        while (count < closed - 1 && corrupt.load() == Reason::None) {
+        while (count < closed - 1 && publication->corrupt.load() == Reason::None) {
             if (guards.compare_exchange_weak(count, count + 1, std::memory_order_acq_rel)) return true;
         }
         return false;
@@ -465,10 +476,11 @@ public:
         static_cast<const CheckpointGeneration*>(value)->guards.fetch_sub(1, std::memory_order_release);
     }
 
+    // Readers and version tokens can outlive the store facade; retain the catalog's root lease.
+    const std::shared_ptr<SessionCheckpointStore::Impl> owner;
     const std::string digest;
-    const Current current;
+    const std::shared_ptr<Publication> publication;
     const DurableDirectory session, dir;
-    std::atomic<Reason> corrupt{Reason::None};
 
 private:
     static constexpr unsigned closed = 1U << 31U;
@@ -570,7 +582,7 @@ public:
     }
     Reason failure_reason() const noexcept override { return failure_.load(); }
     std::shared_ptr<const runtime::ContinuationCheckpointReader> fresh_reader() const override {
-        if (generation_->corrupt.load() != Reason::None) return {};
+        if (generation_->publication->corrupt.load() != Reason::None) return {};
         return std::make_shared<DirectoryReader>(generation_, files_, queue_);
     }
 
@@ -587,11 +599,11 @@ private:
     bool fail(Reason reason) const noexcept {
         failure_.store(reason);
         if (reason == Reason::PayloadSizeMismatch || reason == Reason::PayloadDigestMismatch)
-            generation_->corrupt.store(reason);
+            generation_->publication->corrupt.store(reason);
         return false;
     }
     bool complete_locked() const {
-        return failure_.load() == Reason::None && generation_->corrupt.load() == Reason::None &&
+        return failure_.load() == Reason::None && generation_->publication->corrupt.load() == Reason::None &&
                index_read_ && progress_.size() == files_->size() &&
                std::all_of(progress_.begin(), progress_.end(), [](const auto& item) { return item.second.complete; });
     }
@@ -625,14 +637,24 @@ native_queue(const DurableDirectory& root) {
 
 std::string pin_key(const std::string& digest, const std::string& name) { return digest + "/" + name; }
 
+DurableDirectory own_root(const std::filesystem::path& path) {
+    auto root = DurableDirectory::open_root(path, true);
+    while (::flock(root.fd(), LOCK_EX | LOCK_NB) < 0) {
+        if (errno == EINTR) continue;
+        if (errno == EWOULDBLOCK) refuse(Reason::TransactionBusy, "checkpoint root already in use");
+        throw std::system_error(errno, std::generic_category(), "lock checkpoint root");
+    }
+    return root;
+}
+
 } // namespace
 
-class SessionCheckpointStore::Impl {
+class SessionCheckpointStore::Impl : public std::enable_shared_from_this<Impl> {
 public:
     Impl(SessionCheckpointStoreOptions options, CheckpointIdentity identity,
          std::shared_ptr<runtime::ContinuationCheckpointReadQueue> selected)
         : options(std::move(options)), identity(std::move(identity)),
-          root(DurableDirectory::open_root(this->options.root, true)),
+          root(own_root(this->options.root)),
           sessions(root.directory("sessions", true)), tombstones(root.directory(".tombstones", true)),
           queue(selected ? std::move(selected) : native_queue(root)) {
         if (!queue->available()) refuse(Reason::IoUnavailable, "checkpoint read queue unavailable");
@@ -649,19 +671,23 @@ public:
         if (!current) return {};
         auto dir = session.directory("generations").directory(current->name);
         const auto key = pin_key(digest, current->name);
-        auto at = pins.find(key);
-        if (at != pins.end()) {
-            if (auto active = at->second.lock()) {
-                if (!io::same_file_version(active->current.entry, current->entry) ||
-                    !io::same_file(active->dir.status(), dir.status()))
-                    refuse(Reason::IoUnavailable, "pinned checkpoint generation changed");
-                return active;
-            }
+        const auto directory = dir.status();
+        auto at = publications.find(key);
+        if (at == publications.end() || !io::same_file_version(at->second->current.entry, current->entry) ||
+            !io::same_file(at->second->directory, directory)) {
+            if (at != publications.end() && !at->second->pin.expired())
+                refuse(Reason::IoUnavailable, "pinned checkpoint generation changed");
+            // A crash or a failed fsync after rename may have left a complete but unacknowledged
+            // pointer. Under exclusive catalog ownership, confirm both parent links before use.
+            session.sync();
+            sessions.sync();
+            at = publications.insert_or_assign(key,
+                std::make_shared<Publication>(std::move(*current), directory)).first;
         }
-        std::erase_if(pins, [](const auto& item) { return item.second.expired(); });
+        if (auto active = at->second->pin.lock()) return active;
         auto result = std::make_shared<CheckpointGeneration>(
-            std::move(digest), std::move(*current), std::move(session), std::move(dir));
-        pins.emplace(key, result);
+            shared_from_this(), std::move(digest), at->second, std::move(session), std::move(dir));
+        at->second->pin = result;
         ++revision;
         return result;
     }
@@ -671,15 +697,23 @@ public:
         const auto session = sessions.directory(generation.digest);
         if (!io::same_file(session.status(), generation.session.status())) return false;
         const auto current = read_current(session);
-        if (!current || current->name != generation.current.name ||
-            !io::same_file_version(current->entry, generation.current.entry)) return false;
+        const auto& selected = generation.publication->current;
+        if (!current || current->name != selected.name ||
+            !io::same_file_version(current->entry, selected.entry)) return false;
         const auto latest = session.directory("generations").entry(current->name);
         return latest && io::same_file(*latest, generation.dir.status());
     }
 
     std::shared_ptr<CheckpointGeneration> pinned(const std::string& digest, const std::string& name) const {
-        const auto at = pins.find(pin_key(digest, name));
-        return at == pins.end() ? nullptr : at->second.lock();
+        const auto at = publications.find(pin_key(digest, name));
+        return at == publications.end() ? nullptr : at->second->pin.lock();
+    }
+
+    void failed_rename(const std::shared_ptr<CheckpointGeneration>& lease, bool attempted) noexcept {
+        if (attempted) ++revision;
+        try {
+            if (lease && (!attempted || is_current(*lease))) lease->reopen();
+        } catch (...) {} // An uncertain pointer must stay closed.
     }
 
     bool remove_current(const DurableDirectory& session, const std::shared_ptr<CheckpointGeneration>& lease,
@@ -693,13 +727,12 @@ public:
             ++revision;
             return true;
         } catch (...) {
-            if (attempted) ++revision;
-            else if (lease) lease->reopen();
+            failed_rename(lease, attempted);
             throw;
         }
     }
 
-    enum class Kind : std::uint8_t { Tombstone, Staging, Stale, ShortCurrent, Current };
+    enum class Kind : std::uint8_t { Tombstone, TemporaryPointer, Staging, Stale, ShortCurrent, Current };
     struct Candidate {
         Kind kind;
         std::string digest, name;
@@ -727,7 +760,13 @@ public:
                 if (name == "generations") continue;
                 const auto entry = session.entry(name);
                 if (!entry) refuse(Reason::IoUnavailable, "checkpoint session entry disappeared");
-                add_bytes(out.bytes, size_of(*entry));
+                const auto bytes = size_of(*entry);
+                add_bytes(out.bytes, bytes);
+                if (name.starts_with(".current-")) {
+                    const auto suffix = std::string_view(name).substr(9);
+                    if (generation_name(suffix) && !(digest == writing_digest && suffix == writing_name))
+                        out.candidates.push_back({Kind::TemporaryPointer, digest, name, bytes, 0});
+                }
             }
             if (!session.entry("generations")) {
                 if (current) refuse(Reason::IoUnavailable, "checkpoint current has no generation directory");
@@ -774,8 +813,9 @@ public:
     bool cleanup(const Candidate& candidate) {
         try {
             if (candidate.kind == Kind::Tombstone) return tombstones.remove_tree(candidate.name);
-            if (pinned(candidate.digest, candidate.name)) return false;
             const auto session = sessions.directory(candidate.digest);
+            if (candidate.kind == Kind::TemporaryPointer) return session.remove_tree(candidate.name);
+            if (pinned(candidate.digest, candidate.name)) return false;
             const auto generations = session.directory("generations");
             const auto tomb_name = nonce();
             const auto live = read_current(session);
@@ -785,6 +825,7 @@ public:
                 (void)tombstones.remove_tree(tomb_name + "-current");
             }
             generations.rename(candidate.name, tombstones, tomb_name, false);
+            publications.erase(pin_key(candidate.digest, candidate.name));
             ++revision;
             generations.sync();
             tombstones.sync();
@@ -792,7 +833,8 @@ public:
         } catch (...) { return false; }
     }
 
-    bool make_space(const std::string& saving, std::uint64_t incoming, std::uint64_t superseded) {
+    bool make_space(const std::string& saving, std::uint64_t incoming, std::uint64_t superseded,
+                    bool previous_pinned) {
         auto scan = inventory(saving);
         bool healthy = true;
         for (const auto& candidate : scan.candidates) {
@@ -806,6 +848,8 @@ public:
         auto excess = scan.bytes - options.quota_bytes;
         if (!healthy || excess > incoming) return false;
         if (excess <= superseded) return true;
+        // Unrelated authority is not a reserve for a still-live reader of the replaced bytes.
+        if (previous_pinned) return false;
         excess -= superseded;
         for (const auto& candidate : scan.candidates) {
             if (candidate.kind < Kind::ShortCurrent) continue;
@@ -830,7 +874,7 @@ public:
     const DurableDirectory root, sessions, tombstones;
     const std::shared_ptr<runtime::ContinuationCheckpointReadQueue> queue;
     std::mutex catalog;
-    std::unordered_map<std::string, std::weak_ptr<CheckpointGeneration>> pins;
+    std::unordered_map<std::string, std::shared_ptr<Publication>> publications;
     std::string writing_digest, writing_name;
     std::uint64_t revision = 0;
 };
@@ -854,7 +898,7 @@ public:
             std::lock_guard lock(owner_->catalog);
             if (!owner_->is_current(*generation_) || !reader_->attest_index()) return false;
             const auto manifest = read_manifest(generation_->dir, owner_->options, owner_->identity,
-                                                generation_->digest, generation_->current.name);
+                                                generation_->digest, generation_->publication->current.name);
             if (!manifest.authenticated || manifest.replay_only || manifest.tag != tag_ ||
                 manifest.engine.payload_bytes != stats_.payload_bytes ||
                 manifest.engine.frontier_tokens != stats_.frontier_tokens ||
@@ -1023,8 +1067,11 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
             if (previous.has_value() != now.has_value() ||
                 (now && !io::same_file_version(now->entry, previous->entry)))
                 refuse(Reason::StalePublication, "checkpoint current changed during export");
-            const auto superseded = previous ? generations->directory(previous->name).tree_bytes() : 0;
-            if (!store.make_space(digest, transient, superseded))
+            const bool previous_pinned = previous && store.pinned(digest, previous->name);
+            auto superseded = previous ? size_of(previous->entry) : 0;
+            if (previous && !previous_pinned)
+                add_bytes(superseded, generations->directory(previous->name).tree_bytes());
+            if (!store.make_space(digest, transient, superseded, previous_pinned))
                 refuse(Reason::Quota, "checkpoint storage quota refused");
             generations->rename(staging, *generations, name, false);
             renamed = true;
@@ -1077,9 +1124,8 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
                 ++store.revision;
                 ack = true;
             } catch (...) {
-                if (pointer_attempted) ++store.revision;
-                else if (prior) prior->reopen();
                 failure = active_reason();
+                store.failed_rename(prior, pointer_attempted);
             }
             return ack;
         });
@@ -1116,8 +1162,9 @@ SessionCheckpointLoadResult SessionCheckpointStore::load(
         version.generation_ = store.pin(std::string(digest));
         if (!version.generation_) return {};
         const auto& gen = *version.generation_;
-        auto manifest = read_manifest(gen.dir, store.options, store.identity, digest, gen.current.name);
-        if (const auto known = gen.corrupt.load(); known != Reason::None)
+        const auto& name = gen.publication->current.name;
+        auto manifest = read_manifest(gen.dir, store.options, store.identity, digest, name);
+        if (const auto known = gen.publication->corrupt.load(); known != Reason::None)
             refuse(known, "checkpoint generation was proved corrupt");
         if (manifest.engine.frontier_tokens > store.identity.runtime().engine.max_context)
             refuse(Reason::InvalidIndex, "checkpoint frontier exceeds active context");
@@ -1156,7 +1203,7 @@ SessionCheckpointLoadResult SessionCheckpointStore::load(
                                       [&](const auto& record) { return record.id == *required; }))
             return {.state = Load::Missing, .reason = Reason::RequiredResponseMissing};
         VerifiedSessionCheckpoint available{.responses = std::move(snapshot), .expected_engine = manifest.engine,
-            .version = version, .generation = gen.current.name, .created_at_unix_ms = manifest.created_at,
+            .version = version, .generation = name, .created_at_unix_ms = manifest.created_at,
             .bytes = gen.dir.tree_bytes(), .origin_authenticated = manifest.authenticated};
         if (!manifest.replay_only)
             available.engine = std::make_shared<DirectoryReader>(version.generation_,
@@ -1164,6 +1211,8 @@ SessionCheckpointLoadResult SessionCheckpointStore::load(
         return {.state = Load::Available, .reason = Reason::None, .checkpoint = std::move(available)};
     } catch (...) {
         const auto reason = active_reason();
+        // A key rotation is indistinguishable from a damaged MAC. Refuse access, not ownership.
+        if (reason == Reason::OriginMacMismatch) return {.state = Load::Corrupt, .reason = reason};
         if (checkpoint_integrity_failure(reason)) {
             quarantine(version, reason);
             return {.state = Load::Corrupt, .reason = reason};
@@ -1231,7 +1280,7 @@ void SessionCheckpointStore::quarantine(const SessionCheckpointVersion& version,
     if (!version.generation_ || !checkpoint_integrity_failure(reason)) return;
     auto& store = *impl_;
     try {
-        version.generation_->corrupt.store(reason);
+        version.generation_->publication->corrupt.store(reason);
         const auto tomb = nonce() + "-corrupt-current";
         std::lock_guard lock(store.catalog);
         if (store.is_current(*version.generation_))

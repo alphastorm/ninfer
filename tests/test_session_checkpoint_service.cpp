@@ -1,3 +1,4 @@
+#include "fixtures/durable/file_faults.h"
 #include "fixtures/durable/store_test.h"
 #include "serve/session_checkpoint_service.h"
 
@@ -85,6 +86,7 @@ private:
         ~Native() override { abort(); }
         rt::DurableImportResult commit() noexcept override {
             if (owner_.epoch.load() != epoch_) return {Import::IdentityMismatch, Reason::StaleRevision};
+            ++owner_.epoch;
             ++owner_.native_commits;
             finished_ = true;
             return {Import::Imported, Reason::None, stats_};
@@ -157,6 +159,176 @@ private:
     };
 };
 
+sv::OpenAIResponseStoreSnapshot disk_lineage() {
+    auto stored = snapshot(session, "latest");
+    stored.records.front().publication_order = 2;
+    stored.records.insert(stored.records.begin(), record(session, "disk-only"));
+    return stored;
+}
+
+void rotated_origin_preserves_authority() {
+    Temp temp;
+    const auto options = store_options(temp.path);
+    auto rotated = options;
+    rotated.origin_key = sv::derive_checkpoint_origin_key("replacement-fixture-key");
+    const auto queue = std::make_shared<FileReadQueue>();
+    const auto seeded = save(sv::SessionCheckpointStore(options, identity(), queue), disk_lineage());
+    check(seeded.committed(), "seed original origin");
+    {
+        Authority owner;
+        sv::SessionCheckpointStore store(rotated, identity(), queue);
+        const auto new_scope = "principal:" + std::string(64, 'e');
+        sv::SessionCheckpointService service(store, owner.bind(), {.principal_scope = new_scope}, [](const Json&) {});
+        const auto status = service.status(session);
+        check(status.at("state") != "available" && !status.contains("response_records") &&
+              service.restore(session, "disk-only", new_scope, true, true).reason == Reason::OriginMacMismatch &&
+              owner.live.empty() && !owner.native_commits, "replacement origin exposed original session");
+        check(service.erase(session).reason == Reason::OriginMacMismatch &&
+              service.erase_response(session, "disk-only").reason == Reason::OriginMacMismatch &&
+              save(store, snapshot()).reason == Reason::OriginMacMismatch, "replacement origin mutated authority");
+        store.collect_garbage();
+    }
+    sv::SessionCheckpointStore original(options, identity(), queue);
+    const auto disk = original.load(session, "disk-only");
+    check(disk.checkpoint && disk.checkpoint->generation == seeded.generation &&
+          disk.checkpoint->responses.records.size() == 2, "original bearer lost its saved lineage");
+    validate(*disk.checkpoint->engine);
+}
+
+void pinned_survivor_quota() {
+    for (const bool unrelated : {false, true}) {
+        Temp temp;
+        auto options = store_options(temp.path);
+        const auto queue = std::make_shared<FileReadQueue>();
+        {
+            sv::SessionCheckpointStore seed(options, identity(), queue);
+            check(save(seed, disk_lineage()).committed(), "seed survivor rewrite");
+            if (unrelated) check(save(seed, snapshot(foreign)).committed(), "seed unrelated current");
+        }
+        options.quota_bytes = ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes();
+        Authority owner;
+        owner.live.emplace(session, snapshot(session, "latest"));
+        sv::SessionCheckpointStore store(options, identity(), queue);
+        sv::SessionCheckpointService service(store, owner.bind(), {.principal_scope = principal}, [](const Json&) {});
+        const auto removed = service.erase_response(session, "latest");
+        check(!removed.erased && removed.reason == Reason::Quota && owner.live.at(session).latest_response_id == "latest" &&
+              store.load(session, "disk-only").checkpoint->responses.latest_response_id == "latest" &&
+              (!unrelated || store.load(foreign).checkpoint), "survivor rewrite borrowed pinned or unrelated authority");
+        check(ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes() == options.quota_bytes,
+              "refused survivor rewrite left excess storage");
+    }
+}
+
+void shutdown_reconciles_eviction() {
+    Temp temp, measure;
+    const auto queue = std::make_shared<FileReadQueue>();
+    check(save(sv::SessionCheckpointStore(store_options(measure.path), identity(), queue), snapshot()).committed(),
+          "measure one final generation");
+    auto options = store_options(temp.path);
+    options.quota_bytes = ninfer::io::DurableDirectory::open_root(measure.path, false).tree_bytes()
+                          + std::filesystem::file_size(current(measure.path));
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    owner.live.emplace(foreign, snapshot(foreign));
+    sv::SessionCheckpointStore store(options, identity(), queue);
+    unsigned published = 0;
+    sv::SessionCheckpointService service(store, owner.bind(),
+        {.principal_scope = principal, .shutdown_report = temp.path / "stop.json"},
+        [&](const Json& value) { if (value.at("committed") == true) ++published; });
+    const auto complete = service.final_save();
+    const auto report = Json::parse(read(temp.path / "stop.json"));
+    check(published == 2 && !complete && report.at("complete") == false && report.at("saved") == 1 &&
+          report.at("refused") == 1 && !store.load(session).checkpoint && store.load(foreign).checkpoint,
+          "Stop counted a generation evicted by a subsequent successful final save");
+}
+
+void unconfirmed_pointer_is_not_coverage() {
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    sv::SessionCheckpointService service(store, owner.bind(),
+        {.principal_scope = principal, .shutdown_report = temp.path / "stop.json"}, [](const Json&) {});
+    hook.store(+[](Fault op, std::string_view path) {
+        return op == Fault::Sync && path.ends_with(session) ? EIO : 0;
+    });
+    const auto result = service.save(session);
+    check(result.at("committed") == false && std::filesystem::exists(current(temp.path)),
+          "expected visible, unacknowledged publication");
+    check(!service.pin_recoverable(session, "resp-a") && store.load(session).reason == Reason::IoUnavailable,
+          "unsynced pointer supplied durable coverage");
+    check(!service.final_save() && Json::parse(read(temp.path / "stop.json")).at("refused") == 1,
+          "unconfirmed pointer authorized successful Stop");
+    hook.store(nullptr);
+    auto proof = service.pin_recoverable(session, "resp-a");
+    check(bool(proof), "could not reconcile visible publication after storage recovered");
+    validate(*proof->reader());
+    check(proof->attest() && proof->try_guard_current(), "reconciled publication did not support reclaim");
+}
+
+void rejected_native_proof_reexports() {
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    const auto first = save(store, snapshot());
+    check(first.committed(), "seed pressure coverage");
+    std::mutex mutex;
+    std::condition_variable changed;
+    auto bindings = owner.bind();
+    bindings.notify_engine = [&] { std::lock_guard lock(mutex); changed.notify_all(); };
+    sv::SessionCheckpointService service(store, std::move(bindings), {.principal_scope = principal}, [](const Json&) {});
+    const auto await_saved = [&] {
+        std::unique_lock lock(mutex);
+        rt::PressureCheckpointVictim victim{session, "resp-a"};
+        check(changed.wait_for(lock, std::chrono::seconds(2), [&] {
+            service.save_before_eviction(std::span(&victim, 1));
+            return victim.outcome == rt::PressureCheckpointOutcome::Settled;
+        }) && victim.reason == Reason::None, "pressure save did not settle with coverage");
+    };
+    await_saved();
+    auto proof = service.pin_recoverable(session, "resp-a");
+    check(bool(proof), "expected initial pressure proof");
+    std::array<std::byte, 16> delivered;
+    write(generations(temp.path) / first.generation / "engine/state/0.bin", std::string(delivered.size(), 'x'));
+    check(!proof->reader()->read_file("engine/state/0.bin", 0, delivered) &&
+          proof->reader()->failure_reason() == Reason::PayloadDigestMismatch, "verifier accepted changed native bytes");
+    proof.reset(); // No reader or other generation token is alive when the coordinator retries.
+    service.invalidate_saved(session, "resp-a");
+    await_saved();
+    check(read(current(temp.path)) != first.generation + "\n", "pressure retry reused the rejected generation");
+    auto fresh = service.pin_recoverable(session, "resp-a");
+    check(bool(fresh), "retry did not produce a new proof");
+    validate(*fresh->reader());
+    check(fresh->attest() && fresh->try_guard_current(), "newly exported proof could not authorize reclaim");
+}
+
+void restore_during_snapshot_to_export() {
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot(session, "latest"));
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    check(save(store, disk_lineage()).committed(), "seed disk-only response before overlapping restore");
+    auto bindings = owner.bind();
+    std::promise<void> captured, resume;
+    auto go = resume.get_future();
+    bindings.snapshot = [&, original = std::move(bindings.snapshot)](auto key) {
+        auto captured_ram = original(key);
+        captured.set_value();
+        go.wait();
+        return captured_ram;
+    };
+    sv::SessionCheckpointService service(store, std::move(bindings), {.principal_scope = principal}, [](const Json&) {});
+    auto saving = std::async(std::launch::async, [&] { return service.save(session); });
+    captured.get_future().wait();
+    const auto overlap = service.restore(session, "disk-only", principal, true, true);
+    resume.set_value();
+    const auto saved = saving.get();
+    check(saved.at("committed") == true && overlap.reason == Reason::TransactionBusy && !owner.native_commits &&
+          service.restore(session, "disk-only", principal, true, true).reason == Reason::RequiredResponseMissing,
+          "restore published disk-only state inside an older RAM snapshot's export interval");
+}
+
 void guarded_restore_and_delete() {
     Temp temp;
     const auto options = store_options(temp.path);
@@ -165,10 +337,7 @@ void guarded_restore_and_delete() {
     std::vector<Json> receipts;
     sv::SessionCheckpointService service(store, owner.bind(),
         {.principal_scope = principal, .autosave = false}, [&](const Json& value) { receipts.push_back(value); });
-    auto stored = snapshot(session, "latest");
-    stored.records.front().publication_order = 2;
-    stored.records.insert(stored.records.begin(), record(session, "disk-only"));
-    check(save(store, stored).committed(), "seed scoped stored lineage");
+    check(save(store, disk_lineage()).committed(), "seed scoped stored lineage");
     check(service.restore(session, "latest", "principal:" + std::string(64, 'e'), true, true).reason ==
           Reason::RequiredResponseMissing && owner.live.empty(), "foreign principal restored native state");
     check(service.restore(foreign, "latest", principal, true, true).state != Import::Imported,
@@ -248,4 +417,15 @@ void shutdown_retries() {
 }
 } // namespace
 
-int main() { return run([] { guarded_restore_and_delete(); shutdown_retries(); }); }
+int main() {
+    return run([] {
+        rotated_origin_preserves_authority();
+        pinned_survivor_quota();
+        shutdown_reconciles_eviction();
+        unconfirmed_pointer_is_not_coverage();
+        rejected_native_proof_reexports();
+        restore_during_snapshot_to_export();
+        guarded_restore_and_delete();
+        shutdown_retries();
+    });
+}

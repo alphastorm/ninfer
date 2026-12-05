@@ -50,21 +50,29 @@ void kill_at_pointer(const std::filesystem::path& root, Fault fault, std::string
     char marker = '\0';
     const bool reached = ::poll(&event, 1, 2000) == 1 && ::read(notify[0], &marker, 1) == 1;
     ::close(notify[0]);
+    bool excluded = false;
+    try {
+        sv::SessionCheckpointStore rival(store_options(root), identity(), std::make_shared<FileReadQueue>());
+        rival.collect_garbage();
+    } catch (const sv::CheckpointFailure& e) { excluded = e.reason == Reason::TransactionBusy; }
     const auto killed = ::kill(child, SIGKILL);
     int status = 0;
     const auto joined = ::waitpid(child, &status, 0);
     check(reached && marker == 'W', "writer acknowledged or failed instead of reaching the publication barrier");
     check(!killed && joined == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
           "publication writer did not die at the barrier");
+    check(excluded, "second catalog could collect a live publisher's unpublished generation");
 }
 
 void publication_faults() {
     Temp temp;
-    const auto queue = std::make_shared<FileReadQueue>();
-    sv::SessionCheckpointStore store(store_options(temp.path), identity(), queue);
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
     const auto old = save(store, snapshot());
     check(old.committed(), "initial checkpoint was not published");
     const auto anchor = read(current(temp.path));
+    auto proof = store.pin_recoverable(session, "resp-a");
+    validate(*proof->reader());
+    check(proof->attest(), "seed generation guard before rename failures");
     for (const int mode : {1, 2, 3}) {
         pointer_renamed = false;
         failure = mode;
@@ -73,14 +81,23 @@ void publication_faults() {
         hook.store(nullptr);
         check(!result.committed() && result.generation.empty() &&
               result.reason == (mode == 3 ? Reason::IoUnavailable : Reason::Capacity), "fault was falsely acknowledged");
-        if (mode < 3) check(read(current(temp.path)) == anchor, "failed pre-publication changed current");
-        else {
+        if (mode < 3) {
+            check(read(current(temp.path)) == anchor && proof->try_guard_current(),
+                  "failed pre-publication changed current or left its guard permanently closed");
+        } else {
             const auto loaded = store.load(session);
             check(loaded.checkpoint && loaded.checkpoint->responses.latest_response_id == "resp-fault",
                   "post-rename sync failure destructively undid an observed pointer");
             validate(*loaded.checkpoint->engine, new_state);
         }
     }
+}
+
+void restart_with_exclusive_root() {
+    Temp temp;
+    const auto queue = std::make_shared<FileReadQueue>();
+    check(save(sv::SessionCheckpointStore(store_options(temp.path), identity(), queue),
+               snapshot(session, "resp-fault"), new_state).committed(), "seed restart generation");
     for (const auto gate : {Fault::BeforeRename, Fault::AfterRename}) {
         kill_at_pointer(temp.path, gate, "resp-after-kill");
         sv::SessionCheckpointStore reopened(store_options(temp.path), identity(), queue);
@@ -89,6 +106,10 @@ void publication_faults() {
         check(load.checkpoint && load.checkpoint->responses.latest_response_id == expected,
               "reopen chose an incomplete or unpublished generation");
         validate(*load.checkpoint->engine, new_state);
+        reopened.collect_garbage();
+        for (const auto& entry : std::filesystem::directory_iterator(current(temp.path).parent_path()))
+            check(!entry.path().filename().string().starts_with(".current-"),
+                  "restart cleanup leaked an unpublished pointer");
     }
 }
 
@@ -96,9 +117,14 @@ void origin_and_read_failures() {
     Temp temp;
     const auto queue = std::make_shared<FileReadQueue>();
     const auto options = store_options(temp.path);
-    sv::SessionCheckpointStore store(options, identity(), queue);
-    const auto saved = save(store, snapshot());
+    const auto saved = save(sv::SessionCheckpointStore(options, identity(), queue), snapshot());
     check(saved.committed(), "save for origin test failed");
+    {
+        sv::SessionCheckpointStore changed_dtype(options, identity("fp32"), queue);
+        check(changed_dtype.load(session).reason == Reason::FingerprintMismatch &&
+              std::filesystem::exists(current(temp.path)), "different effective dtype exposed a reader or mutated disk");
+    }
+    sv::SessionCheckpointStore store(options, identity(), queue);
     const auto root = generations(temp.path) / saved.generation;
     const auto original = read(root / "manifest.json");
     const auto mac = read(root / "manifest.mac");
@@ -111,10 +137,6 @@ void origin_and_read_failures() {
     check(store.load(session).reason == Reason::OriginRequired && std::filesystem::exists(current(temp.path)),
           "missing origin was treated as corruption");
     write(root / "manifest.mac", mac);
-    sv::SessionCheckpointStore changed_dtype(options, identity("fp32"), queue);
-    check(changed_dtype.load(session).reason == Reason::FingerprintMismatch &&
-          std::filesystem::exists(current(temp.path)), "different effective dtype exposed a reader or mutated disk");
-
     auto loaded = store.load(session, "resp-a");
     check(loaded.checkpoint && loaded.checkpoint->origin_authenticated, "authenticated load failed");
     std::array<std::byte, index_bytes.size()> data;
@@ -143,10 +165,10 @@ void origin_and_read_failures() {
 void pinned_current_and_quota() {
     Temp temp;
     auto options = store_options(temp.path);
-    options.quota_bytes = 9000;
     const auto queue = std::make_shared<FileReadQueue>();
+    const auto first = save(sv::SessionCheckpointStore(options, identity(), queue), snapshot());
+    options.quota_bytes = 2 * ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes();
     sv::SessionCheckpointStore store(options, identity(), queue);
-    const auto first = save(store, snapshot());
     auto proof = store.pin_recoverable(session, "resp-a");
     check(first.committed() && proof && !proof->try_guard_current(), "generation pin alone authorized reclaim");
     check(!store.pin_recoverable(session, "different-tag") && !store.pin_recoverable(foreign, "resp-a"),
@@ -188,6 +210,19 @@ void confined_root() {
     const auto result = save(store, snapshot());
     check(result.committed() && !std::filesystem::exists(outside.path / "sessions") &&
           std::filesystem::exists(current(moved)), "store followed replacement path instead of pinned root");
+}
+
+void exact_fit_replacement() {
+    Temp temp;
+    auto options = store_options(temp.path);
+    const auto queue = std::make_shared<FileReadQueue>();
+    check(save(sv::SessionCheckpointStore(options, identity(), queue), snapshot()).committed(), "seed exact fit");
+    options.quota_bytes = ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes();
+    sv::SessionCheckpointStore store(options, identity(), queue);
+    const auto second = save(store, snapshot(session, "resp-b"));
+    check(second.committed() && store.load(session).checkpoint->generation == second.generation &&
+          ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes() == options.quota_bytes,
+          "replacement charged the retired pointer against its exact-fit quota");
 }
 
 void export_proof_survives_quota_planning() {
@@ -232,9 +267,11 @@ void unavailable_queue_has_no_fallback() {
 int main() {
     return run([] {
         publication_faults();
+        restart_with_exclusive_root();
         origin_and_read_failures();
         pinned_current_and_quota();
         confined_root();
+        exact_fit_replacement();
         export_proof_survives_quota_planning();
         unavailable_queue_has_no_fallback();
     });

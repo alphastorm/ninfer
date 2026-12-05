@@ -211,7 +211,6 @@ Reason checkpoint_io_reason(const std::error_code& error) noexcept {
 
 bool checkpoint_integrity_failure(Reason reason) noexcept {
     switch (reason) {
-    case Reason::OriginMacMismatch:
     case Reason::InvalidManifest:
     case Reason::InvalidIndex:
     case Reason::PayloadSizeMismatch:

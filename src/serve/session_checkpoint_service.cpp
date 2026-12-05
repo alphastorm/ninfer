@@ -128,6 +128,9 @@ runtime::DurableImportResult SessionCheckpointService::restore(
             if (stopping_.load()) return {Import::PolicyDisabled, Reason::Cancelled};
             if (!principal || *principal != options_.principal_scope || !checkpoint_digest(session))
                 return {Import::IdentityMismatch, Reason::RequiredResponseMissing};
+            auto operation = session_operation(session);
+            std::unique_lock lock(*operation, std::try_to_lock);
+            if (!lock) return {Import::Unavailable, Reason::TransactionBusy};
             auto guard = bindings_.begin_restore(session);
             if (!guard) return {Import::Unavailable, Reason::TransactionBusy};
             runtime::DurableImportTarget target{.session_sha256 = std::string(session),
@@ -217,10 +220,11 @@ SessionCheckpointService::Save SessionCheckpointService::save_session(
             return outcome;
         }
         if (allow_covered && store_.may_hold(session)) {
-            const auto disk = store_.load(session, outcome.tag);
+            auto disk = store_.load(session, outcome.tag);
             if (disk.checkpoint && disk.checkpoint->origin_authenticated &&
                 same_records(*snapshot, disk.checkpoint->responses)) {
                 outcome.covered = true;
+                outcome.result.generation = std::move(disk.checkpoint->generation);
                 return outcome;
             }
         }
@@ -446,22 +450,30 @@ bool SessionCheckpointService::final_save() noexcept {
     stopping_.store(true);
     ShutdownCheckpointSummary summary;
     std::vector<std::string> sessions;
-    try { sessions = bindings_.session_digests(); } catch (...) { ++summary.refused; }
+    struct Coverage { std::string digest, generation; bool published; };
+    std::vector<Coverage> coverage;
+    try {
+        sessions = bindings_.session_digests();
+        coverage.reserve(sessions.size());
+    } catch (...) { sessions.clear(); ++summary.refused; }
     automatic_.drain();
-    const auto count = [&](const Save& saved) {
+    const auto count = [&](std::string& session, Save saved) {
         if (saved.result.committed()) ++summary.saved;
         else if (saved.covered || saved.result.reason == Reason::NoSessionRecords) ++summary.skipped;
         else ++summary.refused;
         if (!saved.covered) {
             try { receipt(save_receipt(saved)); } catch (...) {}
         }
+        if (saved.result.committed() || saved.covered)
+            coverage.push_back({std::move(session), std::move(saved.result.generation), saved.result.committed()});
     };
     // Reuse the frozen list as the retry list; no allocation between accounting and retry.
     std::size_t retry = 0;
     for (std::size_t i = 0; i < sessions.size(); ++i) {
-        const auto saved = save_session(sessions[i], {}, Intent::Final, true);
-        count(saved);
-        if (saved.result.reason == Reason::Capacity) {
+        auto saved = save_session(sessions[i], {}, Intent::Final, true);
+        const bool capacity = saved.result.reason == Reason::Capacity;
+        count(sessions[i], std::move(saved));
+        if (capacity) {
             if (retry != i) sessions[retry] = std::move(sessions[i]);
             ++retry;
         }
@@ -469,7 +481,16 @@ bool SessionCheckpointService::final_save() noexcept {
     if (summary.saved) {
         for (std::size_t i = 0; i < retry; ++i) {
             --summary.refused;
-            count(save_session(sessions[i], {}, Intent::Final, true));
+            count(sessions[i], save_session(sessions[i], {}, Intent::Final, true));
+        }
+    }
+    // A later final save can evict an earlier one. Only count authority still present
+    // after both passes; do not pin every session's directories for the duration of Stop.
+    for (const auto& entry : coverage) {
+        const auto disk = store_.load(entry.digest);
+        if (!disk.checkpoint || disk.checkpoint->generation != entry.generation) {
+            --(entry.published ? summary.saved : summary.skipped);
+            ++summary.refused;
         }
     }
     const bool reported = write_shutdown_report(summary);
