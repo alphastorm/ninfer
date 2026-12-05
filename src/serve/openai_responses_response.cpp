@@ -76,11 +76,12 @@ Json message_item(std::string_view id, std::string_view status, Json content) {
 Json function_call_item(const OpenAIResponsesCreateRequest& request, std::string_view id,
                         std::string_view call_id, const GeneratedToolCall& call,
                         std::string_view status) {
+    const bool custom = call.kind == ToolKind::Custom;
     Json item{{"id", id},
-              {"type", "function_call"},
+              {"type", custom ? "custom_tool_call" : "function_call"},
               {"status", status},
               {"call_id", call_id},
-              {"arguments", call.arguments_json}};
+              {call.kind == ToolKind::Custom ? "input" : "arguments", call.arguments_json}};
     add_wire_function_identity(item, request, call.name);
     return item;
 }
@@ -156,7 +157,8 @@ BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_a
     ids.call_ids.resize(outcome.tool_calls.size());
     for (std::size_t index = 0; index < outcome.tool_calls.size(); ++index) {
         if (ids.function_calls[index].empty()) {
-            ids.function_calls[index] = new_openai_response_item_id("fc");
+            ids.function_calls[index] = new_openai_response_item_id(
+                outcome.tool_calls[index].kind == ToolKind::Custom ? "ctc" : "fc");
         }
         if (ids.call_ids[index].empty()) {
             ids.call_ids[index] = new_openai_response_item_id("call");
@@ -178,7 +180,7 @@ BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_a
             if (call.status != ToolCallStatus::Complete) continue;
             history.tool_calls.push_back(ToolCall{.id             = ids.call_ids[index],
                                                   .name           = call.name,
-                                                  .arguments_json = call.arguments_json});
+                                                  .arguments_json = call.arguments_json, .kind = call.kind});
         }
         if (!outcome.text.empty()) {
             ContentPart part;
@@ -438,7 +440,7 @@ OpenAIResponsesEventStream::tool_start(const ninfer::ToolCallStart& value) {
     auto closed = impl_->close_message(impl_->content_text);
     events.insert(events.end(), std::make_move_iterator(closed.begin()),
                   std::make_move_iterator(closed.end()));
-    const auto item_id = new_openai_response_item_id("fc");
+    const auto item_id = new_openai_response_item_id(value.kind == ToolKind::Custom ? "ctc" : "fc");
     const auto call_id = new_openai_response_item_id("call");
     impl_->ids.function_calls.push_back(item_id);
     impl_->ids.call_ids.push_back(call_id);
@@ -457,7 +459,8 @@ OpenAIResponsesEventStream::tool_arguments(const ninfer::ToolArgumentsDelta& val
         throw std::logic_error("invalid Responses tool delta state");
     impl_->tools.append(value);
     if (value.text.empty()) return {};
-    return {sse(impl_->event("response.function_call_arguments.delta",
+    return {sse(impl_->event(impl_->tools.at(value.index).kind == ToolKind::Custom
+                             ? "response.custom_tool_call_input.delta" : "response.function_call_arguments.delta",
                              Json{{"item_id", impl_->ids.function_calls.at(value.index)},
                                   {"output_index", impl_->tool_indices.at(value.index)},
                                   {"delta", value.text}}))};
@@ -471,12 +474,13 @@ std::vector<std::string> OpenAIResponsesEventStream::tool_end(const ninfer::Tool
     const auto& item_id    = impl_->ids.function_calls.at(value.index);
     const int output_index = impl_->tool_indices.at(value.index);
     Json arguments{
-        {"item_id", item_id}, {"output_index", output_index}, {"arguments", call.arguments_json}};
+        {"item_id", item_id}, {"output_index", output_index}, {call.kind == ToolKind::Custom ? "input" : "arguments", call.arguments_json}};
     add_wire_function_identity(arguments, impl_->request, call.name);
     const Json item =
         function_call_item(impl_->request, item_id, impl_->ids.call_ids.at(value.index), call,
                            value.status == ToolCallStatus::Complete ? "completed" : "incomplete");
-    return {sse(impl_->event("response.function_call_arguments.done", std::move(arguments))),
+    return {sse(impl_->event(call.kind == ToolKind::Custom ? "response.custom_tool_call_input.done"
+                             : "response.function_call_arguments.done", std::move(arguments))),
             sse(impl_->event("response.output_item.done",
                              Json{{"output_index", output_index}, {"item", item}}))};
 }

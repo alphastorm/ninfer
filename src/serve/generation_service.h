@@ -157,6 +157,7 @@ private:
     acquire_request_lifetime(DeadlinePolicy deadline_policy) const;
 
     product::ServeOptions options_;
+    std::optional<std::string> principal_reuse_scope_;
     std::unique_ptr<ninfer::Engine> engine_;
     std::shared_ptr<RequestCapacity> request_capacity_;
 };

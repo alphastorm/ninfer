@@ -16,7 +16,7 @@ std::vector<std::string> emit_tools(Stream& stream,
     };
     for (std::uint32_t i = 0; i < calls.size(); ++i) {
         const auto& call = calls[i];
-        append(stream.tool_start({i, call.name}));
+        append(stream.tool_start({i, call.name, call.kind}));
         const auto split = call.arguments_json.size() / 2;
         append(stream.tool_arguments({i, call.arguments_json.substr(0, split)}));
         append(stream.tool_arguments({i, call.arguments_json.substr(split),

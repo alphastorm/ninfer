@@ -17,8 +17,9 @@ namespace ninfer::serve {
 void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Response& res) {
     const std::string request_id = res.get_header_value("request-id");
     try {
-        const AnthropicCountTokensRequest request =
+        AnthropicCountTokensRequest request =
             parse_anthropic_count_tokens_request(parse_json_body(req));
+        resolve_http_client_identity(req, !options_.api_key.empty(), request.generation);
         const int input_tokens = service_->count_prompt_tokens(
             request.generation, [&req] { return client_disconnected(req); });
         res.set_content(make_anthropic_count_tokens_response(input_tokens), "application/json");
@@ -43,6 +44,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         RequestLimits limits;
         limits.default_max_tokens = options_.launch.generation.max_tokens;
         request                   = parse_anthropic_messages_request(parse_json_body(req), limits);
+        resolve_http_client_identity(req, !options_.api_key.empty(), request.generation);
     } catch (const ApiException& exception) {
         write_anthropic_error(res, exception.error(), request_id);
         return;
