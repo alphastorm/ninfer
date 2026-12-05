@@ -23,6 +23,10 @@ set(checkpoint_host_sources
   qwen4/session/execution.cpp qwen4/session/commit.cpp qwen4/session/scoring.cpp
   qwen4/session/durable_metadata.cpp qwen4/session/durable.cpp)
 list(TRANSFORM checkpoint_host_sources PREPEND "${PROJECT_SOURCE_DIR}/src/models/")
+# Keep the transaction publication invariant active in the bounded host contracts,
+# including when the product preset defines NDEBUG.
+set_property(SOURCE "${PROJECT_SOURCE_DIR}/src/models/common/context/directory.cpp"
+  APPEND PROPERTY COMPILE_OPTIONS -UNDEBUG)
 add_library(ninfer_qwen4_checkpoint_host STATIC ${checkpoint_host_sources})
 ninfer_internal_includes(ninfer_qwen4_checkpoint_host)
 target_include_directories(ninfer_qwen4_checkpoint_host PRIVATE ${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp)

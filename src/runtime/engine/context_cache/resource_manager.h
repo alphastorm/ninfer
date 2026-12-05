@@ -97,26 +97,14 @@ public:
 
     CheckpointPermission permit(std::span<const Handle> handles) const {
         std::vector<CheckpointVictim> names;
-        for (auto h : handles) {
-            const auto refs = references_.find(h);
-            if (refs == references_.end()) continue;
-            for (auto id : refs->second.owners) {
-                const auto& o = *find_owner(id);
-                if (!o.gate) continue;
-                if (!can_prove_named()) return {CheckpointAccess::Protected};
-                if (o.awaiting_store) {
-                    waiting_for_checkpoint = true;
-                    return {CheckpointAccess::Pending};
-                }
-                names.push_back({o.gate->digest, o.tag});
-            }
-        }
-        auto permission = names.empty() ? CheckpointPermission{} : pressure->permit(std::move(names));
+        const auto access = named_access(handles, can_prove_named(), &names);
+        auto permission = access == CheckpointAccess::Granted && !names.empty()
+                              ? pressure->permit(std::move(names))
+                              : CheckpointPermission{access};
         if (permission.access == CheckpointAccess::Pending) waiting_for_checkpoint = true;
         return permission;
     }
-    // Only a live proof producer can defer. An unavailable plan, like a Native
-    // placement refusal, permits another alternative, never a partial retirement.
+    // Only a live settlement or proof producer can defer the complete plan.
     template<class NativeAction>
     std::optional<bool> try_destructive(std::span<const Handle> victims, NativeAction action) const {
         auto permission = permit(victims);
@@ -287,6 +275,8 @@ public:
         const ReclaimCursor* cursor = nullptr;
         bool external_proof = false; // checkpoint_space supplies its own off-worker guards
         bool protected_named = false;
+        bool settling_named = false;
+        bool after_settlement = false; // project abandonment; permit() still guards execution
         std::optional<std::vector<Handle>> retained;
         std::optional<Recovery> recovery;
 
@@ -335,6 +325,8 @@ public:
         void reset(const ReclaimCursor* next_cursor = nullptr) noexcept {
             cursor = next_cursor;
             protected_named = false;
+            settling_named = false;
+            after_settlement = false;
             retained.reset();
             recovery.reset();
             host.reset();
@@ -1217,18 +1209,22 @@ public:
             if (session.valid_checkpoint(h) && !contains(allowed, h)) allowed.push_back(h);
         auto plan = session.plan_releases(allowed, {}, demand);
         const std::array<const Admission*, 1> admissions{nullptr};
-        ReclaimSelection<ResourceManager> selection(*this, session, assessment, cursor, evaluation,
-                                                    *plan.inventory, plan.releases, admissions,
-                                                    excluded, later_snapshots);
-        while (!session.assess(demand, selection.released()).feasible()) {
-            const auto next = selection.best();
-            if (!next) {
-                if (protected_named) *protected_named = evaluation.protected_named;
-                return {};
+        for (const bool after_settlement : {false, true}) {
+            evaluation.after_settlement = after_settlement;
+            ReclaimSelection<ResourceManager> selection(*this, session, assessment, cursor, evaluation,
+                                                        *plan.inventory, plan.releases, admissions,
+                                                        excluded, later_snapshots);
+            for (;;) {
+                if (session.assess(demand, selection.released()).feasible())
+                    return std::vector<Handle>(selection.handles().begin(), selection.handles().end());
+                const auto next = selection.best();
+                if (!next) break;
+                selection.commit(*next);
             }
-            selection.commit(*next);
+            if (!evaluation.settling_named) break;
         }
-        return std::vector<Handle>(selection.handles().begin(), selection.handles().end());
+        if (protected_named) *protected_named = evaluation.protected_named || evaluation.settling_named;
+        return {};
     }
 
     [[nodiscard]] std::vector<Handle> pause_sources(Session& session) const {
@@ -1680,12 +1676,14 @@ public:
             }
         }
 
-        for (int pass = 0; pass < 2; ++pass) {
-            const bool use_watermark      = (pass == 0) && watermark_assessment.has_value();
+        enum class Pass { Watermark, Minimal, AfterSettlement };
+        for (const auto pass : {Pass::Watermark, Pass::Minimal, Pass::AfterSettlement}) {
+            const bool use_watermark = pass == Pass::Watermark;
+            if (use_watermark && !watermark_assessment) continue;
             const auto& target_assessment = use_watermark ? *watermark_assessment : current;
             const auto& target_demand     = target_assessment.demand;
             auto plans                    = session.plan_reclaim(allowed, excluded, target_demand);
-            Evaluation evaluation{.cursor = &cursor};
+            Evaluation evaluation{.cursor = &cursor, .after_settlement = pass == Pass::AfterSettlement};
             using Demotion = typename decltype(plans.demotions)::value_type;
 
             struct Action {
@@ -1958,7 +1956,7 @@ public:
                 actions.insert(pos, std::move(action));
             };
 
-            bool fallback_to_minimal = false;
+            bool retry_plan = false;
             for (;;) {
                 const auto projected = session.assess(target_demand, selection.released());
                 if (projected.feasible()) break;
@@ -2027,7 +2025,7 @@ public:
                     const auto& action = actions.front();
                     if (use_watermark &&
                         (action.rank.priority.reused() || action.rank.waiting != 0)) {
-                        fallback_to_minimal = true;
+                        retry_plan = true;
                         break;
                     }
                     // Earlier tentative deletions remain uncommitted. A preservation action
@@ -2089,7 +2087,7 @@ public:
                         continue;
                     }
                     if (use_watermark && touches_named(action.host_victims)) {
-                        fallback_to_minimal = true;
+                        retry_plan = true;
                         break;
                     }
                     if (!may_revoke(action.host_victims, cursor.rights))
@@ -2124,21 +2122,22 @@ public:
                                                              : ReclaimProgress::Retry;
                 }
                 if (!next_release) {
-                    if (use_watermark) {
-                        fallback_to_minimal = true;
+                    if (!use_watermark && projected.waiting()) return ReclaimProgress::Deferred;
+                    if (use_watermark || (evaluation.settling_named && !evaluation.after_settlement)) {
+                        retry_plan = true;
                         break;
                     }
-                    if (projected.waiting()) return ReclaimProgress::Deferred;
-                    return evaluation.protected_named ? ReclaimProgress::Protected : ReclaimProgress::Blocked;
+                    return evaluation.protected_named || evaluation.after_settlement
+                               ? ReclaimProgress::Protected : ReclaimProgress::Blocked;
                 }
                 if (use_watermark &&
                     (next_release->rank.priority.reused() || next_release->rank.waiting != 0)) {
-                    fallback_to_minimal = true;
+                    retry_plan = true;
                     break;
                 }
                 selection.commit(*next_release);
             }
-            if (fallback_to_minimal || (use_watermark && touches_named(selection.handles())))
+            if (retry_plan || (use_watermark && touches_named(selection.handles())))
                 continue;
             auto permission = permit(selection.handles());
             if (!permission)
@@ -2224,6 +2223,25 @@ private:
     }
 
     bool can_prove_named() const noexcept { return pressure && pressure->configured(); }
+
+    // Abandonment can clear a provisional name without a verifier. A settled
+    // name in the same closure still needs proof, regardless of traversal order.
+    CheckpointAccess named_access(std::span<const Handle> handles, bool can_prove,
+                                  std::vector<CheckpointVictim>* names = nullptr) const {
+        auto access = CheckpointAccess::Granted;
+        for (auto h : handles) {
+            const auto refs = references_.find(h);
+            if (refs == references_.end()) continue;
+            for (auto id : refs->second.owners) {
+                const auto& owner = *find_owner(id);
+                if (!owner.gate) continue;
+                if (owner.awaiting_store) access = CheckpointAccess::Pending;
+                else if (!can_prove) return CheckpointAccess::Protected;
+                else if (names) names->push_back({owner.gate->digest, owner.tag});
+            }
+        }
+        return access;
+    }
 
     bool touches_named(std::span<const Handle> handles) const {
         return std::ranges::any_of(handles, [&](Handle h) {

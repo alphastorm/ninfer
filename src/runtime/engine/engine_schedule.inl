@@ -439,8 +439,8 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
         }
         auto permission = resources_.permit(release.sources);
         if (!permission) {
-            if (permission.access == CheckpointAccess::Pending) return ReclaimProgress::Deferred;
-            blocked = ReclaimProgress::Protected;
+            if (permission.access == CheckpointAccess::Pending) blocked = ReclaimProgress::Deferred;
+            else if (blocked != ReclaimProgress::Deferred) blocked = ReclaimProgress::Protected;
             continue;
         }
         bool changed = false;
@@ -590,7 +590,8 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
         auto permission = resources_.permit(victims);
         if (permission.access == CheckpointAccess::Pending) {
             pause_block_ = ReclaimProgress::Deferred;
-            return false;
+            unavailable.push_back(option.action);
+            continue;
         }
         if (!permission && pause_block_ != ReclaimProgress::Deferred)
             pause_block_ = ReclaimProgress::Protected;

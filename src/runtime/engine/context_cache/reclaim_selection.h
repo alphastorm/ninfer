@@ -4,6 +4,7 @@
 #include "runtime/contract/recovery.h"
 #include "runtime/engine/context_cache/types.h"
 #include "runtime/engine/context_cache/recovery_cost.h"
+#include "runtime/engine/checkpoint_pressure.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -130,12 +131,18 @@ public:
                     return Policy::contains(excluded, h) ||
                            Policy::contains(cursor.protected_points, h);
                 });
-            if (candidate.allowed && !allow_named && policy.touches_named(release.sources)) {
-                candidate.allowed = false;
-                if (!evaluation.protected_named) {
-                    auto probe = measured_.probe(release.sources);
-                    const auto& contribution = measured_.released();
-                    evaluation.protected_named = contribution.total_bytes() || contribution.metadata_objects;
+            if (candidate.allowed && !allow_named) {
+                const auto access = policy.named_access(release.sources, false);
+                const bool settling = access == CheckpointAccess::Pending;
+                candidate.allowed = access == CheckpointAccess::Granted ||
+                                    (settling && evaluation.after_settlement);
+                if (!candidate.allowed) {
+                    auto& blocked = settling ? evaluation.settling_named : evaluation.protected_named;
+                    if (!blocked) {
+                        auto probe = measured_.probe(release.sources);
+                        const auto& contribution = measured_.released();
+                        blocked = contribution.total_bytes() || contribution.metadata_objects;
+                    }
                 }
             }
             if (candidate.allowed) {

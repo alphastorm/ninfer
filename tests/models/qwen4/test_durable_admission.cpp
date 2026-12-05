@@ -178,9 +178,12 @@ struct RawFrontend {
 struct ObservedSession : q4::Session {
     using Session::Session;
     mutable std::binary_semaphore* awaiting = nullptr; // accessed on the worker only
+    mutable std::binary_semaphore* offered_release = nullptr;
     auto plan_reclaim(std::span<const q4::CheckpointHandle> allowed,
                       std::span<const q4::CheckpointHandle> excluded, const ContextDemand& demand) const {
         auto plan = Session::plan_reclaim(allowed, excluded, demand);
+        if (offered_release && !plan.releases.empty())
+            std::exchange(offered_release, nullptr)->release();
         if (awaiting && plan.releases.empty() && plan.demotions.empty())
             std::exchange(awaiting, nullptr)->release();
         return plan;
@@ -189,17 +192,18 @@ struct ObservedSession : q4::Session {
 struct ObservedModel : q4::RuntimeTypes { using Session = ObservedSession; };
 
 void dormant_cold_capture(std::shared_ptr<const q4::ModelDefinition> model,
-                          const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
+                          const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor,
+                          bool hold_settlement) {
     // A Device fork costs more than capturing either short seed but less than
     // capturing the final prompt. Only the two seed continuations survive.
     auto options = plan(spec, std::make_shared<Rank>(), 3, 0, true);
     options.draft_context = LayoutRegion{.offset = 16, .bytes = 32, .alignment = 16};
-    q4::Session s(q4::prepare_session(model, options), executor);
+    ObservedSession s(q4::prepare_session(model, options), executor);
     struct Instance {
-        using ModelContract = q4::RuntimeTypes;
+        using ModelContract = ObservedModel;
         RawFrontend frontend;
         runtime::Executor<q4::ExecutionTypes>* executor;
-        q4::Session* session;
+        ObservedSession* session;
     } instance{{model->resources().text.tokenizer}, &executor, &s};
     EngineOptions engine_options;
     engine_options.max_context = spec.shape.max_context;
@@ -208,9 +212,10 @@ void dormant_cold_capture(std::shared_ptr<const q4::ModelDefinition> model,
     runtime::ContextMachineCostModel costs;
     costs.prefill.token_ns_q32 = runtime::kContextCostQ32One;
     costs.transfer[2].batch_ns = 64;
+    std::binary_semaphore attempted{0};
     runtime::EngineCore<Instance> core(instance, engine_options, costs);
     const std::string digest(64, 'a'), final_digest(64, 'b');
-    const auto generate = [&](unsigned n, TokenId id, std::string name = {}, unsigned output = 1) {
+    const auto submit = [&](unsigned n, TokenId id, std::string name = {}, unsigned output = 1) {
         auto prompt = prepared(std::vector<TokenId>(n, id));
         const auto summary = prompt.summary();
         runtime::ResolvedRequestOptions request;
@@ -218,22 +223,25 @@ void dormant_cold_capture(std::shared_ptr<const q4::ModelDefinition> model,
         request.execution.allow_prefix_reuse = true;
         request.output.raw = true;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        auto row = core.submit(std::move(prompt), summary, 0, request, OutputConsumerMode::Aggregate,
-                               {}, deadline, std::move(name), "saved");
+        return core.submit(std::move(prompt), summary, 0, request, OutputConsumerMode::Aggregate,
+                           {}, deadline, std::move(name), "saved");
+    };
+    const auto finish = [](auto row, unsigned output = 1) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         const auto result = row.wait(nullptr, CancellationView([&] {
             return std::chrono::steady_clock::now() >= deadline;
         }));
         require(result.generated_token_ids == std::vector<TokenId>(output, 11),
                 "generation did not finish without a named checkpoint proof");
     };
-    generate(24, 19, digest);
+    finish(submit(24, 19, digest));
     auto gate = core.sessions_.get(digest);
     require(core.checkpoint_call(decltype(core)::CheckpointCall::Control, [&] {
         std::lock_guard publication(gate->publication);
         core.resolve_checkpoint_response(digest, "saved", true);
         require(gate->tag == "saved", "seed endpoint was not stored");
     }), "could not settle seed");
-    generate(8, 35);
+    finish(submit(8, 35));
     q4::CheckpointHandle named{}, unnamed{};
     require(core.checkpoint_call(decltype(core)::CheckpointCall::Prepare, [&] {
         auto points = s.recovery_points();
@@ -247,21 +255,94 @@ void dormant_cold_capture(std::shared_ptr<const q4::ModelDefinition> model,
         require(s.valid_checkpoint(named) && s.valid_checkpoint(unnamed) && named != unnamed &&
                 s.checkpoint_metadata(unnamed).frontier == 8, "missing cheaper second victim");
     }), "could not inspect cold victims");
-    generate(300, 41, final_digest, 2);
+    finish(submit(300, 41, final_digest, 2), 2);
+    auto final_gate = core.sessions_.get(final_digest);
     require(core.checkpoint_call(decltype(core)::CheckpointCall::Prepare, [&] {
         require(s.valid_checkpoint(named) && !s.valid_checkpoint(unnamed) && gate->tag == "saved" &&
                 std::ranges::any_of(s.recovery_points(), [&](const auto& p) {
                     const auto m = s.checkpoint_metadata(p.handle);
                     return m.role == runtime::CheckpointRole::InputReplay && m.frontier == 300;
                 }), "optional capture did not use the independent unnamed victim");
-        core.resolve_checkpoint_response(final_digest, "saved", true);
+        if (hold_settlement) {
+            s.offered_release = &attempted;
+        } else {
+            std::lock_guard publication(final_gate->publication);
+            core.resolve_checkpoint_response(final_digest, "saved", true);
+        }
     }), "could not inspect completed capture");
+    if (hold_settlement) {
+        auto next = submit(8, 53);
+        require(attempted.try_acquire_for(std::chrono::seconds(3)), "next root never attempted reclamation");
+        require(core.checkpoint_call(decltype(core)::CheckpointCall::Control, [&] {
+            require(s.recovery_points().size() == 3 && s.valid_checkpoint(named),
+                    "root consumed a protected checkpoint before settlement");
+            std::lock_guard publication(final_gate->publication);
+            core.resolve_checkpoint_response(final_digest, "saved", false);
+        }), "could not abandon provisional response");
+        finish(std::move(next));
+        require(core.checkpoint_call(decltype(core)::CheckpointCall::Prepare, [&] {
+            require(s.valid_checkpoint(named) && gate->tag == "saved", "root consumed the stored endpoint");
+        }), "could not inspect stored endpoint");
+        return;
+    }
     // No unnamed State remains. A required bind must reject just this request,
     // without parking for a proof or making the Engine unavailable.
     bool overloaded = false;
-    try { generate(8, 53); }
+    try { finish(submit(8, 53)); }
     catch (const RequestError& error) { overloaded = error.kind() == RequestErrorKind::Overloaded; }
     require(overloaded && core.is_available(), "protected State did not produce a request-scoped refusal");
+}
+
+void unused_grant(Fixture& f) {
+    auto first = f.bind(320, 19, 0);
+    f.grant(first, 320);
+    auto second = f.prompt(320, 31);
+    auto source = f.s.inspect_source(second, {}).value();
+    require(!f.s.assess_binding(second, {1}, source, nullptr, Kind::Prefill, 320).assessment.feasible(),
+            "second root unexpectedly fit beside unused grant");
+    f.s.release_units({&first, 1});
+    auto next = f.bind(320, 31, 1);
+    require(f.s.abort(next).status == runtime::ConsumeStatus::Consumed, "could not return sibling capacity");
+    f.grant(first, 320);
+    require(f.s.checkpoint_metadata(f.finish(first)).frontier == 320,
+            "reissued grant lost its prompt frontier");
+}
+
+void service_handoff(Fixture& f) {
+    struct Row {
+        using SequenceHandle = q4::SequenceHandle;
+        std::uint64_t id;
+        unsigned admission_bypasses = 0;
+    };
+    runtime::Scheduler<Row> scheduler;
+    auto row = std::make_shared<Row>(1);
+    std::deque pending{row};
+    scheduler.admitted(pending, *row, 1);
+    auto seq = f.bind(4, 19, 0, {}, 2);
+    scheduler.require_progress(row->id);
+    f.grant(seq, 4);
+    require(bool(f.s.start_prefill(seq)), "service owner could not start");
+    auto progress = next<q4::PrefillProgress>(f.s);
+    const runtime::CommitDecision accept{1};
+    (void)f.s.commit(std::move(progress.pending.value()), {&accept, 1});
+    (void)next<runtime::ExecutionComplete>(f.s);
+    scheduler.served(row->id, scheduler.service_quantum_ns);
+    bool handed_off = false;
+    scheduler.handoff(false, false, [&] {
+        // As in the Engine boundary: still resident, but compute already consumed the permit.
+        f.s.release_units({&seq, 1});
+        handed_off = true;
+    }, [] {});
+    const q4::ExecutionUnit decode{seq, Kind::Decode, 1};
+    const runtime::RoundBudget budget{1};
+    require(handed_off && f.s.decode_frontier(seq) == 4 && f.s.reserve_units({&decode, 1}) &&
+            f.s.start_decode({&seq, 1}, {&budget, 1}), "resident could not continue after service handoff");
+    auto batch = next<q4::PendingBatch>(f.s);
+    const runtime::CommitDecision terminal{1, true};
+    (void)f.s.commit(std::move(batch), {&terminal, 1});
+    (void)next<runtime::ExecutionComplete>(f.s);
+    require(f.s.checkpoint_metadata(f.s.finish(seq).checkpoint.value()).frontier == 5,
+            "handoff changed the resident continuation");
 }
 
 void protected_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const q4::WorkContract& spec,
@@ -678,8 +759,8 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
         }
         return;
     }
-    if (name == "dormant_cold_capture") {
-        dormant_cold_capture(std::move(model), spec, executor);
+    if (name == "dormant_cold_capture" || name == "response_settlement") {
+        dormant_cold_capture(std::move(model), spec, executor, name == "response_settlement");
         return;
     }
     if (name == "leased_root" || name == "leased_growth" || name == "dormant_growth") {
@@ -704,7 +785,9 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
         return;
     }
     Fixture f(root,std::move(model),spec,executor);
-    if(name=="export_compaction" || name=="import_compaction") compaction(f,name=="import_compaction");
+    if (name == "unused_grant") unused_grant(f);
+    else if (name == "service_handoff") service_handoff(f);
+    else if(name=="export_compaction" || name=="import_compaction") compaction(f,name=="import_compaction");
     else if(name=="superseded_writer_forks") superseded_writer_forks(f);
     else if(name=="import_cancel" || name=="codec_cancel") import_cancel(f,name=="codec_cancel");
     else if(name=="address_pin") {

@@ -67,6 +67,7 @@ void SessionImpl::settle(Sequence& s) {
     if (!actions(transaction).empty())
         throw std::logic_error("settlement outside execution changed a live mapping");
     transaction.mark_submitted();
+    transaction.adopt();
     transaction.mark_completed();
     transaction.publish();
 }

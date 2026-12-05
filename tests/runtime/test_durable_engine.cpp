@@ -322,9 +322,20 @@ void destructive_plans() {
     Fixture isolated(0);
     auto h = isolated.program.add({3}, {}, Role::Continuation);
     isolated.cache.finished_candidate(isolated.publish(h), gate, "pending");
-    require(isolated.cache.reclaim(isolated.program, isolated.program.pressure(1)) == ReclaimProgress::Protected &&
-            !isolated.cache.waiting_for_checkpoint && isolated.program.valid_checkpoint(h),
-            "isolated release consumed a publication waiter or waited for a missing verifier");
+    require(isolated.cache.reclaim(isolated.program, isolated.program.pressure(1)) == ReclaimProgress::Deferred &&
+            isolated.cache.waiting_for_checkpoint && isolated.program.valid_checkpoint(h),
+            "isolated release did not wait for HTTP settlement");
+    auto permanent = isolated.program.add({4}, {}, Role::Continuation);
+    auto stored = std::make_shared<CheckpointGate>(std::string(64, 'f'));
+    isolated.cache.finished_candidate(isolated.publish(permanent), stored, "stored");
+    isolated.cache.resolve_candidate(stored->digest, "stored", true);
+    isolated.cache.waiting_for_checkpoint = false;
+    for (const auto closure : {std::array{h, permanent}, std::array{permanent, h}})
+        require(isolated.cache.permit(closure).access == CheckpointAccess::Protected &&
+                !isolated.cache.waiting_for_checkpoint, "mixed closure waited for a dormant verifier");
+    require(isolated.cache.reclaim(isolated.program, isolated.program.pressure(3)) == ReclaimProgress::Protected &&
+            !isolated.cache.waiting_for_checkpoint && isolated.program.released.empty(),
+            "partially sufficient settlement consumed or deferred a permanently protected plan");
 
     enum class Plan { DeviceCapture, HostCapture, Pause };
     for (auto plan_type : {Plan::DeviceCapture, Plan::HostCapture, Plan::Pause}) {
@@ -344,7 +355,7 @@ void destructive_plans() {
                 return capture.program.release_checkpoint(pin);
             });
         };
-        require(prepare_native() == false && !capture.cache.waiting_for_checkpoint && capture.program.valid_checkpoint(pin),
+        require(!prepare_native().has_value() && capture.cache.waiting_for_checkpoint && capture.program.valid_checkpoint(pin),
                 "capture or pause consumed its named victim before HTTP settlement");
         capture.cache.resolve_candidate(name->digest, "pending", false);
         require(prepare_native() == true && !capture.program.valid_checkpoint(pin),
