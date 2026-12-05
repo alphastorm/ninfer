@@ -1,4 +1,5 @@
 #include "serve/request_log.h"
+#include "ninfer/build_info.h"
 #include "product/statistics.h"
 #include "product/constraint_observation.h"
 #include "product/logging/pretty_format.h"
@@ -84,6 +85,7 @@ Json tool_call_parse_json(const ninfer::ToolCallParseDiagnostics& diagnostics) {
     return Json{{"marker_seen", diagnostics.marker_seen},
                 {"structured_call_count", diagnostics.structured_call_count},
                 {"schema_mismatch_arguments", diagnostics.schema_mismatch_arguments},
+                {"empty_arguments_omitted", diagnostics.empty_arguments_omitted},
                 {"fallback_reason",
                  ninfer::tool_call_parse_fallback_reason_name(diagnostics.fallback_reason)}};
 }
@@ -121,6 +123,14 @@ const char* prefix_reuse_path_name(ninfer::PrefixReusePath path) {
         return "root";
     case ninfer::PrefixReusePath::Checkpoint:
         return "checkpoint";
+    case ninfer::PrefixReusePath::PrivateEndpoint:
+        return "private_endpoint";
+    case ninfer::PrefixReusePath::PrivateInputReplay:
+        return "private_input_replay";
+    case ninfer::PrefixReusePath::PrivateLongAnchor:
+        return "private_long_anchor";
+    case ninfer::PrefixReusePath::SharedStablePrefix:
+        return "shared_stable_prefix";
     }
     return "unknown";
 }
@@ -199,6 +209,29 @@ Json overrides_json(const ninfer::SamplingOverrides& overrides) {
     return result;
 }
 
+Json server_identity_json(const product::ServeOptions& options, const LoadSummary& load,
+                          const std::string& public_model_id) {
+    const auto build = ninfer::build_info();
+    return {{"upstream_base_sha", build.upstream_base_sha}, {"patch_stack_sha", build.patch_stack_sha},
+            {"source_dirty", build.source_dirty}, {"build_profile", build.build_profile},
+            {"build_type", build.build_type}, {"cxx_compiler", build.cxx_compiler},
+            {"cuda_compiler", build.cuda_compiler}, {"cuda_toolkit", build.cuda_toolkit},
+            {"cuda_architecture", build.cuda_architecture},
+            {"deployment_profile", options.deployment_profile}, {"binary_sha256", options.binary_sha256},
+            {"model_artifact_sha256", options.artifact_sha256}, {"config_sha256", options.config_sha256},
+            {"target", load.architecture}, {"model_id", public_model_id},
+            {"weights_id", options.artifact_sha256}};
+}
+Json unattributed_effective_weights() {
+    return {{"converted_device_bytes", nullptr}, {"host_mapped_bytes", nullptr}};
+}
+
+Json client_identity_json(const std::optional<std::string>& session,
+                           const std::optional<std::string>& request) {
+    return {{"session_sha256", session ? Json(*session) : Json(nullptr)},
+            {"request_sha256", request ? Json(*request) : Json(nullptr)}};
+}
+
 Json request_json(const RequestLogContext& context) {
     Json thinking_budget = nullptr;
     if (context.thinking_budget) { thinking_budget = *context.thinking_budget; }
@@ -208,6 +241,7 @@ Json request_json(const RequestLogContext& context) {
                 {"response_id", context.response_id},
                 {"protocol", context.protocol},
                 {"model", context.model},
+                {"client_identity", client_identity_json(context.client_session_sha256, context.client_request_sha256)},
                 {"stream", context.stream},
                 {"message_count", context.message_count},
                 {"media_item_count", context.media_item_count},
@@ -252,6 +286,7 @@ Json rejected_request_json(const RequestRejectionLogContext& context) {
                 {"response_id", context.response_id},
                 {"protocol", context.protocol},
                 {"model", context.model},
+                {"client_identity", client_identity_json(context.client_session_sha256, context.client_request_sha256)},
                 {"stream", context.stream},
                 {"message_count", context.message_count},
                 {"media_item_count", context.media_item_count},
@@ -487,6 +522,7 @@ std::string format_server_start_json(const std::string& server_instance_id, std:
                                      std::optional<std::uint64_t> artifact_size_bytes) {
     Json record      = event_base(server_instance_id, timestamp, "server_start");
     const auto& load = startup.load;
+    record["identity"] = server_identity_json(options, load, public_model_id);
 
     Json artifact_size = nullptr;
     if (artifact_size_bytes.has_value()) { artifact_size = *artifact_size_bytes; }
@@ -525,6 +561,7 @@ std::string format_server_start_json(const std::string& server_instance_id, std:
                               {"max_rank_staging_bytes", load.max_rank_staging_bytes},
                               {"device_object_count", load.device_object_count},
                               {"host_object_count", load.host_object_count},
+                              {"effective_weights", unattributed_effective_weights()},
                               {"load_seconds", load.load_seconds},
                               {"upload_seconds", load.upload_seconds}};
     const ninfer::ContextCacheOptions& cache       = engine_options.context_cache;
@@ -538,6 +575,7 @@ std::string format_server_start_json(const std::string& server_instance_id, std:
                                       {"max_concurrency", engine_options.max_concurrency},
                                       {"max_pending_requests", engine_options.max_pending_requests},
                                       {"pending_timeout_ms", engine_options.pending_timeout_ms},
+                                      {"gpu_keep_warm_ms", engine_options.gpu_keep_warm_ms},
                                       {"prefill_chunk", engine_options.prefill_chunk},
                                       {"log_stats_interval_ms", options.launch.logging.stats_interval_ms},
                                       {"kv_cache", kv_cache_name(engine_options.kv_cache)},
@@ -546,6 +584,7 @@ std::string format_server_start_json(const std::string& server_instance_id, std:
                                        ninfer::linear_state_dtype_name(engine_options.linear_state_dtype)},
                                       {"vision", engine_options.enable_vision},
                                       {"cuda_graph", engine_options.use_cuda_graph},
+                                      {"fp32_head_logits", false},
                                       {"prefix_reuse", options.launch.engine.context_cache.enabled},
                                       {"speculative_backend",
                                        product::speculative_backend_name(engine_options.speculative.backend)},
@@ -605,6 +644,87 @@ format_request_scheduling_json(const std::string& server_instance_id,
                  {"request_replayed_tokens", observation.request_replayed_tokens},
     };
     return record.dump();
+}
+
+std::string format_status_json(const product::ServeOptions& options, const EngineOptions& engine,
+                               const std::string& public_model_id, const EngineDescription& description,
+                               const LoadSummary& load, const RuntimeStats& runtime, bool available) {
+    std::uint64_t device_states = 0, host_states = 0, host_history_bytes = 0;
+    for (const auto& resource : runtime.context_resources) {
+        if (!resource.history_pool) {
+            (resource.domain == ContextMemoryDomain::Host ? host_states : device_states) += resource.live_records;
+        } else if (resource.domain == ContextMemoryDomain::Host) {
+            host_history_bytes += resource.live_bytes;
+        }
+    }
+    Json acceptance_ratio = nullptr;
+    if (runtime.speculative_draft_tokens != 0) {
+        acceptance_ratio = static_cast<double>(runtime.speculative_accepted_tokens) /
+                           static_cast<double>(runtime.speculative_draft_tokens);
+    }
+    Json tokens_per_round = nullptr;
+    if (runtime.speculative_rounds != 0) {
+        tokens_per_round = 1.0 + static_cast<double>(runtime.speculative_accepted_tokens) /
+                                     static_cast<double>(runtime.speculative_rounds);
+    }
+    return Json{
+        {"artifact_type", "ninfer_server_status"}, {"schema_version", 2},
+        {"status", available ? "ok" : "unavailable"}, {"identity", server_identity_json(options, load, public_model_id)},
+        {"effective_weights", unattributed_effective_weights()},
+        {"runtime", {{"public_model_id", public_model_id}, {"max_context", engine.max_context},
+            {"kv_capacity_mode", context_capacity_mode_name(engine.context_capacity.mode)},
+            {"kv_capacity_tokens", description.context_token_capacity_estimate}, {"kv_cache", kv_cache_name(engine.kv_cache)},
+            {"speculative_backend", product::speculative_backend_name(engine.speculative.backend)},
+            {"speculative_draft_window", engine.speculative.draft_tokens},
+            {"proposal_head", proposal_head_name(engine.speculative.proposal_head)}}},
+        {"scheduler", {{"max_concurrency", engine.max_concurrency},
+            {"max_pending_requests", engine.max_pending_requests}, {"running", runtime.running_requests},
+            {"prefilling", runtime.prefilling_requests}, {"decode_ready", runtime.decode_ready_requests},
+            {"waiting", runtime.waiting_requests}, {"paused", runtime.paused_requests},
+            {"replaying", runtime.replaying_requests}, {"materializing", runtime.materializing_requests},
+            {"capture_pending", runtime.capture_pending_requests},
+            {"terminal_pending", runtime.terminal_pending_requests},
+            {"computed_prefill_tokens", runtime.computed_prefill_tokens},
+            {"committed_decode_tokens", runtime.committed_decode_tokens},
+            {"decode_rounds", runtime.decode_rounds}, {"decode_row_rounds", runtime.decode_row_rounds},
+            {"prefill_host_nanoseconds", runtime.host_work.prefill_host_ns},
+            {"prefill_device_wait_nanoseconds", nullptr},
+            {"decode_host_nanoseconds", runtime.host_work.decode_host_ns},
+            {"decode_device_wait_nanoseconds", nullptr}}},
+        {"cache", {
+            {"device_state", {{"occupied", device_states},
+                {"capacity", nullptr}}},
+            {"host_state", {{"occupied", host_states}, {"capacity", nullptr}}},
+            {"host_kv", {{"occupied_bytes", host_history_bytes}, {"capacity_bytes", nullptr}}},
+            {"private_catalog", {{"occupied", runtime.private_catalog_occupied}, {"capacity", nullptr}}},
+            {"shared_catalog", {{"occupied", runtime.shared_catalog_occupied}, {"capacity", nullptr},
+                                {"active_references", nullptr}}},
+            {"reused_prompt_tokens", runtime.reused_prompt_tokens},
+            {"last_selection", {{"path", prefix_reuse_path_name(runtime.last_selected_reuse_path)},
+                                {"frontier_tokens", runtime.last_selected_frontier_tokens}}},
+            {"private_evictions", nullptr}, {"shared_evictions", nullptr},
+            {"last_materialization_predicted_nanoseconds", nullptr}}},
+        {"mtp", {{"rounds", runtime.speculative_rounds},
+            {"drafted_tokens", runtime.speculative_draft_tokens},
+            {"accepted_tokens", runtime.speculative_accepted_tokens},
+            {"fallback_steps", runtime.speculative_fallback_steps},
+            {"acceptance_ratio", std::move(acceptance_ratio)},
+            {"tokens_per_round", std::move(tokens_per_round)}}},
+        {"unavailable_fields", {
+            {"effective_weights.converted_device_bytes", "load report does not attribute weight conversions"},
+            {"effective_weights.host_mapped_bytes", "load report does not attribute mapped weights"},
+            {"scheduler.prefill_device_wait_nanoseconds", "no per-phase device wait counter"},
+            {"scheduler.decode_device_wait_nanoseconds", "no per-phase device wait counter"},
+            {"cache.device_state.capacity", "unified Device pool has no independently reserved State capacity"},
+            {"cache.private_catalog.capacity", "master catalog is resource-budgeted, not a fixed private-slot count"},
+            {"cache.shared_catalog.capacity", "master catalog is resource-budgeted, not a fixed shared-slot count"},
+            {"cache.host_state.capacity", "unified Host pool has no independently reserved State capacity"},
+            {"cache.host_kv.capacity_bytes", "unified Host pool has no independently reserved KV capacity"},
+            {"cache.shared_catalog.active_references", "master has no native shared-reader-count ledger"},
+            {"cache.private_evictions", "fork pressure-policy counters have no equivalent master counter"},
+            {"cache.shared_evictions", "fork pressure-policy counters have no equivalent master counter"},
+            {"cache.last_materialization_predicted_nanoseconds", "fork whole-materialization planner has no master equivalent"}}},
+    }.dump();
 }
 
 std::string format_request_start_json(const std::string& server_instance_id,

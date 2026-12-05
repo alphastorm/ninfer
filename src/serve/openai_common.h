@@ -23,6 +23,8 @@ struct OpenAIPromptCachePolicy {
     OpenAIPromptCacheAutomatic automatic = OpenAIPromptCacheAutomatic::Default;
 };
 
+std::optional<RequestJson> parse_openai_custom_definition(const RequestJson& item, ToolDefinition& tool);
+
 [[nodiscard]] bool parse_openai_prompt_cache_breakpoint(const RequestJson& value,
                                                         std::string_view param);
 [[nodiscard]] OpenAIPromptCachePolicy parse_openai_prompt_cache_policy(const RequestJson& body);

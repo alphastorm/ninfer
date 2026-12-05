@@ -1,4 +1,8 @@
 #include "serve/http_server.h"
+#include "serve/client_identity.h"
+#include "serve/credential_compare.h"
+#include "serve/opaque_id.h"
+#include "serve/openai_chat.h"
 #include "runtime/contract/request.h"
 
 #include <nlohmann/json.hpp>
@@ -8,6 +12,7 @@
 
 namespace {
 
+using namespace ninfer::serve;
 using Json = nlohmann::json;
 using ninfer::product::ServeOptions;
 
@@ -17,10 +22,101 @@ int check(bool condition, const char* message) {
     return 1;
 }
 
+template <typename Action> ApiError error(Action action) {
+    try { action(); }
+    catch (const ApiException& exception) { return exception.error(); }
+    return {.status = 0};
+}
+int no_entropy(unsigned char*, int) { return 0; }
+int fixed_entropy(unsigned char* out, int length) {
+    for (int i = 0; i < length; ++i) { out[i] = static_cast<unsigned char>(i); }
+    return 1;
+}
 } // namespace
 
 int main() {
     int failures = 0;
+    const std::string session(64, 'a'), other(64, 'b');
+    httplib::Request header;
+    header.headers.emplace("X-NInfer-Session", session);
+    failures += check(parse_client_session_header(header, true) == session,
+                      "authenticated session header was not parsed");
+    failures += check(error([&] { (void)parse_client_session_header(header, false); }).status == 401,
+                      "session header did not require authentication");
+    GenerationRequest identity;
+    apply_client_session_header(header, true, identity);
+    failures += check(identity.client_session_sha256 == session, "header did not bind Responses");
+    identity.client_session_sha256 = other;
+    failures += check(error([&] { apply_client_session_header(header, true, identity); }).code ==
+                          "invalid_ninfer_identity", "conflicting body/header identities were accepted");
+    header.headers.emplace("X-NInfer-Session", session);
+    failures += check(error([&] { (void)parse_client_session_header(header, true); }).status == 400,
+                      "duplicate session headers accepted");
+    failures += check(error([&] { (void)parse_client_identity_sha256(std::string(64, 'A'), "ninfer_session"); }).status == 400,
+                      "uppercase session digest accepted");
+    failures += check(credential_equal("test-key", "test-key") &&
+                          !credential_equal("test-key", "test-keY") &&
+                          !credential_equal("test-key", "test-key-longer"),
+                      "credential equality did not distinguish values and lengths");
+    failures += check(matches_bearer_credential("\tbeAREr  test-key \t", "test-key") &&
+                          !matches_bearer_credential("Bearer test-key-extra", "test-key") &&
+                          !matches_bearer_credential("Bearertest-key", "test-key") &&
+                          !matches_bearer_credential("Bearer ", ""),
+                      "bearer parsing changed credential or whitespace semantics");
+
+    failures += check(prompt_cache_key_session_sha256("session") ==
+                          "488bad291dc503a116f3c408a545ff97861aaeed63ffe9a11686cf58f16eebbe",
+                      "prompt-cache-key domain or terminating NUL changed");
+    failures += check(authenticated_principal_scope("test-key") ==
+                          "principal:befe7d16f64f80cd9d6526d92f1dcec2dcf46489a277f373d352fa90da838295" &&
+                          !authenticated_principal_scope(""),
+                      "bearer principal scope changed or anonymous scope was invented");
+    const auto chat_body = RequestJson{{"model", "m"},
+        {"messages", RequestJson::array({RequestJson{{"role", "user"}, {"content", "hi"}}})},
+        {"prompt_cache_key", "session"}};
+    auto keyed = parse_chat_completion_request(chat_body, {}).generation;
+    failures += check(keyed.prompt_cache_session_sha256 == prompt_cache_key_session_sha256("session"),
+                      "Chat did not hash prompt_cache_key at parsing");
+    resolve_client_session(keyed, false, false);
+    failures += check(!keyed.client_session_sha256 && !keyed.prompt_cache_session_sha256,
+                      "unauthenticated key selected an ownership namespace");
+    keyed = parse_chat_completion_request(chat_body, {}).generation;
+    resolve_client_session(keyed, true, false);
+    ninfer::ContextCacheHints hints;
+    hints.update_session_index = false;
+    apply_client_identity_cache_hints(keyed, true, hints);
+    failures += check(hints.session_key == "http:" + *keyed.client_session_sha256 &&
+                          hints.reuse_scope == hints.session_key && !hints.update_session_index,
+                      "keyed store:false lost its private scope or advanced the session");
+    keyed = parse_chat_completion_request(chat_body, {}).generation;
+    failures += check(error([&] { resolve_client_session(keyed, true, true); }).param == "prompt_cache_key",
+                      "Chat silently accepted prompt_cache_key alongside an unbound session header");
+    auto conflicting = chat_body;
+    conflicting["ninfer_session"] = session;
+    keyed = parse_chat_completion_request(conflicting, {}).generation;
+    failures += check(error([&] { resolve_client_session(keyed, true, false); }).status == 400,
+                      "key and explicit body capability were accepted together");
+    auto explicit_identity = chat_body;
+    explicit_identity.erase("prompt_cache_key");
+    explicit_identity["ninfer_request_id"] = session;
+    keyed = parse_chat_completion_request(explicit_identity, {}).generation;
+    failures += check(error([&] { require_authenticated_client_identity(keyed, false); }).status == 401,
+                      "request correlation digest did not require authentication");
+    for (const RequestJson value : {RequestJson(""), RequestJson(7), RequestJson::array()}) {
+        auto invalid = chat_body;
+        invalid["prompt_cache_key"] = value;
+        failures += check(error([&] { (void)parse_chat_completion_request(invalid, {}); }).status == 400,
+                          "invalid prompt_cache_key shape accepted");
+    }
+
+    failures += check(new_opaque_id_with_entropy("resp_", fixed_entropy) ==
+                          "resp_000102030405060708090a0b0c0d0e0f",
+                      "opaque identifier lost its full entropy encoding");
+    bool entropy_refused = false;
+    try { (void)new_opaque_id_with_entropy("resp_", no_entropy); }
+    catch (const std::runtime_error&) { entropy_refused = true; }
+    failures += check(entropy_refused, "failed cryptographic entropy used a predictable fallback");
+
     ServeOptions options;
     options.max_request_bytes = 1234;
 

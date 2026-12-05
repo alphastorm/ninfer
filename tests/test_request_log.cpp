@@ -181,9 +181,34 @@ int main() {
     environment.cuda_runtime_version      = "13.1";
     environment.cuda_driver_version       = "13.1";
 
+    options.artifact_sha256 = std::string(64, 'a');
+    options.binary_sha256 = std::string(64, 'b');
+    options.config_sha256 = std::string(64, 'c');
+    options.deployment_profile = "serve";
     const Json server = Json::parse(format_server_start_json(
         "serve-test", 1000, options, engine_options, sampling_defaults, "deployment-alias",
         description, startup_report, snapshot, environment, std::uint64_t{123456}));
+    auto status_runtime = snapshot.runtime;
+    status_runtime.private_catalog_occupied = 3;
+    status_runtime.shared_catalog_occupied = 4;
+    status_runtime.last_selected_reuse_path = ninfer::PrefixReusePath::PrivateLongAnchor;
+    status_runtime.last_selected_frontier_tokens = 128;
+    status_runtime.context_resources = {{.domain = ninfer::ContextMemoryDomain::Device, .live_records = 2},
+        {.domain = ninfer::ContextMemoryDomain::Host, .live_records = 5},
+        {.domain = ninfer::ContextMemoryDomain::Host, .history_pool = 0, .live_bytes = 7654}};
+    const auto status = Json::parse(format_status_json(options, engine_options, "deployment-alias",
+        description, load, status_runtime, false));
+    failures += check(status.at("schema_version") == 2 && status.at("status") == "unavailable" &&
+        status.at("identity") == server.at("identity") && server.at("schema_version") == 34 &&
+        status.at("identity").at("binary_sha256") == options.binary_sha256 &&
+        status.at("identity").at("model_id") == "deployment-alias" &&
+        status.at("effective_weights") == server.at("artifact").at("effective_weights"), "status identity diverges from server start");
+    const auto& cache = status.at("cache");
+    failures += check(cache.at("private_catalog").at("occupied") == 3 && cache.at("shared_catalog").at("occupied") == 4 &&
+        cache.at("device_state").at("occupied") == 2 && cache.at("host_state").at("occupied") == 5 &&
+        cache.at("host_kv").at("occupied_bytes") == 7654 && cache.at("last_selection") == Json{{"path", "private_long_anchor"}, {"frontier_tokens", 128}} &&
+        cache.at("device_state").at("capacity").is_null() && status.at("unavailable_fields").contains("cache.device_state.capacity") &&
+        status.at("mtp").at("acceptance_ratio").is_null(), "status misattributes runtime resources or invents a fixed pool capacity");
     failures += check(server.at("artifact_type") == kRequestLogArtifactType,
                       "server record artifact type mismatch");
     failures += check(server.at("schema_version") == kRequestLogSchemaVersion,
@@ -383,6 +408,8 @@ int main() {
         .output_tokens_explicit            = true,
         .preserve_thinking_semantic_change = true,
     };
+    request.client_session_sha256 = std::string(64, 'a');
+    request.client_request_id = std::string(64, 'b');
     const RequestLogContext context =
         make_request_log_context(7, "openai_chat_completions", request, metadata, prepared);
     const OperationalRecord pretty_start = render_request_start(context);
@@ -402,6 +429,8 @@ int main() {
     const Json started = Json::parse(format_request_start_json("serve-test", 2000, context));
     failures +=
         check(started.at("request").at("request_id") == 7, "request id missing from start record");
+    failures += check(started.at("request").at("client_identity") == Json{{"session_sha256", *request.client_session_sha256},
+        {"request_sha256", *request.client_request_id}}, "request identity missing");
     failures += check(started.at("request").at("http_request_id") == "req_wire_923" &&
                           started.at("request").at("response_id") == "chatcmpl_wire_471",
                       "public wire identities were not preserved in the start record");
@@ -801,10 +830,12 @@ int main() {
         .schema_mismatch_arguments = 2,
         .fallback_reason           = ninfer::ToolCallParseFallbackReason::None,
     };
+    normalized_tool_outcome.tool_call_parse.empty_arguments_omitted = 3;
     const Json normalized_tool_done =
         Json::parse(format_request_done_json("serve-test", 3002, context, normalized_tool_outcome));
     failures += check(
         normalized_tool_done.at("result").at("tool_call_count") == 1 &&
+            normalized_tool_done.at("result").at("tool_call_parse").at("empty_arguments_omitted") == 3 &&
             normalized_tool_done.at("result").at("tool_call_parse").at("structured_call_count") ==
                 1 &&
             normalized_tool_done.at("result")

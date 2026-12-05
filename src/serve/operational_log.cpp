@@ -94,6 +94,14 @@ const char* prefix_reuse_path_name(ninfer::PrefixReusePath path) noexcept {
         return "root";
     case ninfer::PrefixReusePath::Checkpoint:
         return "checkpoint";
+    case ninfer::PrefixReusePath::PrivateEndpoint:
+        return "private_endpoint";
+    case ninfer::PrefixReusePath::PrivateInputReplay:
+        return "private_input_replay";
+    case ninfer::PrefixReusePath::PrivateLongAnchor:
+        return "private_long_anchor";
+    case ninfer::PrefixReusePath::SharedStablePrefix:
+        return "shared_stable_prefix";
     }
     return "unknown";
 }
@@ -155,7 +163,7 @@ void append_failure_fields(std::ostringstream& out, const RequestFailure& failur
     }
     if (failure.classification == RequestFailureClass::Internal &&
         !failure.machine_message.empty()) {
-        append_clause(out, failure.machine_message);
+        append_clause(out, product::format_pretty_text(failure.machine_message));
     }
 }
 

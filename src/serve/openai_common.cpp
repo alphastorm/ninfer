@@ -1,42 +1,75 @@
 #include "serve/openai_common.h"
+#include "serve/opaque_id.h"
 #include "serve/request_validation.h"
 
 #include <nlohmann/json.hpp>
 
-#include <array>
 #include <chrono>
-#include <cstdio>
-#include <random>
 #include <vector>
 #include <string_view>
 #include <utility>
 
 namespace ninfer::serve {
 
-namespace {
-
-std::string chat_identifier(std::string_view prefix) {
-    static thread_local std::mt19937_64 random{std::random_device{}()};
-    std::uniform_int_distribution<std::uint64_t> distribution;
-    std::array<char, 32> buffer{};
-    std::snprintf(buffer.data(), buffer.size(), "%016llx",
-                  static_cast<unsigned long long>(distribution(random)));
-    return std::string(prefix) + buffer.data();
-}
-
-std::string responses_identifier(std::string_view prefix) {
-    static thread_local std::mt19937_64 random{std::random_device{}()};
-    std::uniform_int_distribution<std::uint64_t> distribution;
-    std::array<char, 48> buffer{};
-    std::snprintf(buffer.data(), buffer.size(), "%016llx%016llx",
-                  static_cast<unsigned long long>(distribution(random)),
-                  static_cast<unsigned long long>(distribution(random)));
-    return std::string(prefix) + "_" + buffer.data();
-}
-
-} // namespace
-
 using Json = nlohmann::json;
+
+static std::optional<RequestJson> parse_custom_tool_format(const RequestJson& item) {
+    if (!item.contains("format") || item.at("format").is_null()) { return std::nullopt; }
+    const auto& format = item.at("format");
+    if (!format.is_object() || !format.contains("type") || !format.at("type").is_string()) {
+        bad_request("custom tool format must contain a string type", "tools");
+    }
+    const auto type = format.at("type").get<std::string>();
+    if (type == "text") {
+        if (format.size() != 1) {
+            bad_request("custom text format has no options", "tools", "custom_tool_format_not_supported");
+        }
+        return RequestJson{{"type", "text"}};
+    }
+    if (type != "grammar") {
+        bad_request("unsupported custom tool format", "tools", "custom_tool_format_not_supported");
+    }
+    for (const auto& [key, value] : format.items()) {
+        (void)value;
+        if (key != "type" && key != "syntax" && key != "definition") {
+            bad_request("unsupported custom grammar field: " + key, "tools",
+                        "custom_tool_format_not_supported");
+        }
+    }
+    if (!format.contains("syntax") || !format.at("syntax").is_string()) {
+        bad_request("custom grammar format must contain a string syntax", "tools");
+    }
+    const auto syntax = format.at("syntax").get<std::string>();
+    if (syntax != "lark" && syntax != "regex") {
+        bad_request("custom grammar syntax must be 'lark' or 'regex'", "tools",
+                    "custom_tool_format_not_supported");
+    }
+    if (!format.contains("definition") || !format.at("definition").is_string() ||
+        format.at("definition").get_ref<const std::string&>().empty()) {
+        bad_request("custom grammar format must contain a non-empty string definition", "tools");
+    }
+    return RequestJson{{"type", "grammar"}, {"syntax", syntax}, {"definition", format.at("definition")}};
+}
+
+std::optional<RequestJson> parse_openai_custom_definition(const RequestJson& item, ToolDefinition& tool) {
+    tool.kind = ToolKind::Custom;
+    if (item.contains("description") && !item.at("description").is_null()) {
+        if (!item.at("description").is_string()) {
+            bad_request("custom tool description must be a string", "tools");
+        }
+        tool.description = item.at("description").get<std::string>();
+    }
+    auto format = parse_custom_tool_format(item);
+    Json input{{"type", "string"}};
+    if (format && format->at("type") == "grammar") {
+        input["description"] = "Input must match this " + format->at("syntax").get<std::string>() +
+                               " grammar:\n" + format->at("definition").get<std::string>();
+    }
+    tool.input_schema_json = Json{
+        {"type", "object"}, {"properties", Json{{"input", std::move(input)}}},
+        {"required", Json::array({"input"})}, {"additionalProperties", false}}.dump();
+    return format;
+}
 
 bool parse_openai_prompt_cache_breakpoint(const RequestJson& value, std::string_view param) {
     if (!value.contains("prompt_cache_breakpoint") ||
@@ -65,7 +98,6 @@ OpenAIPromptCachePolicy parse_openai_prompt_cache_policy(const RequestJson& body
                         field);
         }
     };
-    require_string_hint("prompt_cache_key", 64U);
     require_string_hint("safety_identifier", 64U);
     require_string_hint("user");
 
@@ -225,16 +257,16 @@ void validate_openai_model(std::string_view requested, std::string_view availabl
     throw ApiException(std::move(error));
 }
 
-std::string new_openai_chat_completion_id() { return chat_identifier("chatcmpl-"); }
+std::string new_openai_chat_completion_id() { return new_opaque_id("chatcmpl-"); }
 
-std::string new_openai_chat_tool_call_id() { return chat_identifier("call_"); }
+std::string new_openai_chat_tool_call_id() { return new_opaque_id("call_"); }
 
-std::string new_openai_request_id() { return responses_identifier("req"); }
+std::string new_openai_request_id() { return new_opaque_id("req_"); }
 
-std::string new_openai_response_id() { return responses_identifier("resp"); }
+std::string new_openai_response_id() { return new_opaque_id("resp_"); }
 
 std::string new_openai_response_item_id(std::string_view prefix) {
-    return responses_identifier(prefix);
+    return new_opaque_id(std::string(prefix) + "_");
 }
 
 } // namespace ninfer::serve

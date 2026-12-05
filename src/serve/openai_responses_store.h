@@ -39,17 +39,22 @@ struct StoredOpenAIResponse {
     std::vector<nlohmann::json> input_items;
     OpenAIResponseContext context;
     std::optional<bool> preserve_thinking;
+    std::optional<std::string> client_session_sha256;
+    std::optional<std::string> previous_response_id;
+    // Process-local Engine submission order. Durable publication must use its native epoch.
+    std::uint64_t publication_order = 0;
 };
 
 class OpenAIResponsesStore {
 public:
     OpenAIResponsesStore(std::size_t max_records, std::size_t max_bytes);
 
-    // get() refreshes LRU recency. Returned immutable records remain valid if
+    // Only a matching session refreshes LRU recency. Returned immutable records remain valid if
     // another request evicts or deletes their public store entry.
-    std::shared_ptr<const StoredOpenAIResponse> get(const std::string& id);
+    std::shared_ptr<const StoredOpenAIResponse>
+    get_for_session(const std::string& id, const std::optional<std::string>& session);
     void put(StoredOpenAIResponse response);
-    bool erase(const std::string& id);
+    bool erase_for_session(const std::string& id, const std::optional<std::string>& session);
 
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] std::size_t bytes() const;

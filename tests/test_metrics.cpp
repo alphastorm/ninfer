@@ -34,6 +34,8 @@ int main() {
     baseline.runtime.speculative_bypass_steps                 = 1;
     baseline.runtime.prefix_cache.shared_prefix.adopted       = 2;
     baseline.runtime.prefix_cache.shared_prefix.reused_tokens = 256;
+    baseline.runtime.speculative_attempted_per_position = {8, 5};
+    baseline.runtime.speculative_accepted_per_position = {6, 2};
     baseline.ranks.resize(1);
     CommunicationBackendStatistics communication;
     communication.eager.calls[0]               = 3;
@@ -84,8 +86,13 @@ int main() {
     running.runtime.context_transfers.kv[2][1].bytes = 8192;
     running.runtime.context_transfers.state[4].bytes = 1024;
     observations.first_token(1, {.prepare_seconds = 0.05, .elapsed_since_submit_seconds = 0.2});
+    running.runtime.speculative_attempted_per_position = {11, 7};
+    running.runtime.speculative_accepted_per_position = {8, 3};
     const auto live =
         metrics.render(observations.normalize(running), observations.snapshot(), true);
+    check(live.find("ninfer_spec_decode_position_tokens_total{position=\"0\",kind=\"attempted\"} 3\n") != std::string::npos &&
+          live.find("ninfer_spec_decode_position_tokens_total{position=\"1\",kind=\"accepted\"} 1\n") != std::string::npos,
+          "draft positions must exclude pre-service verification work");
     check(live.find("ninfer_communication_calls_total{rank=\"0\",node=\"0\",group=\"4\","
                     "size=\"2\",backend=\"nccl\",path=\"graph\",operation=\"all_reduce\"} 4\n") !=
               std::string::npos,

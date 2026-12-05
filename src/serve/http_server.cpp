@@ -1,4 +1,6 @@
 #include "serve/http_server.h"
+#include "serve/client_identity.h"
+#include "serve/credential_compare.h"
 
 #include "serve/anthropic_messages.h"
 #include "serve/http_transport.h"
@@ -188,7 +190,45 @@ bool matches_bearer_credential(std::string_view authorization, std::string_view 
     }
     std::size_t end = authorization.size();
     while (end > position && is_whitespace(authorization[end - 1])) { --end; }
-    return authorization.substr(position, end - position) == api_key;
+    return credential_equal(authorization.substr(position, end - position), api_key);
+}
+
+bool has_client_session_header(const httplib::Request& request) {
+    return request.get_header_value_count("X-NInfer-Session") != 0;
+}
+
+std::optional<std::string> parse_client_session_header(const httplib::Request& request,
+                                                       bool authentication_configured) {
+    const auto count = request.get_header_value_count("X-NInfer-Session");
+    if (count == 0) { return std::nullopt; }
+    if (count != 1) {
+        throw ApiException({.message = "X-NInfer-Session must occur exactly once",
+                            .param = "ninfer_session", .code = "invalid_ninfer_identity"});
+    }
+    GenerationRequest identity;
+    identity.client_session_sha256 = parse_client_identity_sha256(
+        request.get_header_value("X-NInfer-Session"), "ninfer_session");
+    require_authenticated_client_identity(identity, authentication_configured);
+    return identity.client_session_sha256;
+}
+
+void apply_client_session_header(const httplib::Request& request, bool authentication_configured,
+                                 GenerationRequest& generation) {
+    auto session = parse_client_session_header(request, authentication_configured);
+    if (!session) { return; }
+    if (generation.client_session_sha256 &&
+        !credential_equal(*generation.client_session_sha256, *session)) {
+        throw ApiException({.message = "X-NInfer-Session and ninfer_session must identify the same session",
+                            .param = "ninfer_session", .code = "invalid_ninfer_identity"});
+    }
+    generation.client_session_sha256 = std::move(session);
+}
+
+void resolve_http_client_identity(const httplib::Request& request, bool authentication_configured,
+                                  GenerationRequest& generation) {
+    apply_client_session_header(request, authentication_configured, generation);
+    resolve_client_session(generation, authentication_configured, has_client_session_header(request));
+    require_authenticated_client_identity(generation, authentication_configured);
 }
 
 HttpServer::HttpServer(product::ServeOptions options, std::shared_ptr<spdlog::logger> logger)
@@ -345,7 +385,7 @@ void HttpServer::register_routes() {
              {"Access-Control-Expose-Headers", "x-request-id, request-id"},
              {"Access-Control-Allow-Headers",
               "Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta, "
-              "anthropic-user-profile-id"},
+              "anthropic-user-profile-id, X-NInfer-Session"},
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real
         // request; answer it without auth so the actual GET/POST can carry the key.
@@ -363,7 +403,7 @@ void HttpServer::register_routes() {
         // -> x-api-key, ANTHROPIC_AUTH_TOKEN -> Authorization: Bearer) both work.
         const bool bearer_ok =
             matches_bearer_credential(req.get_header_value("Authorization"), options_.api_key);
-        const bool x_api_key_ok = req.get_header_value("x-api-key") == options_.api_key;
+        const bool x_api_key_ok = credential_equal(req.get_header_value("x-api-key"), options_.api_key);
         if (!bearer_ok && !x_api_key_ok) {
             ApiError error;
             error.status  = 401;
@@ -428,6 +468,24 @@ void HttpServer::register_routes() {
             }
         });
 
+    server_.Get("/v1/ninfer/status", [this](const httplib::Request&, httplib::Response& res) {
+        const auto snapshot = service_->snapshot();
+        const bool available = service_->is_available();
+        res.status = available ? 200 : 503;
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(format_status_json(options_, service_->engine_options(), public_model_id_,
+            service_->description(), service_->startup_report().load, snapshot.runtime, available), "application/json");
+    });
+    const auto unavailable = [](const httplib::Request&, httplib::Response& res) {
+        write_openai_error(res, {.status = 503, .type = "server_error",
+            .message = "Durable checkpoints are unavailable in this build", .code = "checkpoints_unavailable"});
+        res.set_header("Cache-Control", "no-store");
+    };
+    server_.Post("/v1/ninfer/checkpoints", unavailable);
+    server_.Get("/v1/ninfer/checkpoints/status", unavailable);
+    server_.Get(R"(/v1/ninfer/checkpoints/([0-9a-f]{64})/status)", unavailable);
+    server_.Delete("/v1/ninfer/checkpoints", unavailable);
+    server_.Delete(R"(/v1/ninfer/checkpoints/([0-9a-f]{64}))", unavailable);
     register_monitor_routes();
     server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
         const bool available = service_ != nullptr && service_->is_available();

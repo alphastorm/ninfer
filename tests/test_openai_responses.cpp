@@ -3,6 +3,7 @@
 // an Engine instance.
 
 #include "serve/generation_service.h"
+#include "serve/client_identity.h"
 #include "serve/openai_responses.h"
 #include "serve/translate.h"
 #include "serve_tool_stream_fixture.h"
@@ -290,13 +291,15 @@ int test_typed_items_and_cache_markers() {
             media.bytes = {1};
             return media;
         });
-    failures += check(translated.context_cache.markers.size() == 2 &&
+    failures += check(translated.context_cache.markers.size() == 3 &&
                           translated.context_cache.markers[0].kind ==
                               ninfer::PromptCacheMarkerKind::SharedStablePrefix &&
                           translated.context_cache.markers[0].location ==
                               ninfer::PromptCacheMarkerLocation::MessagePartBoundary &&
                           translated.context_cache.markers[1].kind ==
-                              ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+                              ninfer::PromptCacheMarkerKind::SharedStablePrefix &&
+                          translated.context_cache.markers[2].kind ==
+                              ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
                       "Responses breakpoints become shared Engine part boundaries");
     return failures;
 }
@@ -320,14 +323,17 @@ int test_prompt_cache_policy_after_history_resolution() {
     const auto first_prompt = to_prompt_input(first.generation, PromptOptionInputs{}, {});
     int failures            = 0;
     failures +=
-        check(first_prompt.context_cache.markers.size() == 2 &&
+        check(first_prompt.context_cache.markers.size() == 3 &&
                   first_prompt.context_cache.markers[0].location == Location::MessagePartBoundary &&
                   first_prompt.context_cache.markers[0].after_message_part_count == 1 &&
                   first_prompt.context_cache.markers[0].evidence == Evidence::ExplicitBoundary &&
                   first_prompt.context_cache.markers[1].location == Location::MessagePartBoundary &&
                   first_prompt.context_cache.markers[1].after_message_part_count == 2 &&
                   first_prompt.context_cache.markers[1].after_message_count == 1 &&
-                  first_prompt.context_cache.markers[1].evidence == Evidence::DefaultAutomatic,
+                  first_prompt.context_cache.markers[1].evidence == Evidence::DefaultAutomatic &&
+                  first_prompt.context_cache.markers[2].kind ==
+                      ninfer::PromptCacheMarkerKind::PrivateLongAnchor &&
+                  first_prompt.context_cache.markers[2].after_message_count == 1,
               "Responses chooses the final source part after assembling input");
     failures += check(initial.prompt.input_turns.size() == 1 &&
                           !initial.prompt.input_turns[0].cache_boundary_after &&
@@ -347,16 +353,22 @@ int test_prompt_cache_policy_after_history_resolution() {
         resolve_openai_responses_prompt(followup.prompt, store, "resp_second", true);
     const auto second_prompt = to_prompt_input(second.generation, PromptOptionInputs{}, {});
     failures += check(
-        second_prompt.context_cache.markers.size() == 2 &&
+        second_prompt.context_cache.markers.size() == 4 &&
             second_prompt.context_cache.markers[0].location == Location::MessagePartBoundary &&
             second_prompt.context_cache.markers[0].after_message_count == 2 &&
             second_prompt.context_cache.markers[0].evidence == Evidence::ExplicitBoundary &&
-            second_prompt.context_cache.markers[1].location == Location::MessagePartBoundary &&
-            second_prompt.context_cache.markers[1].after_message_part_count == 1 &&
-            second_prompt.context_cache.markers[1].after_message_count == 4 &&
-            second_prompt.context_cache.markers[1].evidence == Evidence::DefaultAutomatic,
+            second_prompt.context_cache.markers[1].kind ==
+                ninfer::PromptCacheMarkerKind::PrivateLongAnchor &&
+            second_prompt.context_cache.markers[1].after_message_count == 3 &&
+            second_prompt.context_cache.markers[2].location == Location::MessagePartBoundary &&
+            second_prompt.context_cache.markers[2].after_message_part_count == 1 &&
+            second_prompt.context_cache.markers[2].after_message_count == 4 &&
+            second_prompt.context_cache.markers[2].evidence == Evidence::DefaultAutomatic &&
+            second_prompt.context_cache.markers[3].kind ==
+                ninfer::PromptCacheMarkerKind::PrivateLongAnchor &&
+            second_prompt.context_cache.markers[3].after_message_count == 4,
         "previous_response_id preserves explicit history and caches only the new implicit tail");
-    const auto parent       = store.get("resp_parent");
+    const auto parent       = store.get_for_session("resp_parent", std::nullopt);
     const auto parent_turns = flatten_openai_response_context(parent->context);
     failures +=
         check(parent_turns.size() == 2 && !parent_turns[0].cache_boundary_after &&
@@ -377,7 +389,7 @@ int test_prompt_cache_policy_after_history_resolution() {
     const auto explicit_prompt =
         to_prompt_input(explicit_result.generation, PromptOptionInputs{}, {});
     failures += check(
-        explicit_prompt.context_cache.markers.size() == 1 &&
+        explicit_prompt.context_cache.markers.size() == 3 &&
             explicit_prompt.context_cache.markers[0].location == Location::MessagePartBoundary &&
             explicit_prompt.context_cache.markers[0].after_message_count == 2 &&
             !explicit_prompt.context_cache.allow_engine_automatic_shared_prefixes,
@@ -639,8 +651,8 @@ int test_tools_and_effective_subset() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
-        "OpenAI Responses changed tool-schema member order before PromptInput");
+                R"({"function":{"name":"probe","parameters":{"properties":{"alpha":{"type":"integer"},"zeta":{"type":"string"}},"type":"object"},"strict":false},"type":"function"})",
+        "OpenAI Responses tool definition is not serialized with sorted keys");
     return failures;
 }
 
@@ -800,7 +812,7 @@ int test_namespace_tools() {
     oversized["tool_choice"] = "auto";
     oversized["tools"] =
         Json::array({Json{{"type", "namespace"},
-                          {"name", std::string(60, 'n')},
+                          {"name", std::string(123, 'n')},
                           {"tools", Json::array({Json{{"type", "function"}, {"name", "tool"}}})}}});
     failures += check(api_code([&] {
                           (void)parse_openai_responses_create_request(oversized, limits());
@@ -927,7 +939,7 @@ int test_previous_response_call_graph() {
     failures += check(api_code([&] {
                           (void)resolve_openai_responses_prompt(missing_parent.prompt, store,
                                                                 "resp_new", true);
-                      }) == "response_not_found",
+                      }) == "previous_response_not_found",
                       "missing parent response is reported precisely");
     return failures;
 }
@@ -1161,10 +1173,199 @@ int test_constrained_decoding() {
     return failures;
 }
 
+int test_tool_name_limits() {
+    int failures = 0;
+    const std::string prefix = "mcp__github__";
+    for (const auto& name : {prefix + std::string(71 - prefix.size(), 'x'), std::string(128, 'n')}) {
+        const Json body{{"model", "m"}, {"input", "hello"},
+                        {"tools", Json::array({Json{{"type", "function"}, {"name", name}}})},
+                        {"tool_choice", Json{{"type", "function"}, {"name", name}}}};
+        const auto request = parse_openai_responses_create_request(body, limits());
+        failures += check(request.prompt.generation.tools[0].name == name &&
+                              request.prompt.generation.tool_choice.allowed_names ==
+                                  std::vector<std::string>{name} &&
+                              request.prompt.generation.tool_name_max_length == kMaxToolNameLength,
+                          "Responses rejected a 71-character MCP or maximum-length tool name");
+    }
+    for (const auto& name : {std::string(), std::string(129, 'n'), std::string("not.ascii"),
+                             std::string("caf\xc3\xa9")}) {
+        const Json body{{"model", "m"}, {"input", "hello"},
+                        {"tools", Json::array({Json{{"type", "function"}, {"name", name}}})}};
+        failures += check(api_error([&] {
+                          (void)parse_openai_responses_create_request(body, limits());
+                      }).status == 400,
+                      "Responses accepted a name outside the 1..128 ASCII contract");
+    }
+    return failures;
+}
+
+int test_custom_tools_and_raw_replay() {
+    const std::string raw = "{\"taskId\":17}\nprint('ok')\n<xml> & \"quoted\"";
+    const Json custom_call{{"type", "custom_tool_call"}, {"id", "ctc_eval"},
+                           {"status", "completed"}, {"call_id", "call_eval"},
+                           {"name", "eval"}, {"input", raw}};
+    const Json custom_result{{"type", "custom_tool_call_output"}, {"call_id", "call_eval"},
+                             {"output", "ok"}};
+    const Json custom_tool{{"type", "custom"}, {"name", "eval"},
+                           {"description", "Evaluate one cell"},
+                           {"format", Json{{"type", "grammar"}, {"syntax", "lark"},
+                                           {"definition", "start: /.+/"}}}};
+    const Json user{{"role", "user"}, {"content", "run this cell"}};
+    Json body{{"model", "m"}, {"input", Json::array({user, custom_call, custom_result})},
+              {"tools", Json::array({custom_tool})}};
+    auto request = parse_openai_responses_create_request(body, limits());
+    int failures = 0;
+    failures += check(request.prompt.input_turns.size() == 3 &&
+                          request.prompt.input_turns[1].tool_calls[0].kind == ToolKind::Custom &&
+                          request.prompt.input_turns[1].tool_calls[0].arguments_json == raw &&
+                          request.prompt.input_turns[2].tool_kind == ToolKind::Custom &&
+                          request.prompt.input_items[1] == custom_call &&
+                          request.prompt.input_items[2].at("type") == "custom_tool_call_output" &&
+                          request.prompt.input_items[2].at("id").get<std::string>().starts_with("ctco_"),
+                      "OMP custom call/result replay lost raw text, kind or canonical wire identity");
+    failures += check(request.prompt.generation.tools[0].kind == ToolKind::Custom &&
+                          request.tools[0].at("type") == "custom" &&
+                          request.tools[0].at("format").at("syntax") == "lark",
+                      "custom declaration or prompt-guidance format was lost");
+    OpenAIResponsesStore store(8, 1ULL << 20);
+    const auto resolved = resolve_openai_responses_prompt(request.prompt, store, "resp_custom", true);
+    const auto prompt = to_prompt_input(resolved.generation, PromptOptionInputs{}, {});
+    const auto definition = Json::parse(prompt.options.tool_jsons[0]);
+    failures += check(definition.at("type") == "function" &&
+                          definition.at("x-ninfer-tool-kind") == "custom" &&
+                          definition.at("function").at("parameters").at("properties").size() == 1 &&
+                          definition.at("function").at("parameters").at("properties").at("input").at("type") ==
+                              "string" &&
+                          definition.at("function").at("parameters").at("required") == Json::array({"input"}) &&
+                          prompt.messages[1].tool_calls[0].kind == ToolKind::Custom &&
+                          prompt.messages[1].tool_calls[0].arguments_json == raw,
+                      "custom definition bridge or raw public history wrapped input prematurely");
+
+    StoredOpenAIResponse parent;
+    parent.id = "resp_custom_parent";
+    parent.session_key = "custom-session";
+    parent.response = Json{{"id", parent.id}, {"object", "response"}};
+    parent.context = append_openai_response_context(
+        {}, {request.prompt.input_turns[0], request.prompt.input_turns[1]});
+    store.put(std::move(parent));
+    auto continuation = parse_openai_responses_create_request(
+        Json{{"model", "m"}, {"previous_response_id", "resp_custom_parent"},
+             {"input", Json::array({custom_result})}}, limits());
+    const auto continued = resolve_openai_responses_prompt(continuation.prompt, store, "resp_child", true);
+    failures += check(continued.generation.messages.size() == 3 &&
+                          continued.generation.messages[1].tool_calls[0].kind == ToolKind::Custom &&
+                          continued.generation.messages[1].tool_calls[0].arguments_json == raw &&
+                          continued.generation.messages[2].tool_kind == ToolKind::Custom,
+                      "previous_response_id lost a history-only custom contract");
+    auto wrong_kind = custom_result;
+    wrong_kind["type"] = "function_call_output";
+    continuation = parse_openai_responses_create_request(
+        Json{{"model", "m"}, {"previous_response_id", "resp_custom_parent"},
+             {"input", Json::array({wrong_kind})}}, limits());
+    failures += check(api_code([&] {
+                          (void)resolve_openai_responses_prompt(continuation.prompt, store, "resp_bad", true);
+                      }) == "invalid_tool_history", "custom call accepted a function-kind result");
+
+    auto outcome = sample_outcome();
+    outcome.text.clear();
+    outcome.reasoning.clear();
+    outcome.tool_calls = {ninfer::GeneratedToolCall{.name = "eval", .arguments_json = raw,
+                                                    .kind = ToolKind::Custom}};
+    const auto built = make_openai_response_object("resp_output", 1, request, {}, outcome);
+    const auto& output = built.body.at("output")[0];
+    failures += check(output.at("type") == "custom_tool_call" && output.at("input") == raw &&
+                          !output.contains("arguments") &&
+                          output.at("id").get<std::string>().starts_with("ctc_") &&
+                          built.output_history[0].tool_calls[0].kind == ToolKind::Custom &&
+                          built.output_history[0].tool_calls[0].arguments_json == raw,
+                      "aggregate custom output or stored history coerced raw input");
+    auto function_history = custom_call;
+    function_history["type"] = "function_call";
+    function_history.erase("input");
+    for (const std::string args : {"", "  not JSON ", "123", "[1]", "{\"b\":1,\"a\":2}"}) {
+        function_history["arguments"] = args;
+        const auto history = parse_openai_responses_create_request(
+            Json{{"model", "m"}, {"input", Json::array({user, function_history})}}, limits());
+        failures += check(history.prompt.input_turns[1].tool_calls.at(0).arguments_json == args,
+            "wire parser rejected or reordered an argument string before frontend normalization");
+    }
+    request.stream = true;
+    OpenAIResponsesEventStream stream("resp_stream", 1, request, {});
+    (void)stream.start();
+    const auto events = emit_tools(stream, outcome.tool_calls);
+    const auto finished = stream.finish(outcome);
+    std::string delta;
+    bool saw_delta = false, saw_done = false, saw_added = false, saw_item_done = false;
+    for (const auto& wire : events) {
+        const auto event = parse_event(wire);
+        if (event.at("type") == "response.custom_tool_call_input.delta") {
+            delta += event.at("delta").get<std::string>();
+            saw_delta = delta == raw;
+        } else if (event.at("type") == "response.custom_tool_call_input.done") {
+            saw_done = event.at("input") == raw && !event.contains("arguments");
+        } else if (event.at("type") == "response.output_item.added") {
+            saw_added = event.at("item").at("type") == "custom_tool_call" &&
+                        event.at("item").at("input") == "";
+        } else if (event.at("type") == "response.output_item.done") {
+            saw_item_done = event.at("item").at("type") == "custom_tool_call" &&
+                            event.at("item").at("input") == raw;
+        }
+    }
+    failures += check(saw_delta && saw_done && saw_added && saw_item_done &&
+                          parse_event(stream.terminal(finished.response)).at("response").at("output")[0].at("input") ==
+                              raw,
+                      "custom streaming item/input events or terminal response changed");
+    for (const auto& value : {std::string("123"), std::string("true"), std::string("{\"x\":1}"),
+                              std::string("\n\nnot JSON\n")}) {
+        body["input"][1]["input"] = value;
+        failures += check(parse_openai_responses_create_request(body, limits())
+                              .prompt.input_turns[1].tool_calls[0].arguments_json == value,
+                          "custom replay JSON-sniffed or trimmed raw input");
+    }
+    for (const auto& invalid_format : {
+            Json{{"type", "grammar"}, {"syntax", "peg"}, {"definition", "x"}},
+            Json{{"type", "grammar"}, {"syntax", "lark"}},
+            Json{{"type", "text"}, {"unexpected", true}}}) {
+        body["tools"][0]["format"] = invalid_format;
+        failures += check(api_error([&] {
+                          (void)parse_openai_responses_create_request(body, limits());
+                      }).status == 400, "unsupported or malformed custom format accepted");
+    }
+    return failures;
+}
+
+
 } // namespace
 
 int main() {
     int failures = 0;
+    failures += test_tool_name_limits();
+    failures += test_custom_tools_and_raw_replay();
+    {
+        OpenAIResponsesStore scoped(8, 1ULL << 20);
+        const std::string session(64, 'b');
+        const auto root = parse_openai_responses_create_request(
+            Json{{"model", "m"}, {"ninfer_session", session}, {"input", "root"}}, limits());
+        const auto prepared = resolve_openai_responses_prompt(root.prompt, scoped, "resp_root", true);
+        StoredOpenAIResponse parent;
+        parent.id = "resp_root";
+        parent.session_key = *prepared.session_key;
+        parent.client_session_sha256 = session;
+        parent.response = Json{{"id", parent.id}};
+        parent.context = append_openai_response_context({}, root.prompt.input_turns);
+        scoped.put(std::move(parent));
+        auto child = parse_openai_responses_create_request(Json{{"model", "m"}, {"input", "next"},
+            {"ninfer_session", session}, {"previous_response_id", "resp_root"}}, limits());
+        auto first = resolve_openai_responses_prompt(child.prompt, scoped, "resp_left", true);
+        auto sibling = resolve_openai_responses_prompt(child.prompt, scoped, "resp_right", false);
+        failures += check(first.generation.messages.front().private_cache_boundary_after &&
+            sibling.generation.messages.front().private_cache_boundary_after && first.parent == sibling.parent &&
+            first.cache_hints.reuse_scope == ("http:" + session) && sibling.cache_hints.reuse_scope == first.cache_hints.reuse_scope &&
+            !sibling.cache_hints.update_session_index, "store:false sibling lost scoped restore frontier or displaced its parent");
+        child.prompt.generation.client_session_sha256 = std::string(64, 'c');
+        failures += check(api_code([&] { (void)resolve_openai_responses_prompt(child.prompt, scoped, {}, false); }) == "previous_response_not_found",
+            "token counting exposed a different session's parent");
+    }
     failures += test_constrained_decoding();
     failures += test_basic_request_and_resolution();
     failures += test_budgets_and_nonsemantic_hints();

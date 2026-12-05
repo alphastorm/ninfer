@@ -1,4 +1,5 @@
 #include "serve/openai_chat.h"
+#include "serve/client_identity.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
@@ -55,8 +56,8 @@ std::string require_function_name(const Json& object, const char* param) {
         bad_request("function name must be a string", param);
     }
     std::string name = object.at("name").get<std::string>();
-    if (!valid_tool_name(name, 64)) {
-        bad_request("function name must match [A-Za-z0-9_-]{1,64}", param);
+    if (!valid_tool_name(name, kMaxToolNameLength)) {
+        bad_request("function name must match [A-Za-z0-9_-]{1,128}", param);
     }
     return name;
 }
@@ -335,21 +336,17 @@ std::vector<ToolCall> parse_assistant_tool_calls(const Json& message, std::size_
         if (!value.is_object() || !value.contains("id") || !value.at("id").is_string()) {
             bad_request("tool_calls entries must contain a string id", "messages");
         }
-        if (!value.contains("type") || !value.at("type").is_string() ||
-            value.at("type").get<std::string>() != "function") {
-            bad_request("only function tool_calls are supported", "messages",
-                        "tool_type_not_supported");
-        }
-        if (!value.contains("function") || !value.at("function").is_object()) {
-            bad_request("tool_calls entries must contain a function object", "messages");
-        }
-        const Json& function = value.at("function");
-        if (!function.contains("arguments") || !function.at("arguments").is_string()) {
-            bad_request("function tool_calls must contain string arguments", "messages");
-        }
-        calls.push_back(ToolCall{.id             = value.at("id").get<std::string>(),
-                                 .name           = require_function_name(function, "messages"),
-                                 .arguments_json = function.at("arguments").get<std::string>()});
+        if (!value.contains("type") || !value.at("type").is_string())
+            bad_request("tool call type must be a string", "messages");
+        const auto& type = value.at("type").get_ref<const std::string&>();
+        const bool custom = type == "custom";
+        if (!custom && type != "function") bad_request("unsupported tool call type", "messages", "tool_type_not_supported");
+        if (!value.contains(type) || !value.at(type).is_object()) bad_request("missing tool call object", "messages");
+        const auto& object = value.at(type);
+        const char* key = custom ? "input" : "arguments";
+        if (!object.contains(key) || !object.at(key).is_string()) bad_request("tool call input must be a string", "messages");
+        calls.push_back({.id = value.at("id").get<std::string>(), .name = require_function_name(object, "messages"),
+                         .arguments_json = object.at(key).get<std::string>(), .kind = custom ? ToolKind::Custom : ToolKind::Function});
     }
     return calls;
 }
@@ -558,6 +555,18 @@ void parse_tools(const Json& body, GenerationRequest& output) {
             bad_request("tools entries must contain a string type", "tools");
         }
         const std::string type = item.at("type").get<std::string>();
+        if (type == "custom" && item.contains("custom") && item.at("custom").is_object()) {
+            const auto& definition = item.at("custom");
+            ToolDefinition tool;
+            tool.name = require_function_name(definition, "tools");
+            for (const auto& [key, _] : definition.items()) {
+                if (key != "name" && key != "description" && key != "format")
+                    bad_request("unsupported custom tool field: " + key, "tools", "custom_tool_option_not_supported");
+            }
+            (void)parse_openai_custom_definition(definition, tool);
+            output.tools.push_back(std::move(tool));
+            continue;
+        }
         if (type != "function") {
             bad_request(
                 "tool type '" + type +
@@ -616,16 +625,12 @@ void apply_allowed_tools(const Json& config, GenerationRequest& output) {
         if (!item.is_object() || !item.contains("type") || !item.at("type").is_string()) {
             bad_request("allowed tool entries must contain a string type", "tool_choice");
         }
-        if (item.at("type").get<std::string>() != "function") {
-            bad_request(
-                "allowed_tools can select only function tools because NInfer does not provide "
-                "custom tool output",
-                "tool_choice", "tool_type_not_supported");
-        }
+        const auto& type = item.at("type").get_ref<const std::string&>();
+        if (type != "custom" && type != "function") bad_request("unsupported allowed tool kind", "tool_choice", "tool_type_not_supported");
         const std::string name = require_function_name(item, "tool_choice");
-        const bool declared =
-            std::any_of(output.tools.begin(), output.tools.end(),
-                        [&](const ToolDefinition& tool) { return tool.name == name; });
+        const bool declared = std::any_of(output.tools.begin(), output.tools.end(), [&](const ToolDefinition& tool) {
+            return tool.name == name && (tool.kind == ToolKind::Custom) == (type == "custom");
+        });
         if (!declared) {
             bad_request("allowed tool '" + name + "' is not present in tools", "tool_choice");
         }
@@ -661,18 +666,15 @@ void parse_tool_choice(const Json& body, GenerationRequest& output) {
         if (type == "allowed_tools") {
             apply_allowed_tools(
                 choice.contains("allowed_tools") ? choice.at("allowed_tools") : choice, output);
-        } else if (type == "function") {
-            if (!choice.contains("function") || !choice.at("function").is_object()) {
-                bad_request("function tool_choice must contain a function object", "tool_choice");
-            }
-            const std::string name  = require_function_name(choice.at("function"), "tool_choice");
+        } else if (type == "function" || type == "custom") {
+            if (!choice.contains(type) || !choice.at(type).is_object()) bad_request("missing tool choice object", "tool_choice");
+            const auto name = require_function_name(choice.at(type), "tool_choice");
+            if (std::none_of(output.tools.begin(), output.tools.end(), [&](const auto& tool) {
+                return tool.name == name && (tool.kind == ToolKind::Custom) == (type == "custom");
+            })) bad_request("named choice does not match a declared tool", "tool_choice");
             output.tool_choice.mode = ToolChoiceMode::Required;
             output.tool_choice.allowed_names = std::vector<std::string>{name};
-            output.tool_choice.parallel      = false;
-        } else if (type == "custom") {
-            bad_request(
-                "custom tool_choice requires custom tool output, which NInfer does not provide",
-                "tool_choice", "tool_type_not_supported");
+            output.tool_choice.parallel = false;
         } else {
             bad_request("unsupported tool_choice type: " + type, "tool_choice");
         }
@@ -824,6 +826,8 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     validate_compatibility_hints(body);
 
     OpenAIChatRequest output;
+    parse_client_identity(body, output.generation);
+    parse_prompt_cache_key(body, output.generation);
     if (!body.contains("model") || !body.at("model").is_string() ||
         body.at("model").get<std::string>().empty()) {
         bad_request("missing required field: model", "model");

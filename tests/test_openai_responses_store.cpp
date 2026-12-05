@@ -63,21 +63,21 @@ int test_lru_and_delete() {
     const OpenAIResponseContext child =
         append_openai_response_context(root, {text_turn(ninfer::ChatRole::Assistant, "child")});
     store.put(record("resp_2", child));
-    (void)store.get("resp_1"); // resp_2 becomes the least-recently used entry.
+    (void)store.get_for_session("resp_1", std::nullopt); // resp_2 becomes the least-recently used entry.
     store.put(record("resp_3", append_openai_response_context(
                                    root, {text_turn(ninfer::ChatRole::User, "fork")})));
 
     int failures = 0;
-    failures += check(store.get("resp_1") != nullptr, "get refreshes LRU recency");
-    failures += check(store.get("resp_2") == nullptr, "least-recent response evicted");
-    failures += check(store.get("resp_3") != nullptr, "new response retained");
+    failures += check(store.get_for_session("resp_1", std::nullopt) != nullptr, "get refreshes LRU recency");
+    failures += check(store.get_for_session("resp_2", std::nullopt) == nullptr, "least-recent response evicted");
+    failures += check(store.get_for_session("resp_3", std::nullopt) != nullptr, "new response retained");
     failures += check(store.size() == 2 && store.bytes() != 0, "store reports bounded usage");
-    failures += check(store.erase("resp_1"), "stored response deleted");
-    failures += check(!store.erase("resp_1") && store.get("resp_1") == nullptr,
+    failures += check(store.erase_for_session("resp_1", std::nullopt), "stored response deleted");
+    failures += check(!store.erase_for_session("resp_1", std::nullopt) && store.get_for_session("resp_1", std::nullopt) == nullptr,
                       "deleted response is no longer addressable");
     // The child/fork context owns a shared parent even when the parent's public
     // response entry is deleted.
-    const std::shared_ptr<const StoredOpenAIResponse> fork = store.get("resp_3");
+    const std::shared_ptr<const StoredOpenAIResponse> fork = store.get_for_session("resp_3", std::nullopt);
     failures += check(fork && flatten_openai_response_context(fork->context).size() == 2,
                       "descendant context survives parent response deletion");
     return failures;
@@ -106,6 +106,14 @@ int main() {
     failures += test_context_dag();
     failures += test_lru_and_delete();
     failures += test_oversized_record();
+    OpenAIResponsesStore scoped(4, 64 * 1024);
+    auto owned = record("resp_named", {});
+    owned.client_session_sha256 = std::string(64, 'a');
+    scoped.put(std::move(owned));
+    failures += check(!scoped.get_for_session("resp_named", {}) &&
+        !scoped.erase_for_session("resp_named", std::string(64, 'b')) &&
+        scoped.get_for_session("resp_named", std::string(64, 'a')) &&
+        scoped.erase_for_session("resp_named", std::string(64, 'a')), "foreign or absent session cannot read or delete named responses");
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

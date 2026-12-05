@@ -469,9 +469,10 @@ int test_tools() {
             Json::parse(
                 prompt(parse(body).generation).options.tool_jsons[0])["function"]["strict"] == true,
         "strict survives prompt and request translation");
-    body["tools"] = Json::array({Json{{"type", "custom"}, {"name", "shell"}}});
-    failures += check(api_error([&] { (void)parse(body); }).code == "tool_type_not_supported",
-                      "custom tools rejected");
+    body["tools"] = Json::array({Json{{"type", "custom"}, {"custom", {{"name", "shell"}}}}});
+    body["tool_choice"] = {{"type", "custom"}, {"custom", {{"name", "shell"}}}};
+    failures += check(parse(body).generation.tools.at(0).kind == ToolKind::Custom &&
+        parse(body).generation.tool_choice.mode == ToolChoiceMode::Required, "chat custom tool selection");
 
     body                        = base_request();
     body["tools"]               = Json::array({function_tool()});
@@ -525,8 +526,13 @@ int test_tools() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
-        "OpenAI Chat changed tool-schema member order before PromptInput");
+                R"({"function":{"name":"probe","parameters":{"properties":{"alpha":{"type":"integer"},"zeta":{"type":"string"}},"type":"object"},"strict":false},"type":"function"})",
+        "OpenAI Chat tool definition is not serialized with sorted keys");
+    const Json reordered = Json::parse(
+        R"({"model":"qwen","messages":[{"role":"user","content":"probe"}],"tools":[{"function":{"parameters":{"properties":{"alpha":{"type":"integer"},"zeta":{"type":"string"}},"type":"object"},"name":"probe"},"type":"function"}]})");
+    failures += check(prompt(parse(reordered).generation).options.tool_jsons ==
+                          ordered_prompt.options.tool_jsons,
+                      "equivalent tool definitions changed prompt bytes across key orderings");
     return failures;
 }
 
@@ -996,10 +1002,37 @@ int test_common_objects() {
     return failures;
 }
 
+int test_tool_name_limits() {
+    int failures = 0;
+    const std::string prefix = "mcp__github__";
+    for (const auto& name : {prefix + std::string(71 - prefix.size(), 'x'), std::string(128, 'n')}) {
+        Json body = base_request();
+        body["tools"] = Json::array({Json{{"type", "function"},
+            {"function", Json{{"name", name}, {"parameters", Json{{"type", "object"}}}}}}});
+        body["tool_choice"] = Json{{"type", "function"}, {"function", Json{{"name", name}}}};
+        const auto request = parse(body);
+        failures += check(request.generation.tools[0].name == name &&
+                              request.generation.tool_choice.allowed_names ==
+                                  std::vector<std::string>{name} &&
+                              request.generation.tool_name_max_length == kMaxToolNameLength,
+                          "Chat rejected a 71-character MCP or maximum-length tool name");
+    }
+    for (const auto& name : {std::string(), std::string(129, 'n'), std::string("not.ascii"),
+                             std::string("caf\xc3\xa9")}) {
+        Json body = base_request();
+        body["tools"] = Json::array({Json{{"type", "function"},
+            {"function", Json{{"name", name}}}}});
+        failures += check(api_error([&] { (void)parse(body); }).status == 400,
+                          "Chat accepted a name outside the 1..128 ASCII contract");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = 0;
+    failures += test_tool_name_limits();
     failures += test_request_envelope_and_sampling();
     failures += test_standard_field_policy();
     failures += test_prompt_cache_boundaries();

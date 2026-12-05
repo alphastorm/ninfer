@@ -17,6 +17,8 @@ struct RequestLogContext {
     std::string response_id;
     std::string protocol;
     std::string model;
+    std::optional<std::string> client_session_sha256;
+    std::optional<std::string> client_request_sha256;
     bool stream                             = false;
     std::size_t message_count               = 0;
     std::size_t media_item_count            = 0;
@@ -52,6 +54,8 @@ struct RequestRejectionLogContext {
     std::string response_id;
     std::string protocol;
     std::string model;
+    std::optional<std::string> client_session_sha256;
+    std::optional<std::string> client_request_sha256;
     bool stream                             = false;
     std::size_t message_count               = 0;
     std::size_t media_item_count            = 0;
@@ -90,8 +94,8 @@ struct RequestFailure {
     std::string error_type;
     std::string error_code;
     std::string param;
-    // Used only by the independent JSONL measurement writer. Operational rendering never consumes
-    // this field.
+    // JSONL retains the full detail. Operational rendering includes it only for Internal failures,
+    // formatted as one line; arbitrary client error messages remain excluded.
     std::string machine_message;
 };
 

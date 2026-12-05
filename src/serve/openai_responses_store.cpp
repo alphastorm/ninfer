@@ -1,5 +1,7 @@
 #include "serve/openai_responses_store.h"
 
+#include "serve/credential_compare.h"
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -7,6 +9,12 @@
 
 namespace ninfer::serve {
 namespace {
+
+bool session_matches(const std::optional<std::string>& stored,
+                     const std::optional<std::string>& presented) noexcept {
+    return stored.has_value() == presented.has_value() &&
+           (!stored || credential_equal(*stored, *presented));
+}
 
 std::size_t estimate_turn_bytes(const ChatTurn& turn) {
     std::size_t bytes = sizeof(ChatTurn) + turn.tool_call_id.size() + turn.reasoning_content.size();
@@ -26,6 +34,8 @@ std::size_t estimate_turn_bytes(const ChatTurn& turn) {
 std::size_t record_envelope_bytes(const StoredOpenAIResponse& record) {
     std::size_t bytes = sizeof(StoredOpenAIResponse) + record.id.size() +
                         record.session_key.size() + record.response.dump().size();
+    if (record.client_session_sha256) bytes += record.client_session_sha256->size();
+    if (record.previous_response_id) bytes += record.previous_response_id->size();
     for (const nlohmann::json& item : record.input_items) {
         bytes += sizeof(nlohmann::json) + item.dump().size();
     }
@@ -86,10 +96,11 @@ OpenAIResponsesStore::OpenAIResponsesStore(std::size_t max_records, std::size_t 
     }
 }
 
-std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::get(const std::string& id) {
+std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::get_for_session(
+    const std::string& id, const std::optional<std::string>& session) {
     std::lock_guard lock(mutex_);
     const auto found = records_.find(id);
-    if (found == records_.end()) { return {}; }
+    if (found == records_.end() || !session_matches(found->second.response->client_session_sha256, session)) return {};
     lru_.splice(lru_.begin(), lru_, found->second.lru);
     return found->second.response;
 }
@@ -144,9 +155,10 @@ void OpenAIResponsesStore::put(StoredOpenAIResponse response) {
     }
 }
 
-bool OpenAIResponsesStore::erase(const std::string& id) {
+bool OpenAIResponsesStore::erase_for_session(const std::string& id, const std::optional<std::string>& session) {
     std::lock_guard lock(mutex_);
-    if (!records_.contains(id)) { return false; }
+    const auto found = records_.find(id);
+    if (found == records_.end() || !session_matches(found->second.response->client_session_sha256, session)) return false;
     erase_locked(id);
     return true;
 }

@@ -148,7 +148,7 @@ materialize_tool_calls(const std::vector<ninfer::GeneratedToolCall>& generated) 
     for (const ninfer::GeneratedToolCall& call : generated) {
         calls.push_back(ToolCall{.id             = new_openai_chat_tool_call_id(),
                                  .name           = call.name,
-                                 .arguments_json = call.arguments_json});
+                                 .arguments_json = call.arguments_json, .kind = call.kind});
     }
     return calls;
 }
@@ -157,9 +157,11 @@ Json tool_calls_json(const std::vector<ToolCall>& calls, bool include_index) {
     Json output = Json::array();
     for (std::size_t index = 0; index < calls.size(); ++index) {
         const ToolCall& call = calls[index];
+        const bool custom = call.kind == ToolKind::Custom;
+        const char* type = custom ? "custom" : "function";
         Json value           = {{"id", call.id},
-                                {"type", "function"},
-                                {"function", Json{{"name", call.name}, {"arguments", call.arguments_json}}}};
+                                {"type", type},
+                                {type, Json{{"name", call.name}, {custom ? "input" : "arguments", call.arguments_json}}}};
         if (include_index) { value["index"] = static_cast<int>(index); }
         output.push_back(std::move(value));
     }
@@ -361,24 +363,27 @@ std::vector<std::string> OpenAIChatStream::tool_start(const ninfer::ToolCallStar
     if (!started_ || finished_) throw std::logic_error("invalid Chat tool start state");
     content_started_ = true;
     tools_.start(value);
+    const bool custom = value.kind == ToolKind::Custom;
+    const char* type = custom ? "custom" : "function";
     return {chunk(
         identity_,
         Json{{"tool_calls",
               Json::array({Json{{"index", value.index},
                                 {"id", new_openai_chat_tool_call_id()},
-                                {"type", "function"},
-                                {"function", Json{{"name", value.name}, {"arguments", ""}}}}})}},
+                                {"type", type},
+                                {type, Json{{"name", value.name}, {custom ? "input" : "arguments", ""}}}}})}},
         nullptr, include_usage_, live_timings_json())};
 }
 
 std::vector<std::string> OpenAIChatStream::tool_arguments(const ninfer::ToolArgumentsDelta& value) {
     if (!started_ || finished_) throw std::logic_error("invalid Chat tool delta state");
     tools_.append(value);
+    const bool custom = tools_.at(value.index).kind == ToolKind::Custom;
     if (value.text.empty()) return {};
     return {chunk(
         identity_,
         Json{{"tool_calls", Json::array({Json{{"index", value.index},
-                                              {"function", Json{{"arguments", value.text}}}}})}},
+                                              {custom ? "custom" : "function", Json{{custom ? "input" : "arguments", value.text}}}}})}},
         nullptr, include_usage_, live_timings_json())};
 }
 
