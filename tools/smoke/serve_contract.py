@@ -8,7 +8,13 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Mapping
+
+if __package__:
+    from . import qwen4
+else:
+    import qwen4
 
 # A one-pixel PNG. The target frontend performs its normal resize/patch expansion.
 _IMAGE_DATA_URI = (
@@ -30,37 +36,51 @@ class Response:
 
 
 def request(
-    base_url: str, method: str, path: str, payload: Any | None = None
+    base_url: str,
+    method: str,
+    path: str,
+    payload: Any | None = None,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float = 300,
 ) -> Response:
     body = None
-    headers = {"Accept": "application/json"}
+    request_headers = {"Accept": "application/json"}
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json"
+        request_headers["Content-Type"] = "application/json"
+    if headers:
+        request_headers.update(headers)
     req = urllib.request.Request(
-        base_url + path, data=body, headers=headers, method=method
+        base_url + path, data=body, headers=request_headers, method=method
     )
     try:
-        with urllib.request.urlopen(req, timeout=300) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             return Response(
                 status=response.status,
                 content_type=response.headers.get_content_type(),
                 body=response.read(),
             )
     except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", errors="replace")
-        raise ContractError(
-            f"{method} {path} returned HTTP {error.code}: {detail}"
-        ) from error
+        with error:
+            return Response(error.code, error.headers.get_content_type(), error.read())
 
 
 def json_response(
-    base_url: str, method: str, path: str, payload: Any | None = None
+    base_url: str,
+    method: str,
+    path: str,
+    payload: Any | None = None,
+    *,
+    headers: Mapping[str, str] | None = None,
+    expected_status: int = 200,
+    timeout: float = 300,
 ) -> dict[str, Any]:
-    response = request(base_url, method, path, payload)
-    if response.status != 200 or response.content_type != "application/json":
+    response = request(base_url, method, path, payload, headers=headers, timeout=timeout)
+    if response.status != expected_status or response.content_type != "application/json":
         raise ContractError(
-            f"{method} {path} returned status={response.status} content-type={response.content_type}"
+            f"{method} {path} returned status={response.status} content-type={response.content_type}; "
+            f"expected {expected_status} application/json"
         )
     try:
         value = json.loads(response.body)
@@ -71,14 +91,26 @@ def json_response(
     return value
 
 
+def auth_headers(path: Path | None) -> dict[str, str]:
+    if path is None:
+        return {}
+    try:
+        key = path.read_bytes().removesuffix(b"\n").removesuffix(b"\r")
+    except OSError as error:
+        raise ContractError("failed to read --api-key-file") from error
+    if not key or any(byte < 0x21 or byte > 0x7E for byte in key):
+        raise ContractError("--api-key-file must contain one non-empty ASCII token")
+    return {"Authorization": f"Bearer {key.decode('ascii')}"}
+
+
 def wait_for_health(base_url: str, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            if json_response(base_url, "GET", "/health") == {"status": "ok"}:
+            if json_response(base_url, "GET", "/health", timeout=min(1, remaining)) == {"status": "ok"}:
                 return
-        except (ContractError, urllib.error.URLError) as error:
+        except (ContractError, OSError) as error:
             last_error = error
         time.sleep(0.25)
     raise ContractError(
@@ -91,11 +123,34 @@ def require_usage(usage: Any, prompt_key: str, completion_key: str) -> tuple[int
         raise ContractError("response usage is not an object")
     prompt = usage.get(prompt_key)
     completion = usage.get(completion_key)
-    if not isinstance(prompt, int) or prompt <= 0:
+    if type(prompt) is not int or prompt <= 0:
         raise ContractError(f"invalid {prompt_key}: {prompt!r}")
-    if not isinstance(completion, int) or completion < 0:
+    if type(completion) is not int or completion < 0:
         raise ContractError(f"invalid {completion_key}: {completion!r}")
     return prompt, completion
+
+
+def require_greedy_usage_parity(streamed: dict[str, Any], reference: dict[str, Any]) -> None:
+    """Compare accounting without requiring equal cache hits across two requests."""
+    normalized = []
+    for usage in (streamed, reference):
+        prompt, completion = require_usage(usage, "prompt_tokens", "completion_tokens")
+        if usage.get("total_tokens") != prompt + completion:
+            raise ContractError("greedy comparison usage has an invalid total_tokens")
+        details = usage.get("prompt_tokens_details")
+        if not isinstance(details, dict):
+            raise ContractError("greedy comparison usage omitted prompt_tokens_details")
+        cached = details.get("cached_tokens")
+        if type(cached) is not int or not 0 <= cached <= prompt:
+            raise ContractError("greedy comparison usage has invalid cached_tokens")
+        normalized.append({
+            **usage,
+            "prompt_tokens_details": {
+                key: value for key, value in details.items() if key != "cached_tokens"
+            },
+        })
+    if normalized[0] != normalized[1]:
+        raise ContractError("streamed token accounting differs from non-streaming output")
 
 
 def openai_nonstream(
@@ -105,6 +160,7 @@ def openai_nonstream(
     *,
     max_tokens: int,
     stop: list[str] | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
@@ -112,9 +168,11 @@ def openai_nonstream(
         "max_completion_tokens": max_tokens,
         "temperature": 0,
     }
+    if model == qwen4.MODEL_ID:
+        payload["reasoning_effort"] = qwen4.openai_effort("off")
     if stop is not None:
         payload["stop"] = stop
-    response = json_response(base_url, "POST", "/v1/chat/completions", payload)
+    response = json_response(base_url, "POST", "/v1/chat/completions", payload, headers=headers)
     choices = response.get("choices")
     if not isinstance(choices, list) or len(choices) != 1:
         raise ContractError("OpenAI response must contain exactly one choice")
@@ -276,6 +334,7 @@ def responses_nonstream(
     *,
     store: bool,
     previous_response_id: str | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
@@ -284,9 +343,11 @@ def responses_nonstream(
         "temperature": 0,
         "store": store,
     }
+    if model == qwen4.MODEL_ID:
+        payload["reasoning"] = {"effort": qwen4.openai_effort("off")}
     if previous_response_id is not None:
         payload["previous_response_id"] = previous_response_id
-    response = json_response(base_url, "POST", "/v1/responses", payload)
+    response = json_response(base_url, "POST", "/v1/responses", payload, headers=headers)
     if response.get("object") != "response" or response.get("status") not in {
         "completed",
         "incomplete",
@@ -366,8 +427,27 @@ def parse_responses_stream(response: Response) -> tuple[str, str, dict[str, Any]
     return terminal_content, terminal_reasoning, terminal
 
 
-def exercise(base_url: str, model: str) -> dict[str, Any]:
-    models = json_response(base_url, "GET", "/v1/models")
+def responses_input_count(
+    base_url: str, model: str, text: str, headers: Mapping[str, str] | None,
+    effort: str | None = None,
+) -> int:
+    payload: dict[str, Any] = {"model": model, "input": text}
+    if effort is not None:
+        payload["reasoning"] = {"effort": qwen4.openai_effort(effort)}
+    result = json_response(
+        base_url, "POST", "/v1/responses/input_tokens", payload, headers=headers
+    )
+    count = result.get("input_tokens")
+    if result.get("object") != "response.input_tokens" or type(count) is not int or count <= 0:
+        raise ContractError("Responses input_tokens returned the wrong shape")
+    return count
+
+
+def exercise(
+    base_url: str, model: str, headers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    is_qwen4 = model == qwen4.MODEL_ID
+    models = json_response(base_url, "GET", "/v1/models", headers=headers)
     entries = models.get("data")
     if (
         models.get("object") != "list"
@@ -379,7 +459,7 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
         raise ContractError(
             "model-list response does not identify the configured NInfer model"
         )
-    single_model = json_response(base_url, "GET", f"/v1/models/{model}")
+    single_model = json_response(base_url, "GET", f"/v1/models/{model}", headers=headers)
     if single_model.get("id") != model:
         raise ContractError("single-model response has the wrong id")
 
@@ -388,8 +468,10 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
         "max_tokens": 4,
         "messages": [{"role": "user", "content": "Reply briefly."}],
     }
+    if is_qwen4:
+        anthropic_prompt["thinking"] = {"type": "disabled"}
     counted = json_response(
-        base_url, "POST", "/v1/messages/count_tokens", anthropic_prompt
+        base_url, "POST", "/v1/messages/count_tokens", anthropic_prompt, headers=headers
     )
     input_tokens = counted.get("input_tokens")
     if not isinstance(input_tokens, int) or input_tokens <= 0:
@@ -397,7 +479,7 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
 
     messages = [{"role": "user", "content": "Reply with a single short word."}]
     stops = ["__NINFER_SMOKE_UNLIKELY_STOP__"]
-    nonstream = openai_nonstream(base_url, model, messages, max_tokens=4, stop=stops)
+    nonstream = openai_nonstream(base_url, model, messages, max_tokens=4, stop=stops, headers=headers)
     message = nonstream["choices"][0]["message"]
     if nonstream["usage"]["completion_tokens"] <= 0:
         raise ContractError("OpenAI request completed without producing a token")
@@ -412,7 +494,9 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    streamed = request(base_url, "POST", "/v1/chat/completions", stream_payload)
+    if is_qwen4:
+        stream_payload["reasoning_effort"] = qwen4.openai_effort("off")
+    streamed = request(base_url, "POST", "/v1/chat/completions", stream_payload, headers=headers)
     content, reasoning, stream_finish, stream_usage = parse_openai_stream(streamed)
     if not content and not reasoning:
         raise ContractError("OpenAI stream completed without publishing output bytes")
@@ -424,23 +508,25 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
         raise ContractError("OpenAI stream violated its output token budget")
     if stream_usage["prompt_tokens"] != nonstream["usage"]["prompt_tokens"]:
         raise ContractError("OpenAI input token count changed for the same messages")
+    if is_qwen4:
+        if (content, reasoning) != (message.get("content") or "", message.get("reasoning_content") or ""):
+            raise ContractError("streamed output differs from the non-streaming greedy response")
+        if stream_finish != nonstream["choices"][0]["finish_reason"]:
+            raise ContractError("streamed finish reason differs from non-streaming output")
+        require_greedy_usage_parity(stream_usage, nonstream["usage"])
 
     responses_input = "Reply with a single short word."
-    response_count = json_response(
-        base_url,
-        "POST",
-        "/v1/responses/input_tokens",
-        {"model": model, "input": responses_input},
-    )
-    if response_count.get("object") != "response.input_tokens" or not isinstance(
-        response_count.get("input_tokens"), int
-    ):
-        raise ContractError("Responses input_tokens returned the wrong shape")
-    response_sync = responses_nonstream(base_url, model, responses_input, store=False)
+    effort_counts = {
+        effort: responses_input_count(base_url, model, responses_input, headers, effort)
+        for effort in qwen4.EFFORTS
+    } if is_qwen4 else {}
+    response_count = (effort_counts["off"] if is_qwen4 else
+                      responses_input_count(base_url, model, responses_input, headers))
+    response_sync = responses_nonstream(base_url, model, responses_input, store=False, headers=headers)
     response_prompt_tokens, response_output_tokens = require_responses_usage(
         response_sync.get("usage")
     )
-    if response_prompt_tokens != response_count["input_tokens"]:
+    if response_prompt_tokens != response_count:
         raise ContractError("Responses input_tokens differs from generation usage")
     response_stream_payload = {
         "model": model,
@@ -450,8 +536,10 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
         "store": False,
         "stream": True,
     }
+    if is_qwen4:
+        response_stream_payload["reasoning"] = {"effort": qwen4.openai_effort("off")}
     response_stream = request(
-        base_url, "POST", "/v1/responses", response_stream_payload
+        base_url, "POST", "/v1/responses", response_stream_payload, headers=headers
     )
     _, _, response_stream_terminal = parse_responses_stream(response_stream)
     streamed_input_tokens, streamed_output_tokens = require_responses_usage(
@@ -459,20 +547,20 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
     )
     if streamed_output_tokens > response_stream_payload["max_output_tokens"]:
         raise ContractError("Responses stream violated its output token budget")
-    if streamed_input_tokens != response_count["input_tokens"]:
+    if streamed_input_tokens != response_count:
         raise ContractError("Responses stream input count differs from input_tokens")
 
     stored_response = responses_nonstream(
-        base_url, model, "Remember the code word ORCHID. Reply briefly.", store=True
+        base_url, model, "Remember the code word ORCHID. Reply briefly.", store=True, headers=headers
     )
     stored_id = stored_response.get("id")
     if not isinstance(stored_id, str) or not stored_id.startswith("resp_"):
         raise ContractError("stored Response has an invalid id")
-    retrieved = json_response(base_url, "GET", f"/v1/responses/{stored_id}")
+    retrieved = json_response(base_url, "GET", f"/v1/responses/{stored_id}", headers=headers)
     if retrieved != stored_response:
         raise ContractError("retrieved Response differs from the created Response")
     input_items = json_response(
-        base_url, "GET", f"/v1/responses/{stored_id}/input_items?order=asc"
+        base_url, "GET", f"/v1/responses/{stored_id}/input_items?order=asc", headers=headers
     )
     if input_items.get("object") != "list" or len(input_items.get("data", [])) != 1:
         raise ContractError("Responses input_items list has the wrong shape")
@@ -483,13 +571,11 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
         continuation_input,
         store=True,
         previous_response_id=stored_id,
+        headers=headers,
     )
-    standalone_continuation_count = json_response(
-        base_url,
-        "POST",
-        "/v1/responses/input_tokens",
-        {"model": model, "input": continuation_input},
-    )["input_tokens"]
+    standalone_continuation_count = responses_input_count(
+        base_url, model, continuation_input, headers, "off" if is_qwen4 else None
+    )
     continuation_prompt_tokens, _ = require_responses_usage(continuation.get("usage"))
     if continuation.get("previous_response_id") != stored_id or (
         continuation_prompt_tokens <= standalone_continuation_count
@@ -497,7 +583,7 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
         raise ContractError("previous_response_id did not reconstruct stored context")
     continuation_id = continuation.get("id")
     for response_id in (continuation_id, stored_id):
-        deleted = json_response(base_url, "DELETE", f"/v1/responses/{response_id}")
+        deleted = json_response(base_url, "DELETE", f"/v1/responses/{response_id}", headers=headers)
         if deleted != {
             "id": response_id,
             "object": "response.deleted",
@@ -514,7 +600,7 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
             ],
         }
     ]
-    image_response = openai_nonstream(base_url, model, image_messages, max_tokens=2)
+    image_response = openai_nonstream(base_url, model, image_messages, max_tokens=2, headers=headers)
     image_prompt_tokens, _ = require_usage(
         image_response.get("usage"), "prompt_tokens", "completion_tokens"
     )
@@ -523,7 +609,7 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
             "image request did not expand the prompt through the Vision frontend"
         )
 
-    anthropic = json_response(base_url, "POST", "/v1/messages", anthropic_prompt)
+    anthropic = json_response(base_url, "POST", "/v1/messages", anthropic_prompt, headers=headers)
     if anthropic.get("type") != "message" or anthropic.get("role") != "assistant":
         raise ContractError("Anthropic response has the wrong envelope")
     if anthropic.get("stop_reason") not in {"end_turn", "max_tokens", "tool_use"}:
@@ -549,19 +635,22 @@ def exercise(base_url: str, model: str) -> dict[str, Any]:
         "responses_output_tokens": response_output_tokens,
         "image_prompt_tokens": image_prompt_tokens,
         "anthropic_stop_reason": anthropic["stop_reason"],
+        **({"reasoning_input_tokens": effort_counts} if is_qwen4 else {}),
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:18080")
-    parser.add_argument("--model", required=True)
+    parser.add_argument("--model", default=qwen4.MODEL_ID)
     parser.add_argument("--health-timeout", type=float, default=300.0)
+    parser.add_argument("--api-key-file", type=Path)
     args = parser.parse_args()
 
     base_url = args.base_url.rstrip("/")
+    headers = auth_headers(args.api_key_file)
     wait_for_health(base_url, args.health_timeout)
-    print(json.dumps(exercise(base_url, args.model), ensure_ascii=False, indent=2))
+    print(json.dumps(exercise(base_url, args.model, headers), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
