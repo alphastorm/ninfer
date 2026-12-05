@@ -39,6 +39,13 @@ struct Plan {
 private:
     friend Plan describe_plan(std::span<const ExpertBankCacheSpec>, std::span<const LayerSpec>);
     std::vector<std::size_t> layer_indices_;
+
+    friend auto price_projection(const Plan& p) {
+        const auto& [layers, cache, bridge, team, caller, fixed, extra, windows, count, bytes,
+                     target, indices] = p;
+        return std::tie(layers, cache, bridge, team, caller, fixed, extra, windows, count, bytes,
+                        target, indices);
+    }
 };
 
 [[nodiscard]] Plan describe_plan(std::span<const ExpertBankCacheSpec> banks,

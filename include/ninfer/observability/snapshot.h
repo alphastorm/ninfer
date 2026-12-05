@@ -159,6 +159,8 @@ struct LoadSummary {
     std::size_t host_object_count        = 0;
     std::optional<PleLoadSummary> ple;
     ContextCostSummary context_cost;
+    // Present only for an explicit speculative price import/export, in physical rank order.
+    std::vector<std::string> price_rank_profiles;
 };
 
 struct RankDescriptor {

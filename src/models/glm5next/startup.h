@@ -48,6 +48,7 @@ public:
     [[nodiscard]] GraphMemorySummary graph_memory() const noexcept { return graph_memory_; }
 
     [[nodiscard]] RankResourceDescription describe() const;
+    [[nodiscard]] const ExecutionPlan& price_plan() const { return instance_->program->plan(); }
     [[nodiscard]] ExecutionCodec codec(const distributed::ExecutionTopology&) const;
     [[nodiscard]] std::unique_ptr<Instance> finish() &&;
 

@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -103,6 +104,8 @@ class Plan {
 public:
     virtual ~Plan()                                                               = default;
     [[nodiscard]] virtual const ScheduleDescription& description() const noexcept = 0;
+    [[nodiscard]] virtual std::string price_fingerprint() const = 0;
+    friend auto price_projection(const Plan& plan) { return plan.price_fingerprint(); }
     [[nodiscard]] virtual std::shared_ptr<const Plan> resolve(std::size_t available,
                                                               std::int32_t max_tokens,
                                                               std::span<const TokenGeometry>,

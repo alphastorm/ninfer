@@ -7,6 +7,7 @@
 #include <numeric>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
 namespace ninfer {
 
@@ -41,6 +42,11 @@ struct StateFieldLayout {
     std::array<std::int64_t, 4> byte_strides{};
 
     StateFieldLayout() = default;
+
+    friend auto price_projection(const StateFieldLayout& layout) {
+        const auto& [tensor, layers, stride, strides] = layout;
+        return std::tie(tensor, layers, stride, strides);
+    }
 
     StateFieldLayout(TensorRegion tensor, std::uint32_t layers, std::size_t layer_stride)
         : tensor(tensor), layers(layers), layer_stride(layer_stride) {

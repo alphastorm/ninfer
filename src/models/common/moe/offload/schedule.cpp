@@ -1,4 +1,5 @@
 #include "models/common/moe/offload/plan.h"
+#include "core/price_profile.h"
 #include "models/common/moe/offload/graph.h"
 
 #include <algorithm>
@@ -153,6 +154,10 @@ public:
           description_(describe(*plan_)) {}
 
     const ScheduleDescription& description() const noexcept override { return description_; }
+    std::string price_fingerprint() const override {
+        const auto& [plan, banks, description] = *this;
+        return price_profile::digest(*plan, banks, description);
+    }
 
     std::shared_ptr<const moe::Plan> resolve(std::size_t available, std::int32_t max_tokens,
                                              std::span<const TokenGeometry> geometries,

@@ -1,6 +1,6 @@
 #include "models/common/speculative/cost_model.h"
 
-#include "models/common/frontend/digest.h"
+#include "models/common/speculative/price_profile.h"
 #include "models/common/speculative/cost_query.h"
 #include "ninfer/types.h"
 
@@ -28,40 +28,15 @@ using Json = nlohmann::json;
 Json table_key(const CostModelConfig& c, const EngineOptions& o, const EngineDescription& execution,
                const LoadSummary& load, std::span<const std::byte> artifact,
                std::span<const std::uint32_t> widths) {
-    std::string id;
-    constexpr std::string_view digits = "0123456789abcdef";
-    for (const auto b : artifact) {
-        const auto n = std::to_integer<unsigned>(b);
-        id += digits[n >> 4];
-        id += digits[n & 15];
-    }
-    if (execution.ranks.empty() || load.prefill_signature.empty())
+    if (execution.ranks.empty() || load.prefill_signature.empty() ||
+        load.price_rank_profiles.size() != execution.ranks.size() ||
+        std::ranges::any_of(load.price_rank_profiles, [](const auto& p) { return p.empty(); }))
         throw std::invalid_argument("cost table requires an identified executor and load plan");
-    const auto coordinate = [](ParallelCoordinate c) { return Json::array({c.rank, c.size}); };
-    Json ranks = Json::array(), placements = Json::array();
     for (const auto& r : execution.ranks) {
         if (r.hardware.empty())
             throw std::invalid_argument("cost table requires an identified GPU for every rank");
-        // Ordinals are process-local; the hardware class and rank's role are not.
-        ranks.push_back({r.rank, r.node, r.hardware, r.shared_physical_memory, coordinate(r.tp),
-                         coordinate(r.ep), coordinate(r.dp), coordinate(r.pp), coordinate(r.adp)});
     }
-    for (const auto& p : execution.placements) placements.push_back({p.id, p.attention_ranks});
-    // Keep pins bounded even for many ranks or a per-layer expert-priority override.
-    const auto digest = [](const Json& j) { return frontend::sha256_hex(frontend::sha256(j.dump())); };
-    return {{"artifact", id}, {"backend", c.backend}, {"draft_tokens", c.max_drafts},
-            {"owners", c.owner_count}, {"experts", c.num_experts},
-            {"experts_per_token", c.experts_per_token}, {"hybrid_max_tokens", c.hybrid_max_tokens},
-            {"proposal_head", o.speculative.proposal_head}, {"graph", o.use_cuda_graph},
-            {"topology", digest(Json::array({std::move(ranks), std::move(placements)}))},
-            {"load_plan", load.prefill_signature}, {"cuda_sync_mode", load.cuda_sync_mode},
-            {"expert_priority", o.moe.expert_priority ? Json(digest(*o.moe.expert_priority)) : Json(nullptr)},
-            {"ple", load.ple ? Json(load.ple->placement) : Json(nullptr)},
-            {"prefill_chunk", execution.prefill_chunk}, {"gpu_timing", o.observability.gpu_timing},
-            {"max_context", o.max_context}, {"max_concurrency", o.max_concurrency},
-            {"target_widths", std::vector<std::uint32_t>(widths.begin(), widths.end())},
-            {"kv_cache", execution.kv_cache}, {"swa_kv_cache", execution.swa_kv_cache},
-            {"linear_state_dtype", execution.linear_state_dtype}};
+    return price_profile::digest(artifact, c, o, execution, load, widths);
 }
 
 // Publish a complete document without replacing an operator's existing pin or another export.
@@ -313,7 +288,7 @@ void SpeculativeCostModel::pin_startup_table(const EngineOptions& options,
                                             const LoadSummary& load,
                                             std::span<const std::byte> artifact,
                                             std::span<const std::uint32_t> widths) {
-    constexpr std::string_view format = "ninfer.speculative-cost.v2";
+    constexpr std::string_view format = "ninfer.speculative-cost.v3";
     const auto key = table_key(config_, options, execution, load, artifact, widths);
     if (!options.save_speculative_cost_table.empty()) {
         if (!calibration_.fitted)

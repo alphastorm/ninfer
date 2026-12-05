@@ -188,6 +188,9 @@ std::uint32_t Group::size() const noexcept { return impl_->description.members.s
 
 Device Group::device() const noexcept { return impl_->device; }
 
+const GroupRequirements& Group::requirements() const noexcept { return impl_->requirements; }
+const GroupRouting& Group::routing() const noexcept { return impl_->routing; }
+
 CommunicationStatistics Group::statistics() const {
     CommunicationStatistics out{id(), size(), {}};
     for (const auto& route : impl_->backends) out.backends.push_back(route.statistics);

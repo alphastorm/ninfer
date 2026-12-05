@@ -196,9 +196,10 @@ void bind_durable_rank(SessionPlan& control, RankProgram& program) {
 }
 
 SessionPlan RankProgram::session_plan() const {
-    auto plan = plan_session(impl_->resources.plan);
-    return plan;
+    return plan_session(plan());
 }
+
+const ExecutionPlan& RankProgram::plan() const { return impl_->resources.plan; }
 
 void RankProgram::validate_work(const Work& work, runtime::FrameKind kind) const {
     impl_->validate_work(work, kind);

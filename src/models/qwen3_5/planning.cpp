@@ -1,4 +1,5 @@
 #include "models/qwen3_5/planning.h"
+#include "models/common/speculative/price_profile.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/common/context/storage.h"
@@ -67,6 +68,10 @@ SequencePlan::SequencePlan(SequencePlan&&) noexcept = default;
 SequencePlan& SequencePlan::operator=(SequencePlan&&) noexcept = default;
 
 SequencePlan::~SequencePlan() = default;
+
+std::string price_projection(const SequencePlan& plan) {
+    return price_profile::digest(*plan.impl_);
+}
 
 std::uint32_t SequencePlan::capacity() const noexcept {
     return impl_ != nullptr ? impl_->capacity : 0;

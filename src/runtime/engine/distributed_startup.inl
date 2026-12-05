@@ -92,6 +92,10 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
     auto codec = setup.codec();
     group->reserve_control_capacity(protocol::control_transport_limits(
         codec.control_budget(), setup.capacity(), setup.topology().ranks.size(), true));
+    LoadSummary load;
+    if (needs_price_profile(options))
+        load.price_rank_profiles = rank_price_profiles(*group, prepared,
+            std::chrono::milliseconds(options.deployment->connect_timeout_ms));
     activate_execution_group(*group, prepared,
                              std::chrono::milliseconds(options.deployment->connect_timeout_ms));
     auto executor =
@@ -107,7 +111,6 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
         capacity.available_after_weights_bytes = prepared.reports.at(rank).free_after_weights_bytes;
         capacity.available_after_startup_bytes = budget.available_after_startup_bytes;
     }
-    LoadSummary load;
     load.architecture        = models::architecture_name(setup.architecture());
     load.model_name          = setup.definition()->info().name;
     load.prefill_signature   = setup.prefill_signature(options.prefill_chunk);

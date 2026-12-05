@@ -252,6 +252,21 @@ prepare_execution_group(dist::ExecutionGroup& group, std::span<const wire::Bytes
     }
 }
 
+std::vector<std::string> rank_price_profiles(dist::ExecutionGroup& group,
+                                            const GroupPreparation& prepared,
+                                            std::chrono::milliseconds timeout) {
+    enter(group, prepared, prepared.attempt, PreparationAction::DescribePriceProfile);
+    std::vector<std::string> profiles;
+    for (const auto& bytes : receive(group, wire::Kind::Allocated, timeout)) {
+        wire::Decoder in(bytes);
+        if (in.u64() != group.topology().plan || in.u32() != prepared.attempt)
+            throw std::runtime_error("rank price profile belongs to another preparation attempt");
+        profiles.push_back(in.string());
+        in.finish();
+    }
+    return profiles;
+}
+
 void activate_execution_group(dist::ExecutionGroup& group, const GroupPreparation& prepared,
                               std::chrono::milliseconds timeout) {
     try {
