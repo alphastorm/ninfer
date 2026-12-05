@@ -67,16 +67,26 @@ foreach(backend IN ITEMS none mtp dflash2)
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
 endforeach()
 
-add_executable(ninfer_qwen4_packed_prefill_test "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.cpp")
+add_executable(ninfer_qwen4_packed_prefill_test "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/test_durable_admission.cpp")
 ninfer_test_includes(ninfer_qwen4_packed_prefill_test)
-target_link_libraries(ninfer_qwen4_packed_prefill_test PRIVATE ninfer_model_execution)
 if(NINFER_ENABLE_DISTRIBUTED)
   target_compile_definitions(ninfer_qwen4_packed_prefill_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
+  target_link_libraries(ninfer_qwen4_packed_prefill_test PRIVATE ninfer_model_execution ninfer_sha256 ninfer::json)
+else()
+  include("${CMAKE_CURRENT_LIST_DIR}/durable_host.cmake")
 endif()
 add_test(NAME ninfer_qwen4_packed_prefill_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
     $<TARGET_FILE:ninfer_qwen4_packed_prefill_test>)
 set_tests_properties(ninfer_qwen4_packed_prefill_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
+foreach(case IN ITEMS shared_tail_permit export_compaction import_compaction import_cancel address_pin codec_cancel)
+  set(test ninfer_qwen4_durable_${case}_test)
+  add_test(NAME ${test} COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
+    $<TARGET_FILE:ninfer_qwen4_packed_prefill_test> ${case})
+  set_tests_properties(${test} PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
+  ninfer_bounded_host_test(${test} ninfer_qwen4_packed_prefill_test)
+endforeach()
 
 ninfer_add_test(ninfer_qwen4_reclaim_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reclaim_real.cpp"

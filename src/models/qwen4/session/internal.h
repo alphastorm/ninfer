@@ -304,6 +304,8 @@ public:
     void finish_result(ComputeResult);
     void finish_score(ScoreResult);
     [[nodiscard]] ResourceReservation reserve_units(std::span<const ExecutionUnit>);
+    [[nodiscard]] std::uint32_t additional_write_pages(const Sequence&, std::uint32_t pool,
+                                                       std::uint32_t peak) const;
     [[nodiscard]] bool submit_score();
 
     [[nodiscard]] ContextActions actions(const context::ContextTransaction&) const;

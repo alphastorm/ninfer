@@ -1,7 +1,6 @@
 #pragma once
 
 #include "models/common/context/durable_codec.h"
-#include <atomic>
 #include <mutex>
 
 namespace ninfer::models::qwen4 {
@@ -30,9 +29,10 @@ public:
             throw std::logic_error("checkpoint I/O is single pass");
         return lock;
     }
-    void cancel() noexcept { cancelled_.store(true, std::memory_order_release); }
+    void cancel() noexcept { stop_.request_stop(); }
     void retire() noexcept { cancel(); std::lock_guard join(mutex_); }
-    bool cancelled() const noexcept { return cancelled_.load(std::memory_order_acquire); }
+    std::stop_token stop_token() const noexcept { return stop_.get_token(); }
+    bool cancelled() const noexcept { return stop_.stop_requested(); }
     void check() const {
         if (cancelled())
             throw context::durable::Error(runtime::DurableReason::Cancelled, "checkpoint cancelled");
@@ -49,7 +49,7 @@ public:
     }
 private:
     std::unique_ptr<DurableTransfer> transfer_;
-    std::atomic_bool cancelled_{};
+    std::stop_source stop_;
     std::mutex mutex_;
     bool started_ = false;
 };

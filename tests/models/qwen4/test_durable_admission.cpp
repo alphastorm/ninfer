@@ -1,0 +1,301 @@
+#include "test_durable_files.h"
+#include "models/common/qwen/frontend/test_access.h"
+#include "models/qwen4/session/session.h"
+#include "models/qwen4/session/durable_layout.h"
+#include "models/qwen4/session/durable_transfer.h"
+
+#include <future>
+#include <latch>
+#include <numeric>
+
+namespace {
+using namespace ninfer;
+using namespace ninfer::test::durable;
+namespace q4 = models::qwen4;
+namespace ctx = models::context;
+namespace codec = ctx::durable;
+using Kind = q4::ExecutionUnitKind;
+using Memory = ctx::ContextMemory;
+constexpr unsigned state_bytes = 256, page_bytes = 1024, arena = 10 * page_bytes;
+constexpr DurableLimits limits{.staging_bytes = 23};
+
+struct Rank : q4::DurableRank {
+    std::array<std::array<std::byte, arena>, 2> memory{};
+    struct Barrier {
+        std::latch accepted{1}, resume{1};
+        bool entered = false; // only the transfer thread enters
+        void enter() {
+            if (std::exchange(entered, true)) return;
+            accepted.count_down();
+            resume.wait();
+        }
+    };
+    Barrier* barrier = nullptr;
+    Rank() {
+        for (auto& bank : memory)
+            for (std::size_t i = 0; i < bank.size(); ++i)
+                bank[i] = std::byte((i * 11 + i / state_bytes) % 251);
+    }
+    struct Transfer : q4::DurableTransfer {
+        explicit Transfer(Rank& rank) : rank(rank) {}
+        Rank& rank;
+        std::array<std::byte, 23> staging;
+        std::span<std::byte> window() noexcept override { return staging; }
+        std::span<std::byte> record(ctx::ContextRecordBinding b) {
+            if (rank.barrier) rank.barrier->enter();
+            return std::span(rank.memory.at(static_cast<unsigned>(b.domain.memory))).subspan(b.offset,b.bytes);
+        }
+        std::span<std::byte> host_destination(ctx::ContextRecordBinding b) override {
+            require(b.domain.memory == Memory::Host, "import destination is not Host");
+            return record(b);
+        }
+        void read(ctx::ContextRecordBinding b, std::uint64_t pos, std::span<std::byte> dst) override {
+            std::ranges::copy(record(b).subspan(pos,dst.size()), dst.begin());
+        }
+    };
+    std::unique_ptr<q4::DurableTransfer> borrow(std::size_t) override { return std::make_unique<Transfer>(*this); }
+};
+
+q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& rank) {
+    auto layout = std::make_shared<DurableNativeLayout>();
+    layout->continuation_codec = "qwen4-checkpoint-set/1";
+    layout->state_bytes = state_bytes;
+    layout->state_alignment = 16;
+    layout->state_fields = {{"sample_hidden", "bf16", {4,1,1,1}, 1, 0, 16, 8, 16}};
+    layout->pools = {{.pool_id=0,.name="main",.storage_type="bf16",.layers=1,.tokens_per_page=64,
+        .kv_heads=1,.head_dim=1,.page_bytes=page_bytes,.host_serialization_stride=page_bytes,.alignment=16,
+        .planes={{"key",0,"bf16",1,1,1,0,2,128,16}, {"value",0,"bf16",1,1,1,128,2,128,16},
+                 {"index_key",0,"bf16",1,1,4,256,2,32,16}}}};
+    codec::finalize_layout(*layout);
+    q4::SessionPlan result{spec.shape, spec.batches};
+    result.context = {.ranks={{0,arena,arena}}, .state={32,{{0,{{0,state_bytes,16}}}}},
+                      .pools={{0,64,32,6,2,{{0,{page_bytes,16}}}}}, .metadata_budget_bytes=8<<20};
+    result.checkpoint_layout=std::move(layout);
+    result.checkpoint_rank=rank;
+    return result;
+}
+
+template<class Event> Event next(q4::Session& session) {
+    for (int i=0; i<32; ++i)
+        if (auto event=session.poll())
+            if (auto* result=std::get_if<Event>(&event->result)) return std::move(*result);
+    throw std::runtime_error("Session event missing");
+}
+struct Fixture {
+    std::shared_ptr<Rank> rank = std::make_shared<Rank>();
+    q4::SessionPlan options;
+    q4::Session s;
+    fs::path root;
+    Fixture(const char* root, std::shared_ptr<const q4::ModelDefinition> model, const q4::WorkContract& spec,
+            runtime::Executor<q4::ExecutionTypes>& executor)
+        : options(plan(spec,rank)), s(q4::prepare_session(std::move(model),options),executor), root(root) {}
+    q4::RequestBasePlan prompt(unsigned count, TokenId token) {
+        models::qwen::PreparedPromptData p;
+        p.token_ids.assign(count,token);
+        p.token_types.resize(count);
+        p.positions.resize(3*count);
+        for (unsigned axis=0;axis<3;++axis) std::iota(p.positions.begin()+axis*count,p.positions.begin()+(axis+1)*count,0);
+        return s.plan_request(models::qwen::FrontendTestAccess::from_data(std::move(p)),
+                              {.requested_output_tokens=1,.allow_prefix_reuse=true});
+    }
+    q4::SequenceHandle bind(unsigned n, TokenId token, unsigned lane, std::optional<q4::CheckpointHandle> from={}) {
+        auto base=prompt(n,token);
+        auto source=s.inspect_source(base,from);
+        require(source && s.start_binding(base,{lane},*source,nullptr,Kind::Prefill,n),"could not bind");
+        return *next<q4::ContextProgress>(s).sequence;
+    }
+    void grant(q4::SequenceHandle seq,unsigned n) {
+        q4::ExecutionUnit unit{seq,Kind::Prefill,n};
+        require(bool(s.reserve_units({&unit,1})),"prefill grant refused");
+    }
+    q4::CheckpointHandle finish(q4::SequenceHandle seq) {
+        require(s.start_prefill(seq).has_value(),"prefill did not submit");
+        auto progress=next<q4::PrefillProgress>(s);
+        const runtime::CommitDecision decision{1,true};
+        (void)s.commit(std::move(progress.pending.value()),{&decision,1});
+        (void)next<runtime::ExecutionComplete>(s);
+        const auto point=s.finish(seq).checkpoint.value();
+        while(s.has_context_operation()) (void)s.poll();
+        return point;
+    }
+    q4::CheckpointHandle seed(TokenId token) {
+        auto seq=bind(3,token,0);
+        grant(seq,3);
+        return finish(seq);
+    }
+    q4::CheckpointExport lease(q4::CheckpointHandle point, Memory route=Memory::Device) {
+        return s.prepare_checkpoint_export({&point,1},limits,route);
+    }
+    DurableCheckpointSet save(q4::CheckpointHandle point) {
+        Writer out(root);
+        lease(point).write(out);
+        return codec::read_index(Reader(root),limits);
+    }
+    void during_io(auto io, auto worker) {
+        Rank::Barrier barrier;
+        rank->barrier = &barrier;
+        auto done = std::async(std::launch::async, io);
+        barrier.accepted.wait();
+        try { worker(); }
+        catch (...) { barrier.resume.count_down(); done.wait(); rank->barrier = nullptr; throw; }
+        barrier.resume.count_down();
+        done.get();
+        rank->barrier = nullptr;
+    }
+};
+
+void shared_tail_permit(Fixture& f, Memory route) {
+    auto point=f.seed(19);
+    if (route == Memory::Host) {
+        require(f.s.start_checkpoint_export_host_copy({&point,1}) == runtime::ContextStart::Started,
+                "could not stage Host route");
+        while (f.s.has_context_operation()) (void)f.s.poll();
+    }
+    Writer before;
+    f.lease(point,route).write(before);
+    auto independent=f.bind(3,32,0);
+    auto sibling=f.bind(4,19,1,point);
+    f.grant(independent,3);
+    f.grant(sibling,1); // piggyback permit on a non-aligned tail, zero additional pages
+    try {
+        auto lease=f.lease(point,route);
+        // A false grant used to throw from the write while this real lease was live.
+        (void)f.finish(sibling);
+        throw std::runtime_error("conflicting export was not refused");
+    } catch(const codec::Error& e) { require(e.reason==DurableReason::TransactionBusy,"wrong conflict refusal"); }
+    auto advanced=f.finish(sibling);
+    require(f.s.checkpoint_metadata(advanced).frontier==4,"issued sibling grant lost");
+    auto later = f.bind(5,19,1,advanced);
+    auto lease=f.lease(point,route);
+    Writer after;
+    f.during_io([&]{lease.write(after);}, [&]{
+        (void)f.finish(independent); // the unrelated grant survived the borrow
+        f.grant(later,1);            // a grant issued under the borrow pays for COW
+        auto end=f.finish(later);
+        require(f.s.checkpoint_metadata(end).frontier==5,"re-priced prefill did not advance");
+    });
+    require(after.inventory==before.inventory,"saved prefix changed during sibling prefill");
+}
+
+void compaction(Fixture& f,bool importing) {
+    // Eight single-page endpoints: two blocks of four State images and eight KV blocks.
+    std::array<q4::CheckpointHandle,8> points;
+    for(unsigned i=0;i<points.size();++i) points[i]=f.seed(31+i);
+    for(auto i:{1,2,3,5,6}) require(f.s.release_checkpoint(points[i]),"could not fragment arena");
+    auto set=f.save(points[0]);
+    auto big=f.prompt(384,70);
+    auto source=f.s.inspect_source(big,{});
+    auto start=[&] { return f.s.start_binding(big,{1},*source,nullptr,Kind::Prefill,384); };
+    require(f.s.assess_binding(big,{1},*source,nullptr,Kind::Prefill,384).assessment.requires_maintenance(),
+            "request does not need a block relocation");
+    auto held=[&] {
+        require(start().assessment.waiting(),"fragmented binding did not wait for checkpoint retirement");
+        auto independent=f.bind(2,23,0);
+        (void)f.s.abort(independent);
+        while(f.s.has_context_operation()) (void)f.s.poll();
+    };
+    if(importing) {
+        auto op=f.s.prepare_checkpoint_import(std::move(set),limits);
+        Reader reader(f.root);
+        (void)codec::read_index(reader,limits);
+        f.during_io([&]{op.fill(reader);},held);
+    } else {
+        auto op=f.lease(points[0]);
+        Writer out;
+        f.during_io([&]{op.write(out);},held);
+    }
+    require(bool(start()),"binding did not resume after retirement");
+    auto progress=next<q4::ContextProgress>(f.s);
+    if (!progress.complete) progress=next<q4::ContextProgress>(f.s);
+    require(progress.published && progress.sequence.has_value(),"relocated binding did not publish");
+}
+
+void address_pin(const ctx::ContextDirectorySpec& spec) {
+    ctx::ContextDirectory d(spec);
+    auto& states=d.states();
+    std::vector<ctx::StateId> all;
+    for(unsigned i=0;i<40;++i) all.push_back(states.reserve_destination().value());
+    for(unsigned i=0;i<all.size();i+=2) require(states.release(all[i]),"fragmentation failed");
+    ctx::ContextDemand big,small;
+    big.add_history(0,1,Memory::Device,{0},1);
+    small.add_state({.count=1,.logical_count=1});
+    require(d.assess(big).requires_maintenance(),"common placement does not require relocation");
+    {
+        auto pin=d.pin_addresses();
+        auto blocked=d.reserve(big);
+        require(!blocked && blocked.assessment.waiting(),"address pin admitted compaction");
+        auto ready=d.reserve(small);
+        require(ready && ready.reservation->ready(),"address pin stalled independent placement");
+    }
+    auto retry=d.reserve(big);
+    require(retry && !retry.reservation->ready(),"address release did not allow relocation");
+}
+
+class BarrierReader : public Reader {
+public:
+    using Reader::Reader;
+    mutable std::latch accepted{1}, resume{1};
+    mutable unsigned state_reads=0;
+    bool read_file(std::string_view path,std::uint64_t pos,std::span<std::byte> dst) const override {
+        if(path=="engine/state/0.bin" && !state_reads++) {
+            require(dst.size()<state_bytes,"fixture needs a multi-window State record");
+            accepted.count_down(); resume.wait();
+        }
+        return Reader::read_file(path,pos,dst);
+    }
+};
+
+template<class Fill, class Cancel> void cancel_read(BarrierReader& in, Fill fill, Cancel cancel) {
+    auto done=std::async(std::launch::async,[&] {
+        try { fill(); }
+        catch(const codec::Error& e) { return e.reason; }
+        return DurableReason::None;
+    });
+    in.accepted.wait();
+    cancel();
+    in.resume.count_down();
+    require(done.get()==DurableReason::Cancelled && in.state_reads==1,
+            "cancelled import issued another read in the accepted State record");
+}
+
+void import_cancel(Fixture& f,bool common) {
+    auto set=f.save(f.seed(42));
+    BarrierReader in(f.root);
+    (void)codec::read_index(in,limits);
+    if(common) {
+        ctx::ContextDirectory d(f.options.context);
+        ctx::PrefixStore prefixes(d.metadata_budget());
+        std::stop_source stop;
+        {
+            auto op=codec::prepare_import(d,prefixes,q4::prefix_domain(f.options.shape),std::move(set),
+                                          *f.options.checkpoint_layout,{{{0,8}}},limits);
+            auto io=f.rank->borrow(limits.staging_bytes);
+            cancel_read(in,[&]{op.fill(in,*io,io->window(),stop.get_token());},[&]{stop.request_stop();});
+        }
+        require(!d.states().occupied() && !d.pool(0).pages().occupied(),"cancelled fill retained records");
+    } else {
+        auto op=f.s.prepare_checkpoint_import(std::move(set),limits);
+        cancel_read(in,[&]{op.fill(in);},[&]{op.cancel();});
+        require(!f.s.commit_import(op),"cancelled fill published");
+    }
+}
+}
+
+void durable_admission(std::string_view name,const char* root,std::shared_ptr<const q4::ModelDefinition> model,
+                       const q4::WorkContract& spec,runtime::Executor<q4::ExecutionTypes>& executor) {
+    if(name=="shared_tail_permit") {
+        for (auto route : {Memory::Device, Memory::Host}) {
+            Fixture f(root,model,spec,executor);
+            shared_tail_permit(f,route);
+        }
+        return;
+    }
+    Fixture f(root,std::move(model),spec,executor);
+    if(name=="export_compaction" || name=="import_compaction") compaction(f,name=="import_compaction");
+    else if(name=="import_cancel" || name=="codec_cancel") import_cancel(f,name=="codec_cancel");
+    else if(name=="address_pin") {
+        auto geometry=f.options.context;
+        geometry.state.logical_capacity=64;
+        address_pin(geometry);
+    } else throw std::runtime_error("unknown checkpoint regression");
+}

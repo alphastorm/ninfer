@@ -113,7 +113,7 @@ DurableCheckpointSet read_index(const ContinuationCheckpointReader& reader,const
     return set;
 }
 void read_payloads(const DurableCheckpointSet& set,const Streams& streams,const ContinuationCheckpointReader& reader,
-                   std::span<std::byte> window,RecordTransfer* transfer,const Bindings* bindings) {
+                   std::span<std::byte> window,RecordTransfer* transfer,const Bindings* bindings,std::stop_token stop) {
     require(!window.empty(),"empty read window",DurableReason::StagingLimit);
     // The same payloads may be referenced by different identities, endpoint roles or metadata.
     // A second reader must attest the actual index from which this plan was prepared, too.
@@ -123,9 +123,16 @@ void read_payloads(const DurableCheckpointSet& set,const Streams& streams,const 
                                  crypto::sha256_hex(crypto::sha256(std::as_bytes(std::span(bytes)))),1});
     }
     for (const auto& desc:set.payloads) check_descriptor(reader,desc);
+    const auto check_stop = [&] {
+        if (stop.stop_requested()) throw Error(DurableReason::Cancelled,"checkpoint import cancelled");
+    };
+    const auto read_chunk = [&](const auto& path, std::uint64_t offset, std::span<std::byte> dst) {
+        check_stop();
+        read_exact(reader,path,offset,dst);
+    };
     for (std::size_t i=0;i<streams.files.size();++i) {
         const auto& desc=set.payloads[i];
-        if (!desc.bytes) read_exact(reader,desc.path,0,{});
+        if (!desc.bytes) read_chunk(desc.path,0,{});
         std::size_t j=0;
         for (const auto& r:streams.files[i]) {
             std::span<std::byte> dest;
@@ -135,7 +142,7 @@ void read_payloads(const DurableCheckpointSet& set,const Streams& streams,const 
             }
             blocks(streams.patterns[r.pattern],r.bytes,window.size(),[&](auto pos,auto n,auto runs){
                 auto dst=transfer ? dest.subspan(pos,n) : window.first(n);
-                read_exact(reader,desc.path,r.offset+pos,dst);
+                read_chunk(desc.path,r.offset+pos,dst);
                 segments(runs,pos,n,[&](auto off,auto size,bool live) {
                     if (live) return;
                     const auto gap = dst.subspan(off,size);
@@ -144,6 +151,7 @@ void read_payloads(const DurableCheckpointSet& set,const Streams& streams,const 
             });
         }
     }
+    check_stop();
     if (!reader.verify_complete()) throw Error(reader.failure_reason(),"native delivery incomplete");
 }
 void validate_payloads(const DurableCheckpointSet& set,const ContinuationCheckpointReader& reader,

@@ -38,6 +38,19 @@ bool producer_busy(const detail::SessionImpl& s) {
            s.directory.maintenance_active();
 }
 
+// Pin tentatively on the worker. If a shared tail now needs an unreserved COW page,
+// roll back the export, not the acknowledged primary/piggyback or recovery grant.
+bool conflicts_with_grant(const detail::SessionImpl& s) {
+    for (const auto& row : s.sequences) {
+        if (!row) continue;
+        const auto peak = std::max(row->permit ? row->permitted_frontier : 0U, row->recovery_peak);
+        if (peak <= row->continuation.metadata.main_frontier) continue;
+        for (std::uint32_t pool = 0; pool < s.pool_count(); ++pool)
+            if (s.additional_write_pages(*row, pool, peak)) return true;
+    }
+    return false;
+}
+
 std::unique_ptr<DurableTransfer> borrow(detail::SessionImpl& s, const DurableLimits& limits) {
     if (s.checkpoint_cleanup_pending || !s.executor)
         throw codec::Error(DurableReason::Cancelled, "Qwen4 session is stopping");
@@ -197,6 +210,7 @@ Session::start_checkpoint_export_host_copy(std::span<const CheckpointHandle> han
     if (!frame) return ContextStart::Deferred;
     auto migration = missing.prepare(s.directory);
     if (!migration) return ContextStart::Stale;
+    if (conflicts_with_grant(s)) return ContextStart::Deferred;
     detail::MaintenanceOperation action;
     action.checkpoint_sources.reserve(handles.size());
     for (auto h : handles) action.checkpoint_sources.push_back(s.checkpoints.lease(h));
@@ -255,6 +269,8 @@ CheckpointExport Session::prepare_checkpoint_export(std::span<const CheckpointHa
                            durable_state_runs(native, m)});
     }
     op->plan.emplace(codec::prepare_export(s.directory, s.prefixes, native, sources, preferred, limits));
+    if (conflicts_with_grant(s))
+        throw codec::Error(DurableReason::TransactionBusy, "checkpoint conflicts with reserved KV growth");
     const auto& set = op->plan->set();
     const auto model = policy(s);
     for (const auto& point : set.points)
@@ -318,7 +334,7 @@ void CheckpointImport::fill(const ContinuationCheckpointReader& reader) {
     if (!impl_) throw std::logic_error("checkpoint import has been aborted");
     auto& op = *impl_;
     auto running = op.io->start();
-    op.plan->fill(reader, *op.io, op.io->window());
+    op.plan->fill(reader, *op.io, op.io->window(), op.io->stop_token());
     op.io->check();
     op.filled = true;
 }

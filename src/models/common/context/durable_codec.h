@@ -5,6 +5,7 @@
 #include "runtime/contract/continuation_checkpoint.h"
 
 #include <stdexcept>
+#include <stop_token>
 
 namespace ninfer::models::context::durable {
 class Error : public std::invalid_argument {
@@ -79,7 +80,8 @@ public:
     explicit ImportPlan(std::unique_ptr<Impl>);
     ImportPlan(ImportPlan&&) noexcept;
     ~ImportPlan();
-    void fill(const runtime::ContinuationCheckpointReader&, RecordTransfer&, std::span<std::byte> staging);
+    void fill(const runtime::ContinuationCheckpointReader&, RecordTransfer&, std::span<std::byte> staging,
+              std::stop_token = {});
     std::vector<ImportedPoint> finish();
 private:
     std::unique_ptr<Impl> impl_;
