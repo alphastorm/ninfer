@@ -19,14 +19,16 @@ using namespace config_detail;
 constexpr auto kMinimumServeHeadroomBytes = 256ULL << 20;
 
 std::string read_api_key_file(const std::filesystem::path& path) {
+    constexpr std::streamsize max_bytes = 4096;
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::invalid_argument("authentication key file is not readable");
-    std::array<char, 4097> bytes;
-    input.read(bytes.data(), bytes.size());
+    std::array<char, max_bytes + 1> bytes;
+    input.read(bytes.data(), max_bytes + 1);
     if (input.bad()) throw std::invalid_argument("could not read authentication key file");
-    if (input.gcount() == bytes.size())
+    const auto count = input.gcount();
+    if (count > max_bytes)
         throw std::invalid_argument("authentication key file exceeds 4096 bytes");
-    std::string_view key(bytes.data(), static_cast<std::size_t>(input.gcount()));
+    std::string_view key(bytes.data(), static_cast<std::size_t>(count));
     if (key.ends_with('\n')) {
         key.remove_suffix(1);
         if (key.ends_with('\r')) key.remove_suffix(1);
@@ -377,8 +379,6 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
     for (const auto& spec : fields()) {
         const auto& setting = assignment(merged, spec.field);
         if (!setting || !applies_to(spec, entry)) continue;
-        if (spec.requires_durability)
-            field_error(spec, setting->source, command.config_path, "not available in this build");
         launch.provenance.fields.emplace(spec.key, setting->source);
         const auto& value = setting->value;
         if (std::holds_alternative<DefaultValue>(value)) continue;
@@ -581,8 +581,7 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::CheckpointRequireOriginAuth:
         case Field::CheckpointPressureSave:
         case Field::ShutdownReport:
-            // Reserved durability fields were refused before applying settings.
-            break;
+            field_error(spec, setting->source, command.config_path, "not available in this build");
         case Field::LogLevel:
             launch.logging.level = parse_log_level(string());
             break;
@@ -738,6 +737,8 @@ std::string startup_usage_text(std::string_view executable, EntryPoint entry) {
     if (entry == EntryPoint::Cli)
         out << "  --json-object\n      Constrain output to a JSON object.\n";
     out << "\nprocess:\n  --config FILE\n  --help, -h\n";
+    if (entry == EntryPoint::Serve)
+        out << "  --version\n      Print build identity without starting the server.\n";
     if (entry == EntryPoint::Cli)
         out << "  --clear-stops\n\nAnswer content uses stdout; reasoning and "
                "diagnostics use stderr.\n";

@@ -1,5 +1,7 @@
 #include "product/config/schema.h"
 
+#include "serve/stop_event.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -430,7 +432,9 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::PendingTimeout:
         return std::uint64_t{parse_duration_ms(value, true)};
     case Field::StatsInterval:
+        return std::uint64_t{parse_duration_ms(value, false)};
     case Field::GpuKeepWarm:
+        if (command_line) return integer(value, true, 0, kU32Max);
         return std::uint64_t{parse_duration_ms(value, false)};
     case Field::Temperature:
         return real(value, command_line, 0, 2);
@@ -469,10 +473,14 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::Messages:
     case Field::GrammarFile:
     case Field::JsonSchemaFile:
-    case Field::ApiKeyFile:
     case Field::CheckpointDirectory:
     case Field::ShutdownReport:
         return text(value, true);
+    case Field::ApiKeyFile: {
+        auto path = text(value, true);
+        if (path.find('\0') != path.npos) invalid("expected a path without NUL bytes");
+        return path;
+    }
     case Field::BinarySha256:
     case Field::ArtifactSha256:
     case Field::ConfigSha256: {
@@ -491,16 +499,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     }
     case Field::StopEvent: {
         auto name = text(value, true);
-        std::string_view suffix = name;
-        if (suffix.starts_with("Global\\"))
-            suffix.remove_prefix(7);
-        else if (suffix.starts_with("Local\\"))
-            suffix.remove_prefix(6);
-        else
-            invalid("expected a Global or Local stop event namespace");
-        constexpr std::string_view prefix = "NInfer-Serve-Stop-";
-        if (!suffix.starts_with(prefix) || suffix.size() != prefix.size() + 32 ||
-            suffix.substr(prefix.size()).find_first_not_of(kLowerHex) != suffix.npos)
+        if (!serve::is_managed_stop_event_name(name))
             invalid("expected (Global|Local)\\NInfer-Serve-Stop-<32 lowercase hex>");
         return name;
     }
