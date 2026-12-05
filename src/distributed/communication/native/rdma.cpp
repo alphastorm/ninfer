@@ -1,6 +1,7 @@
 #include "distributed/communication/native/rdma.h"
 
 #include "core/cpu/system.h"
+#include "core/price_profile.h"
 #include "distributed/wire.h"
 
 #include <infiniband/verbs.h>
@@ -64,18 +65,6 @@ bool requested_device(std::string_view name) {
     }
     return false;
 }
-
-struct RemoteQueuePair {
-    std::uint32_t qpn = 0, psn = 0;
-};
-
-struct RemoteRail {
-    std::uint32_t network, mask, rkey;
-    std::array<RemoteQueuePair, 2> queues;
-    std::uint8_t mtu;
-    std::uint64_t address;
-    std::array<std::byte, 16> gid;
-};
 
 struct QueuePair {
     ibv_qp* qp                = nullptr;
@@ -527,6 +516,21 @@ void Link::connect(std::span<const std::byte> bytes) {
 
 DeviceView Link::device_view() const { return impl_->view; }
 
+std::string Link::price_fingerprint() const {
+    price_profile::Fingerprint key;
+    key.append(impl_->view);
+    for (const auto& rail : impl_->rails) {
+        key.append(rail->port);
+        key.append(rail->remote);
+        key.append(rail->mtu);
+        for (const auto& q : rail->queues) {
+            key.append(q.qp != nullptr);
+            key.append(q.inline_bytes);
+        }
+    }
+    return key.finish();
+}
+
 unsigned Link::rails() const noexcept { return impl_->connected ? impl_->rails.size() : 0; }
 
 CommunicationMemory Link::memory() const noexcept {
@@ -649,6 +653,7 @@ struct NativeProgress::Impl {
     std::atomic<bool> active{true}, stopping{false}, failed{false};
     std::vector<native::Link*> links;
     std::vector<std::thread> threads;
+    std::optional<unsigned> cpu;
     std::mutex mutex;
     std::condition_variable changed;
     std::string error;
@@ -691,7 +696,10 @@ void NativeProgress::start() {
     p.threads = cpu_detail::start_workers(
         1, [topology, selected](auto) { bind_current_thread(*topology, {&selected, 1}); },
         [](void* owner, auto) noexcept { static_cast<Impl*>(owner)->run(); }, &p);
+    p.cpu = selected;
 }
+
+unsigned NativeProgress::cpu() const { return impl_->cpu.value(); }
 
 void NativeProgress::set_active(bool active) noexcept {
     impl_->active.store(active, std::memory_order_release);

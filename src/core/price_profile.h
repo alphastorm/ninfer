@@ -111,6 +111,13 @@ public:
             tag('a'); fields(value, [&](const auto&... v) {
                 number(sizeof...(v)); (member(value, v), ...);
             });
+        } else if constexpr (std::is_pointer_v<T>) {
+            tag(value ? '+' : '0');
+            if (value) {
+                // Only borrow a pointee that explicitly supplies a value projection.
+                if constexpr (requires { price_projection(*value); }) append(*value);
+                else throw std::invalid_argument("unclassified pointer in speculative price profile");
+            }
         } else if constexpr (is_callback<T>) {
             // No address, RTTI name, opaque object bytes or "unknown" sentinel. A
             // newly introduced opaque field cannot accidentally compare equal.

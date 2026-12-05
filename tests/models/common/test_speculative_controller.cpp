@@ -162,6 +162,7 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
         EngineOptions options;
         EngineDescription execution;
         LoadSummary load;
+        CalibrationConstraints calibration;
     };
     Profile base;
     base.execution.ranks = {{.hardware = "GPU A"}, {.rank = 1, .node = 1, .hardware = "GPU A"}};
@@ -184,13 +185,13 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
     const auto save = [&](const Profile& p) {
         auto options = p.options;
         options.save_speculative_cost_table = path;
-        measured.pin_startup_table(options, p.execution, p.load, artifact, widths);
+        measured.pin_startup_table(options, p.execution, p.load, artifact, widths, p.calibration);
     };
     SpeculativeCostModel loaded(measured.config());
     const auto load = [&](const Profile& p, std::byte id = std::byte{42}) {
         auto options = p.options;
         options.speculative_cost_table = path;
-        loaded.pin_startup_table(options, p.execution, p.load, std::array{id}, widths);
+        loaded.pin_startup_table(options, p.execution, p.load, std::array{id}, widths, p.calibration);
     };
     const auto must_refuse = [](auto attempt) {
         try { attempt(); } catch (const std::invalid_argument&) { return; }
@@ -215,6 +216,7 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
     };
     for (const auto change : {
              +[](Profile& p) { p.execution.ranks[1].hardware = "GPU B"; },
+             +[](Profile& p) { ++p.calibration.available_kv_pages; },
              +[](Profile& p) { p.execution.ranks[1].tp = {1, 2}; },
              +[](Profile& p) { p.execution.placements = {{0, {0}}, {1, {1}}}; },
              +[](Profile& p) { p.load.prefill_signature = "host-experts"; },

@@ -122,7 +122,7 @@ public:
     [[nodiscard]] std::uint32_t size() const noexcept;
     [[nodiscard]] Device device() const noexcept;
     [[nodiscard]] CommunicationStatistics statistics() const;
-    [[nodiscard]] const ResolvedGroupRoute& execution_route() const noexcept;
+    [[nodiscard]] std::string price_fingerprint() const;
     [[nodiscard]] bool supports_graph_gating() const noexcept;
     [[nodiscard]] CommunicationGraphWork captured_work() const;
     void record_graph(CommunicationGraphWork&, const std::function<void()>&) const;

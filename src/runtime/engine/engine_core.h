@@ -833,8 +833,10 @@ private:
                                           .draft_window  = options.draft_tokens,
                                           .target_widths =
                                               instance_.session->decode_target_widths()};
-        if (!load && options.length_policy == SpeculativeLengthPolicy::Adaptive) {
-            if (const auto calibration = calibrate_speculative(instance_, observer)) {
+        if (options.length_policy != SpeculativeLengthPolicy::Adaptive) return summary;
+        const auto constraints = instance_.session->calibration_constraints();
+        if (!load) {
+            if (const auto calibration = calibrate_speculative(instance_, observer, constraints)) {
                 summary.calibrated           = true;
                 summary.calibration_anchors  = calibration->anchors;
                 summary.calibration_contexts = calibration->contexts;
@@ -845,7 +847,7 @@ private:
             if constexpr (requires { instance_.definition->artifact_id(); }) {
                 instance_.session->startup_cost_model().pin_startup_table(
                     engine, execution, load_summary, instance_.definition->artifact_id(),
-                    summary.target_widths);
+                    summary.target_widths, constraints);
             } else {
                 throw std::logic_error("a speculative cost table requires an identified model");
             }

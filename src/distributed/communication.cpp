@@ -1,5 +1,6 @@
 #include "distributed/communication/selection.h"
 #include "core/platform.h"
+#include "core/price_profile.h"
 
 #if NINFER_TARGET_SPARK
 #    include "distributed/communication/native/rdma.h"
@@ -185,7 +186,15 @@ std::uint32_t Group::size() const noexcept { return impl_->description.members.s
 
 Device Group::device() const noexcept { return impl_->device; }
 
-const ResolvedGroupRoute& Group::execution_route() const noexcept { return *impl_; }
+std::string Group::price_fingerprint() const {
+    price_profile::Fingerprint key;
+    key.append(static_cast<const ResolvedGroupRoute&>(*impl_));
+    for (const auto& route : impl_->backends) {
+        key.append(route.implementation->kind());
+        key.append(route.implementation->price_fingerprint());
+    }
+    return key.finish();
+}
 
 CommunicationStatistics Group::statistics() const {
     CommunicationStatistics out{id(), size(), {}};

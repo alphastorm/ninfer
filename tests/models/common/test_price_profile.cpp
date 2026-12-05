@@ -1,7 +1,9 @@
 #include "runtime/engine/rank_price_profile.h"
 #include "distributed/communication.h"
+#include "distributed/communication/native/rdma.h"
 #include "models/common/moe/offload/plan.h"
 #include "models/common/speculative/cost_model.h"
+#include "models/common/speculative/calibration.h"
 #include "models/glm5next/program/planning.h"
 #include "models/inkling2/program/planning.h"
 #include "models/qwen3_5/program/planning/startup.h"
@@ -56,6 +58,22 @@ struct Sweep {
             change([&] { v = "different"; });
         } else if constexpr (pp::is_callback<T>) {
             change([&] { v = [](const auto&) {}; });
+        } else if constexpr (std::is_pointer_v<T>) {
+            using E = std::remove_const_t<std::remove_pointer_t<T>>;
+            if constexpr (std::same_as<E, BatchExecutionPlan> || std::same_as<E, speculative::DecodeGraphRoutes>) {
+                BatchExecutionPlan batch({1, 1, {1}});
+                speculative::DecodeGraphRoutes routes(batch, SpeculativeBackend::Mtp, 1);
+                auto& target = [&]() -> E& {
+                    if constexpr (std::same_as<E, BatchExecutionPlan>) return batch;
+                    else return routes;
+                }();
+                change([&] { v = &target; });
+                visit(target);
+                v = nullptr;
+            } else {
+                static E target{};
+                change([&] { v = &target; });
+            }
         } else if constexpr (pp::is_optional<T>) {
             v.reset();
             change([&] { v.emplace(); });
@@ -146,8 +164,15 @@ int main() {
     check<EngineDescription>("executor", {37, 1});
     check<LoadSummary>("load", {17, 7});
     check<speculative::CostModelConfig>("pricing", {6, 0});
-    check<runtime::PriceDevice>("physical device", {7, 0});
+    check<speculative::CalibrationConstraints>("calibration", {33, 0});
+    check<runtime::PriceDevice>("physical device", {9, 0});
+    check<CpuTopologyInfo>("CPU placement", {11, 0});
+    check<BuildInfo>("executable", {9, 0});
     check<distributed::ResolvedGroupRoute>("selected transport", {25, 0});
+    namespace rdma = distributed::detail::native;
+    check<rdma::DeviceView>("RDMA geometry", {5, 4});
+    check<rdma::Port>("RDMA local port", {21, 0});
+    check<rdma::RemoteRail>("RDMA remote rail", {19, 6});
     check<qwen4::ParallelPlan>("Qwen4 distributed", {65, 1});
     check<glm5next::ParallelPlan>("GLM5Next distributed", {67, 1});
     check<qwen4::Startup::ExecutionPlan>("Qwen4", {2142, 6});

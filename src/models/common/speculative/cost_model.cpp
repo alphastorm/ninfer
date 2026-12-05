@@ -1,6 +1,7 @@
 #include "models/common/speculative/cost_model.h"
 
 #include "models/common/speculative/price_profile.h"
+#include "models/common/speculative/calibration.h"
 #include "models/common/speculative/cost_query.h"
 #include "ninfer/types.h"
 
@@ -27,7 +28,7 @@ using Json = nlohmann::json;
 
 Json table_key(const CostModelConfig& c, const EngineOptions& o, const EngineDescription& execution,
                const LoadSummary& load, std::span<const std::byte> artifact,
-               std::span<const std::uint32_t> widths) {
+               std::span<const std::uint32_t> widths, const CalibrationConstraints& constraints) {
     if (execution.ranks.empty() || load.prefill_signature.empty() ||
         (execution.ranks.size() > 1 && load.price_parallel_plan.empty()) ||
         load.price_rank_profiles.size() != execution.ranks.size() ||
@@ -37,7 +38,7 @@ Json table_key(const CostModelConfig& c, const EngineOptions& o, const EngineDes
         if (r.hardware.empty())
             throw std::invalid_argument("cost table requires an identified GPU for every rank");
     }
-    return price_profile::digest(artifact, c, o, execution, load, widths);
+    return price_profile::digest(artifact, c, o, execution, load, widths, constraints);
 }
 
 // Publish a complete document without replacing an operator's existing pin or another export.
@@ -288,9 +289,10 @@ void SpeculativeCostModel::pin_startup_table(const EngineOptions& options,
                                             const EngineDescription& execution,
                                             const LoadSummary& load,
                                             std::span<const std::byte> artifact,
-                                            std::span<const std::uint32_t> widths) {
+                                            std::span<const std::uint32_t> widths,
+                                            const CalibrationConstraints& constraints) {
     constexpr std::string_view format = "ninfer.speculative-cost.v3";
-    const auto key = table_key(config_, options, execution, load, artifact, widths);
+    const auto key = table_key(config_, options, execution, load, artifact, widths, constraints);
     if (!options.save_speculative_cost_table.empty()) {
         if (!calibration_.fitted)
             throw std::runtime_error("cannot export a speculative cost table without a measured fit");

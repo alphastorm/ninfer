@@ -162,17 +162,21 @@ that calibration and uses the configured window subject to request and capacity 
 To repeat greedy runs without timing-dependent verification geometry, run once with
 `--spec-length-policy adaptive --save-spec-cost-table costs.json`. Use `--spec-cost-table costs.json`
 instead of the save flag in subsequent runs with the same artifact and execution configuration.
-The fit is bound to the resolved engine options, each rank's physical GPU and execution plan
-(including cache formats, graph routes, capacity, PLE and expert offload), and the selected
-collective and peer routes. Automatic capacity can resolve differently even on the same GPU;
+The fit is bound to the resolved engine options and calibration limits, including available
+KV pages. It also identifies each rank's build, GPU, CUDA versions, permitted CPU topology,
+execution plan (cache formats, graph routes, capacity, PLE and expert offload), and selected
+collective and peer routes (including native RDMA links and NCCL configuration).
+Automatic capacity can resolve differently even on the same GPU;
 use an explicit capacity for repeatable imports. Regenerate the table after a mismatch. Older
 table formats are rejected.
 
 The key excludes only artifact and chat-template paths, the pin input/output paths, local
 device selectors replaced by physical GPU identity, the startup reporting callback, load
 timings and I/O/object counters, budget free-space/slack observations, and calibration buffer
-addresses (their represented values and storage kind are included). Communication work counters
-are not routing configuration. Unknown opaque configuration cannot produce a usable pin.
+addresses (their represented values and storage kind are included). RDMA buffer addresses,
+registration keys and connection sequence/queue identifiers are not transport geometry.
+Communication work counters are not routing configuration. Unknown opaque configuration
+cannot produce a usable pin.
 Requests still adapt to draft confidence, available capacity, and accepted tokens. Pinning does not
 promise identical results across different batch membership, hardware, or model builds. The table
 is optional; an incompatible or malformed input is an error, not a request to recalibrate.

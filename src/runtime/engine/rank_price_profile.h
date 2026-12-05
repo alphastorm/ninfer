@@ -1,7 +1,9 @@
 #pragma once
 
 #include "core/device.h"
+#include "core/cpu/system.h"
 #include "models/common/speculative/price_profile.h"
+#include "ninfer/build_info.h"
 
 namespace ninfer::runtime {
 // UUID identifies the physical device even across process-local CUDA ordinals. The
@@ -9,16 +11,25 @@ namespace ninfer::runtime {
 struct PriceDevice {
     std::span<const char> uuid;
     std::string_view name;
-    int major, minor, sm_count;
+    int major, minor, sm_count, cuda_driver, cuda_runtime;
     std::string_view sync_mode;
 };
-inline PriceDevice price_device(const DeviceContext& device) {
-    const auto& p = device.properties();
-    return {p.uuid.bytes, p.name, p.major, p.minor, device.multiprocessor_count(), device.sync_mode()};
-}
 template<class Plan, class... Transport>
 std::string rank_price_profile(const PriceDevice& device, const Plan& plan,
                                const Transport&... transport) {
     return price_profile::digest(device, plan, transport...);
+}
+template<class Plan, class... Transport>
+std::string rank_price_profile(const DeviceContext& device, const Plan& plan,
+                               const Transport&... transport) {
+    int driver, runtime;
+    CUDA_CHECK(cudaDriverGetVersion(&driver));
+    CUDA_CHECK(cudaRuntimeGetVersion(&runtime));
+    const auto& p = device.properties();
+    // Host PLE and hybrid execution use the calling thread's permitted processors.
+    const CpuTopology topology;
+    return rank_price_profile(PriceDevice{p.uuid.bytes, p.name, p.major, p.minor,
+                              device.multiprocessor_count(), driver, runtime, device.sync_mode()},
+                              plan, topology.info(), build_info(), transport...);
 }
 } // namespace ninfer::runtime

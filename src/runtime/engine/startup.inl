@@ -161,7 +161,7 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
         try {
             auto control_plan = plan_session(startup.sequence);
             if (needs_price_profile(options))
-                plan.price_profile = rank_price_profile(price_device(device), startup);
+                plan.price_profile = rank_price_profile(device, startup);
             instance.program = create_rank_program(instance.parameters, std::move(startup.sequence),
                                                    device, options.startup_observer,
                                                    models::GraphPreparationMode::Capture);

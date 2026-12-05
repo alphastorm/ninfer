@@ -8,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace ninfer::distributed::detail {
@@ -19,6 +20,26 @@ struct Port {
     std::uint32_t gid_index, network, mask;
     std::array<std::byte, 16> gid;
 };
+
+struct RemoteQueuePair {
+    std::uint32_t qpn = 0, psn = 0;
+};
+
+struct RemoteRail {
+    std::uint32_t network, mask, rkey;
+    std::array<RemoteQueuePair, 2> queues;
+    std::uint8_t mtu;
+    std::uint64_t address;
+    std::array<std::byte, 16> gid;
+};
+
+// Registration, handshake sequence numbers and allocation addresses change on every
+// connection. Keep the actual network, port, negotiated lanes/rails, strides and MTUs.
+inline auto price_exclusions(const RemoteQueuePair& q) { return std::tie(q.qpn, q.psn); }
+inline auto price_exclusions(const RemoteRail& r) { return std::tie(r.rkey, r.address); }
+inline auto price_exclusions(const DeviceView& v) {
+    return std::tie(v.send, v.receive, v.control, v.state);
+}
 
 [[nodiscard]] std::vector<Port> discover_ports();
 
@@ -33,6 +54,7 @@ public:
     [[nodiscard]] std::vector<std::byte> connection() const;
     void connect(std::span<const std::byte>);
     [[nodiscard]] DeviceView device_view() const;
+    [[nodiscard]] std::string price_fingerprint() const;
     [[nodiscard]] unsigned rails() const noexcept;
     [[nodiscard]] CommunicationMemory memory() const noexcept;
     // Called by the rank's single progress thread, after all links have connected.
@@ -54,6 +76,7 @@ public:
     void attach(native::Link&);
     void detach(native::Link&) noexcept;
     void start();
+    [[nodiscard]] unsigned cpu() const;
     void set_active(bool) noexcept;
     void wake() noexcept;
     void check();
