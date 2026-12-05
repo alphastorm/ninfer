@@ -18,6 +18,16 @@ class Frontend;
 class FrontendTestAccess;
 class PreparedPromptAccess;
 
+struct LoadedFrontendIdentity {
+    std::string tokenizer_sha256;
+    std::string template_sha256;
+    std::string resources_sha256;
+    std::string vision_preprocessing;
+    std::string_view parser_codec;
+    std::string_view identity_codec;
+    bool operator==(const LoadedFrontendIdentity&) const = default;
+};
+
 class PreparedPrompt {
 public:
     PreparedPrompt() noexcept;
@@ -64,6 +74,7 @@ public:
                         const std::optional<OutputConstraint>& constraint = {},
                         const ToolChoice& tool_choice                     = {}) const;
     [[nodiscard]] std::shared_ptr<const void> identity() const noexcept;
+    [[nodiscard]] const LoadedFrontendIdentity& loaded_identity() const;
     [[nodiscard]] SamplingPreset sampling_for(const PreparedPrompt& prompt) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;

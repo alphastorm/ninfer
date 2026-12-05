@@ -2,6 +2,7 @@
 """Generate the C++ frontend fixture from a local Qwen4 weights directory."""
 
 import argparse
+import copy
 import json
 from pathlib import Path
 import sys
@@ -46,7 +47,19 @@ def main():
     cases = []
 
     def add(name, messages, *, tools=None, effort=None, preserve=True, expanded=False):
-        ids = encoder.render_tokens(messages, tools, add_generation_prompt=True,
+        model_messages = copy.deepcopy(messages)
+        for message in model_messages:
+            for call in message.get("tool_calls", []):
+                function = call["function"]
+                arguments = function["arguments"]
+                if call.pop("type", "function") == "custom":
+                    function["arguments"] = {"input": arguments}
+                elif not isinstance(arguments, dict):
+                    function["arguments"] = {"input": json.dumps(arguments, ensure_ascii=False,
+                                                                  separators=(",", ":"))}
+        model_tools = ([{k: v for k, v in tool.items() if k != "x-ninfer-tool-kind"}
+                        for tool in tools] if tools else None)
+        ids = encoder.render_tokens(model_messages, model_tools, add_generation_prompt=True,
                                     reasoning_effort=effort, preserve_thinking=preserve)
         case = dict(name=name, messages=messages, effort=effort, preserve=preserve,
                     ids=ids)
@@ -121,6 +134,15 @@ def main():
              [{"cmd": "printf hi"}, {"other": [1, "é"]}, {"cmd": "echo again"}]}}
         ],
     }])
+    add("custom_declaration_and_raw_replay", [history[0], {
+        "role": "assistant", "tool_calls": [
+            {"id": "first", "type": "custom", "function":
+             {"name": "edit", "arguments": '{"literal":true}\n<parameter=file>  \n'}}
+        ],
+    }], tools=[{"function": {"name": "edit",
+                              "parameters": {"properties": {"input": {"type": "string"}},
+                                             "type": "object"}, "strict": False},
+                "type": "function", "x-ninfer-tool-kind": "custom"}])
     add("image_video_text_parts", [{"role": "user", "content": [
         {"type": "text", "text": "pre"}, {"type": "text", "text": "fix "},
         {"type": "image"}, {"type": "text", "text": " then "}, {"type": "video"},

@@ -17,14 +17,14 @@ struct ChatTemplate {
 };
 
 ChatTemplate load_chat_template(const TextResources& resources,
-                                const std::filesystem::path& override_path);
+                                const std::filesystem::path& override_path,
+                                std::string* selected_sha256 = nullptr);
 nlohmann::ordered_json template_context(std::string_view kwargs,
                                         const nlohmann::ordered_json& special_tokens);
 nlohmann::ordered_json parse_tool_history_arguments(std::string_view arguments,
                                                     std::string_view name,
                                                     std::size_t message_index,
-                                                    std::size_t call_index,
-                                                    bool allow_ordered_pairs = false);
+                                                    std::size_t call_index);
 void merge_template_option(nlohmann::ordered_json& context, std::string_view key,
                            const nlohmann::ordered_json& value);
 std::optional<text::ByteSpan> unique_output_region(const text::TemplateOutput& rendered,

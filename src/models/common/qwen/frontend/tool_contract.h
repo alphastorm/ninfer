@@ -31,19 +31,22 @@ struct ToolCallOutputContract {
 
     struct Tool : models::frontend::ToolDeclaration {
         std::vector<Parameter> parameters;
+        bool unambiguous = true;
     };
 
     std::vector<Tool> tools;
+    std::size_t declaration_count = 0;
     bool constrained = false;
     bool required    = false;
     bool parallel    = true;
 };
 
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
-build_tool_call_output_contract(std::span<const std::string> tool_jsons);
+build_tool_call_output_contract(std::span<const std::string> tool_jsons,
+                                std::span<const ninfer::ChatMessage> history = {});
 
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
 select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& declarations,
-                          const ToolChoice& choice);
+                          const ToolChoice& choice, bool require_grammar = false);
 
 } // namespace ninfer::models::qwen::frontend

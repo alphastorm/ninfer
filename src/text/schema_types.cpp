@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 #include <cmath>
 #include <set>
+#include <vector>
 
 namespace ninfer::text {
 using Json = nlohmann::ordered_json;
@@ -136,6 +137,35 @@ TypeDomain domain(const Json& node, const Json& document, std::set<const Json*> 
 }
 
 } // namespace
+
+// Model-generated arguments are untyped text. Only a declared type (or a union of declared
+// types) authorizes dropping a call on mismatch. In particular an enum is not a declaration.
+bool read_explicit_schema_types(const Json& schema, SchemaTypes& types) {
+    SchemaTypes combined{};
+    const Json* next = &schema;
+    std::vector<const Json*> pending;
+    for (;;) {
+        if (!next->is_object()) return false;
+        if (const auto type = next->find("type"); type != next->end()) {
+            SchemaTypes direct;
+            if (!compile_direct_types(*type, direct)) return false;
+            combined.bits |= direct.bits;
+        } else {
+            const auto any = next->find("anyOf"), one = next->find("oneOf");
+            if ((any == next->end()) == (one == next->end())) return false;
+            const auto& branches = any != next->end() ? *any : *one;
+            if (!branches.is_array() || branches.empty()) return false;
+            for (std::size_t i = 1; i < branches.size(); ++i) pending.push_back(&branches[i]);
+            next = &branches.front();
+            continue;
+        }
+        if (pending.empty()) break;
+        next = pending.back();
+        pending.pop_back();
+    }
+    types = combined;
+    return true;
+}
 
 bool read_schema_types(const Json& schema, const Json& document, SchemaTypes& types) {
     const auto result = domain(schema, document);

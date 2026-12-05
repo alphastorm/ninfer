@@ -38,7 +38,7 @@ bool accepts(text::GrammarCompiler& compiler, const Contract& contract, std::str
         glm::compile_tool_grammar(compiler, std::make_shared<Contract>(contract), {}, {}, body);
     try {
         session->accept(bytes(source));
-    } catch (const std::logic_error&) { return false; }
+    } catch (const ninfer::text::GrammarMatcherRejection&) { return false; }
     session->confirm();
     return session->observation().terminated;
 }

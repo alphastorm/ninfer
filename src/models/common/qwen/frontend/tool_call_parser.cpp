@@ -79,7 +79,7 @@ const Contract::Tool* find_tool_contract(const Contract& contract, std::string_v
     const auto tool =
         std::find_if(contract.tools.begin(), contract.tools.end(),
                      [&](const auto& candidate) { return candidate.name == tool_name; });
-    return tool == contract.tools.end() ? nullptr : &*tool;
+    return tool == contract.tools.end() || !tool->unambiguous ? nullptr : &*tool;
 }
 
 const Contract::Parameter* find_parameter_contract(const Contract::Tool& tool,
@@ -216,6 +216,79 @@ std::size_t suffix_prefix(std::string_view value, std::string_view marker) {
     return 0;
 }
 
+enum class Following { Literal, Parameter, CallEnd, NeedMore };
+
+// A free string can contain all three XML end tags verbatim. Do not publish a parameter
+// boundary until the bytes after the tags distinguish a literal from the end of a call.
+Following following_close(std::string_view suffix, bool final) {
+    const auto trim = [&] {
+        const auto i = suffix.find_first_not_of(" \n\r\t");
+        suffix.remove_prefix(i == suffix.npos ? suffix.size() : i);
+    };
+    trim();
+    if (suffix.starts_with(kParamOpen)) return Following::Parameter;
+    if (!final && kParamOpen.starts_with(suffix)) return Following::NeedMore;
+    for (const auto tag : {kFunctionClose, kToolClose}) {
+        if (!suffix.starts_with(tag))
+            return !final && tag.starts_with(suffix) ? Following::NeedMore : Following::Literal;
+        suffix.remove_prefix(tag.size());
+        trim();
+    }
+    if (suffix.starts_with(kToolOpen) || (final && suffix.empty())) return Following::CallEnd;
+    return !final && kToolOpen.starts_with(suffix) ? Following::NeedMore : Following::Literal;
+}
+
+// Used only after an ambiguous nested opening. Prefer a balanced interpretation; if no
+// balanced boundary exists, use the first structural close without swallowing a sibling.
+struct ValueBoundary {
+    std::size_t offset;
+    bool recovered;
+};
+
+ValueBoundary ambiguous_value_boundary(std::string_view input) {
+    std::size_t depth = 0, first = input.npos;
+    for (std::size_t pos = 0; (pos = input.find('<', pos)) != input.npos;) {
+        const auto suffix = input.substr(pos);
+        if (suffix.starts_with(kParamOpen)) {
+            const auto end = suffix.find_first_of("<>\r\n", kParamOpen.size());
+            if (end != suffix.npos && end > kParamOpen.size() && suffix[end] == '>') {
+                ++depth;
+                pos += end + 1;
+                continue;
+            }
+        } else if (suffix.starts_with(kParamClose)) {
+            const auto following = following_close(suffix.substr(kParamClose.size()), true);
+            if (following != Following::Literal) {
+                if (!depth) return {pos, false};
+                if (first == input.npos) first = pos;
+                if (following == Following::CallEnd) break;
+            }
+            if (depth) --depth;
+            pos += kParamClose.size();
+            continue;
+        }
+        ++pos;
+    }
+    return {first, true};
+}
+
+// The scanner can resolve a nested value before EOS as soon as the next call opens after a
+// complete closing sequence. Search each newly arrived byte once, including split markers.
+bool next_call_seen(std::string_view input, std::size_t& scanned) {
+    for (auto marker = input.find(kToolOpen, scanned); marker != input.npos;
+         marker = input.find(kToolOpen, marker + kToolOpen.size())) {
+        auto prefix = input.substr(0, marker);
+        for (auto tag : {kToolClose, kFunctionClose, kParamClose}) {
+            while (!prefix.empty() && is_format_whitespace(prefix.back())) prefix.remove_suffix(1);
+            if (!prefix.ends_with(tag)) break;
+            if (tag == kParamClose) return true;
+            prefix.remove_suffix(tag.size());
+        }
+    }
+    scanned = input.size() - std::min(input.size(), kToolOpen.size() - 1);
+    return false;
+}
+
 } // namespace
 
 class ToolCallOutputDecoder::Impl {
@@ -234,7 +307,17 @@ public:
     using Codec = Contract::Encoding;
 
     Impl(std::shared_ptr<const Contract> bound, std::size_t max_name, ChatProtocol protocol)
-        : contract(std::move(bound)), max_name_length(max_name), protocol(protocol) {}
+        : contract(std::move(bound)), max_name_length(max_name), protocol(protocol) {
+        if (contract)
+            may_fallback = std::ranges::any_of(contract->tools,
+                                              [&](const auto& t) { return needs_fallback(t); });
+    }
+
+    bool needs_fallback(const Contract::Tool& t) const {
+        return !t.strict && (!contract->constrained ||
+            (t.kind == ToolKind::Function && std::ranges::any_of(
+                t.parameters, [](const auto& p) { return p.encoding == Codec::JsonValue; })));
+    }
 
     void content(std::string value) {
         const auto suppressed = std::min(prefix_bytes, value.size());
@@ -255,6 +338,7 @@ public:
     void arguments(std::string value, bool parameter_complete = false) {
         if (value.empty() && !parameter_complete) return;
         calls.back().arguments_json += value;
+        if (deferred) return;
         if (!events.empty()) {
             if (auto* last = std::get_if<ToolArgumentsDelta>(&events.back());
                 last && last->index == index() && !last->parameter_complete) {
@@ -266,14 +350,44 @@ public:
         events.emplace_back(ToolArgumentsDelta{index(), std::move(value), parameter_complete});
     }
 
+    void publish_deferred() {
+        if (!deferred) return;
+        for (std::size_t i = first_deferred; i < calls.size(); ++i) {
+            const auto& call = calls[i];
+            const auto index = static_cast<std::uint32_t>(i);
+            events.emplace_back(ToolCallStart{index, call.name, call.kind});
+            events.emplace_back(ToolArgumentsDelta{index, call.arguments_json,
+                                                   call.status == ToolCallStatus::Complete});
+            events.emplace_back(ToolCallEnd{index, call.status});
+        }
+        deferred = false;
+        wire.clear();
+        prefix_bytes = 0;
+    }
+
     void end_call(ToolCallStatus status) {
         if (calls.empty() || calls.back().status != ToolCallStatus::InProgress) return;
         calls.back().status = status;
         if (status == ToolCallStatus::Complete) ++diagnostic.structured_call_count;
-        events.emplace_back(ToolCallEnd{index(), status});
+        if (!deferred) events.emplace_back(ToolCallEnd{index(), status});
+        else if (!contract->parallel) publish_deferred();
+    }
+
+    bool fallback_region(FallbackReason reason) {
+        diagnostic.fallback_reason = reason;
+        for (auto i = first_deferred; i < calls.size(); ++i)
+            diagnostic.structured_call_count -= calls[i].status == ToolCallStatus::Complete;
+        calls.resize(first_deferred);
+        deferred = false;
+        content(std::move(wire));
+        flush_pending();
+        state = State::Plain;
+        return false;
     }
 
     bool fail(std::string message) {
+        if (deferred && !contract->constrained)
+            return fallback_region(FallbackReason::MalformedStructure);
         failure = models::frontend::ToolOutputError{
             contract->constrained ? models::frontend::ToolOutputErrorKind::ContractViolation
                                   : models::frontend::ToolOutputErrorKind::InvalidModelOutput,
@@ -286,6 +400,7 @@ public:
     }
 
     bool fallback_header(FallbackReason reason) {
+        if (deferred && !contract->constrained) return fallback_region(reason);
         if (contract->constrained) return fail("invalid constrained tool header");
         if (!calls.empty()) return fail("invalid tool call header");
         diagnostic.fallback_reason = reason;
@@ -298,7 +413,8 @@ public:
     // The prepared contract determines encoding before any value bytes are published.
     void begin_value(Codec selected) {
         codec = selected;
-        if (selected == Codec::BufferedNormalize) return;
+        if (selected == Codec::BufferedNormalize || tool->kind == ToolKind::Custom ||
+            (deferred && selected == Codec::JsonValue)) return;
         arguments((members++ ? "," : "") + encode_json_string(parameter_name) + ":");
         value_offset = calls.back().arguments_json.size();
         if (selected == Codec::RawString) arguments("\"");
@@ -316,13 +432,17 @@ public:
                 keep = 1;
         }
         const auto count   = value_tail.size() - keep;
-        const auto encoded = encode_json_string(std::string_view(value_tail).substr(0, count));
-        arguments(encoded.substr(1, encoded.size() - 2));
+        if (tool->kind == ToolKind::Custom) {
+            arguments(value_tail.substr(0, count));
+        } else {
+            const auto encoded = encode_json_string(std::string_view(value_tail).substr(0, count));
+            arguments(encoded.substr(1, encoded.size() - 2));
+        }
         value_tail.erase(0, count);
     }
 
     void value_bytes(std::string_view bytes) {
-        if (codec == Codec::BufferedNormalize) {
+        if (codec == Codec::BufferedNormalize || (deferred && codec == Codec::JsonValue)) {
             buffered_value.append(bytes);
             // This is only a framing hint: no JSON bytes are published. A valid JSON string
             // can contain a bare closing tag, while a literal newline ends that interpretation.
@@ -377,7 +497,30 @@ public:
     }
 
     bool finish_value() {
-        if (codec == Codec::BufferedNormalize) {
+        if (deferred && codec == Codec::JsonValue) {
+            auto value = trim_format_whitespace(buffered_value);
+            if (admits_type(parameter->types, SchemaType::Boolean)) {
+                const auto equals = [&](std::string_view lower) {
+                    return value.size() == lower.size() &&
+                        std::equal(value.begin(), value.end(), lower.begin(), [](char a, char b) {
+                            return a == b || (a >= 'A' && a <= 'Z' && a - 'A' + 'a' == b);
+                        });
+                };
+                if (equals("true")) value = "true";
+                else if (equals("false")) value = "false";
+            }
+            if (value.empty()) {
+                ++diagnostic.empty_arguments_omitted;
+            } else {
+                JsonValueKind kind;
+                if (!classify_json_value(value, kind) || !admits_value(parameter->types, kind)) {
+                    ++diagnostic.schema_mismatch_arguments;
+                    return fallback_region(FallbackReason::SchemaMismatch);
+                }
+                arguments((members++ ? "," : "") + encode_json_string(parameter_name) + ":" +
+                          std::string(value), true);
+            }
+        } else if (codec == Codec::BufferedNormalize) {
             const auto value   = trim_format_whitespace(buffered_value);
             const auto encoded = Json::accept(value.begin(), value.end())
                                      ? std::string(value)
@@ -391,9 +534,13 @@ public:
                 else if (value_tail.ends_with('\n'))
                     value_tail.pop_back();
             }
-            const auto encoded = encode_json_string(value_tail);
-            arguments(encoded.substr(1, encoded.size() - 2));
-            arguments("\"", true);
+            if (tool->kind == ToolKind::Custom) {
+                arguments(std::move(value_tail), true);
+            } else {
+                const auto encoded = encode_json_string(value_tail);
+                arguments(encoded.substr(1, encoded.size() - 2));
+                arguments("\"", true);
+            }
         } else {
             if (tool->strict) arguments(std::move(value_tail));
             const auto value = std::string_view(calls.back().arguments_json).substr(value_offset);
@@ -404,14 +551,17 @@ public:
                 ++diagnostic.schema_mismatch_arguments;
             arguments({}, true);
         }
-        if (!parameter) ++diagnostic.schema_mismatch_arguments;
+        if (!parameter && tool->kind != ToolKind::Custom) ++diagnostic.schema_mismatch_arguments;
         buffered_value.clear();
         value_tail.clear();
         state = State::Parameters;
         return true;
     }
 
-    void consume(std::size_t count) { cursor += count; }
+    void consume(std::size_t count) {
+        if (deferred) wire.append(pending, cursor, count);
+        cursor += count;
+    }
 
     void flush_pending() {
         content(std::string(std::string_view(pending).substr(cursor)));
@@ -476,13 +626,20 @@ public:
             if (!tool) return fallback_header(FallbackReason::UndeclaredTool);
             if (!contract->parallel && !calls.empty())
                 return fail("multiple tool calls are not allowed");
-            calls.push_back({std::string(name), {}, ToolCallStatus::InProgress});
-            events.emplace_back(ToolCallStart{index(), std::string(name)});
-            arguments("{");
+            if (tool->strict) publish_deferred();
+            else if (!deferred && (contract->parallel ? may_fallback : needs_fallback(*tool))) {
+                first_deferred = calls.size();
+                deferred = true;
+                wire = std::move(preamble);
+            }
+            calls.push_back({std::string(name), {}, ToolCallStatus::InProgress, tool->kind});
+            if (!deferred) events.emplace_back(ToolCallStart{index(), std::string(name), tool->kind});
+            if (tool->kind != ToolKind::Custom) arguments("{");
             consume(end + 1);
             preamble.clear();
-            prefix_bytes       = 0;
+            if (!deferred) prefix_bytes = 0;
             members            = 0;
+            recovered          = false;
             previous_parameter = -1;
             names.clear();
             state = State::Parameters;
@@ -496,7 +653,9 @@ public:
                 return true;
             }
             if (input.starts_with(kFunctionClose)) {
-                arguments("}");
+                if (tool->kind == ToolKind::Custom) {
+                    if (names.empty()) return fail("custom tool requires input");
+                } else arguments("}");
                 consume(kFunctionClose.size());
                 state = State::ToolClose;
                 return true;
@@ -506,8 +665,16 @@ public:
             const auto end = input.find('>', kParamOpen.size());
             if (end == std::string::npos) return false;
             parameter_name = input.substr(kParamOpen.size(), end - kParamOpen.size());
+            if (tool->kind == ToolKind::Custom && parameter_name != "input")
+                return fail("custom tool requires a single input parameter");
+            if (recovered && !tool->parameters.empty() &&
+                !find_parameter_contract(*tool, parameter_name))
+                return deferred ? fallback_region(FallbackReason::MalformedStructure)
+                                : fail("ambiguous undeclared parameter after literal delimiter");
             if (!valid_parameter_name(parameter_name)) return fail("invalid tool parameter name");
-            if (!names.insert(parameter_name).second) return fail("duplicate tool parameter");
+            if (!names.insert(parameter_name).second)
+                return deferred ? fallback_region(FallbackReason::DuplicateParameter)
+                                : fail("duplicate tool parameter");
             parameter = find_parameter_contract(*tool, parameter_name);
             if (tool->strict) {
                 if (!parameter) return fail("undeclared strict tool parameter");
@@ -532,34 +699,45 @@ public:
             escaped       = false;
             value_seen    = false;
             buffered_json = false;
-            nested        = 0;
             state         = State::Value;
-            begin_value(parameter ? parameter->encoding : Codec::BufferedNormalize);
+            begin_value(tool->kind == ToolKind::Custom ? Codec::RawString :
+                        parameter ? parameter->encoding : Codec::BufferedNormalize);
             return true;
         }
         case State::Value: {
             const auto delimiter = contract->constrained ? kParameterEnd : kParamClose;
-            if (!(quoted &&
-                  (codec == Codec::JsonValue || (buffered_json && !contract->constrained)))) {
+            if (!(quoted && ((!deferred && codec == Codec::JsonValue) ||
+                             (buffered_json && !contract->constrained)))) {
                 if (input.size() < delimiter.size() && delimiter.starts_with(input)) return false;
                 if (input.starts_with(delimiter)) {
-                    if (!contract->constrained && nested) {
-                        --nested;
-                        value_bytes(delimiter);
-                        consume(delimiter.size());
-                        return true;
+                    if (!contract->constrained && codec != Codec::JsonValue) {
+                        const auto next = following_close(input.substr(delimiter.size()), final_input);
+                        if (next == Following::NeedMore) {
+                            waiting_for_suffix = true;
+                            return false;
+                        }
+                        if (next == Following::Literal ||
+                            (tool->kind == ToolKind::Custom && next == Following::Parameter)) {
+                            recovered = true;
+                            value_bytes(delimiter);
+                            consume(delimiter.size());
+                            return true;
+                        }
                     }
                     consume(delimiter.size());
                     return finish_value();
                 }
-                if (!contract->constrained && codec != Codec::JsonValue) {
+                if (!contract->constrained && codec != Codec::JsonValue &&
+                    tool->kind != ToolKind::Custom) {
                     if (kParamOpen.starts_with(input)) return false;
                     if (input.starts_with(kParamOpen)) {
-                        const auto end = input.find('>', kParamOpen.size());
-                        if (end == std::string::npos) return false;
-                        if (end > kParamOpen.size()) ++nested;
-                        value_bytes(input.substr(0, end + 1));
-                        consume(end + 1);
+                        if (!final_input && !next_call_seen(input, nested_scan)) return false;
+                        const auto boundary = ambiguous_value_boundary(input);
+                        if (boundary.offset == input.npos) return false;
+                        recovered |= boundary.recovered;
+                        nested_scan = 0;
+                        value_bytes(input.substr(0, boundary.offset));
+                        consume(boundary.offset);
                         return true;
                     }
                 }
@@ -575,6 +753,8 @@ public:
             std::size_t pos = 0;
             skip_format_whitespace(input, pos);
             if (pos) {
+                if (state == State::Between && !deferred && may_fallback)
+                    preamble.append(input.substr(0, pos));
                 consume(pos);
                 return true;
             }
@@ -598,6 +778,9 @@ public:
         events = std::exchange(seed, {});
         if (!failure) {
             pending.append(bytes);
+            if (waiting_for_suffix && !final_input &&
+                std::ranges::all_of(bytes, is_format_whitespace)) return std::exchange(events, {});
+            waiting_for_suffix = false;
             if (!contract)
                 flush_pending();
             else
@@ -610,10 +793,14 @@ public:
 
     std::vector<OutputEvent> finish(FinishReason reason) {
         if (finished) throw std::logic_error("tool output decoder is finished");
+        final_input = true;
         auto initial = feed({});
         events       = std::move(initial);
         finished     = true;
-        if (failure) return std::exchange(events, {});
+        if (failure) {
+            publish_deferred();
+            return std::exchange(events, {});
+        }
         const bool interrupted =
             reason == FinishReason::OutputLimit || reason == FinishReason::ContextCapacity ||
             reason == FinishReason::Cancelled || reason == FinishReason::StopString;
@@ -627,6 +814,7 @@ public:
             else
                 end_call(ToolCallStatus::Incomplete);
         }
+        publish_deferred();
         return std::exchange(events, {});
     }
 
@@ -635,14 +823,18 @@ public:
     ChatProtocol protocol;
     State state = State::Text;
     Codec codec = Codec::BufferedNormalize;
-    std::string pending, preamble, parameter_name, buffered_value, value_tail;
+    std::string pending, preamble, parameter_name, buffered_value, value_tail, wire;
+    bool deferred = false, final_input = false, waiting_for_suffix = false, recovered = false;
+    bool may_fallback = false;
+    std::size_t first_deferred = 0;
+    std::size_t nested_scan = 0;
     bool combined                        = false;
     ConstraintOutputBranch output_branch = ConstraintOutputBranch::Undecided;
     const Contract::Tool* tool           = nullptr;
     const Contract::Parameter* parameter = nullptr;
     std::unordered_set<std::string> names;
     std::ptrdiff_t previous_parameter = -1;
-    std::size_t members = 0, nested = 0, value_offset = 0, prefix_bytes = 0, cursor = 0;
+    std::size_t members = 0, value_offset = 0, prefix_bytes = 0, cursor = 0;
     bool quoted = false, escaped = false, value_seen = false, buffered_json = false,
          finished = false;
     std::vector<GeneratedToolCall> calls;
@@ -707,6 +899,17 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
             prefix.front() == '<' ? ConstraintOutputBranch::Tools : ConstraintOutputBranch::Content;
         if (impl_->output_branch == ConstraintOutputBranch::Content) return;
     }
+    // A complete loose call may still be holding its last delimiter for lookahead.
+    if (!impl_->contract || !impl_->contract->constrained) {
+        if (trim_format_whitespace(prefix).ends_with(kToolClose)) {
+            Impl probe(impl_->contract, impl_->max_name_length, impl_->protocol);
+            probe.final_input = true;
+            (void)probe.feed(prefix);
+            if (probe.diagnostic.structured_call_count)
+                throw RequestError(RequestErrorKind::InvalidToolConstraint,
+                                   "tool continuation must contain no completed calls");
+        }
+    }
     auto events = impl_->feed(prefix);
     if (impl_->failure ||
         std::any_of(impl_->calls.begin(), impl_->calls.end(),
@@ -715,7 +918,8 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
                            "tool continuation must contain no completed or malformed calls");
     for (auto& event : events)
         if (!std::holds_alternative<OutputDelta>(event)) impl_->seed.push_back(std::move(event));
-    if (impl_->calls.empty()) impl_->prefix_bytes = impl_->pending.size() + impl_->preamble.size();
+    if (impl_->deferred) impl_->prefix_bytes = impl_->wire.size() + impl_->pending.size();
+    else if (impl_->calls.empty()) impl_->prefix_bytes = impl_->pending.size() + impl_->preamble.size();
 }
 
 ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text, std::size_t max_name,

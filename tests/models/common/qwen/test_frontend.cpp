@@ -401,22 +401,13 @@ int test_tool_history_arguments() {
         {.role = ninfer::ChatRole::Tool, .parts = {{.text = "done"}}, .tool_call_id = "second"}};
     auto& arguments = input.messages[1].tool_calls[1].arguments_json;
     int failures    = 0;
-    for (const auto bad : {R"({"x": nope})", R"({"x":)", "[]", "null", R"({"x":1e99999})"}) {
-        arguments     = bad;
-        bool rejected = false;
-        try {
-            (void)frontend.prepare(input);
-        } catch (const std::invalid_argument& error) {
-            rejected = true;
-            const std::string_view message(error.what());
-            failures += check(message.find("messages[1].tool_calls[1]") != message.npos &&
-                                  message.find("legacy") != message.npos,
-                              "invalid tool history lost its message and call identity");
-            if (arguments == R"({"x": nope})")
-                failures += check(message.find("byte 8") != message.npos,
-                                  "invalid tool history lost its JSON error position");
-        }
-        failures += check(rejected, "invalid tool history was accepted");
+    for (const auto bad : {R"({"x": nope})", R"({"x":)", "[]", "null", R"({"x":1e99999})", "  "}) {
+        arguments = bad;
+        const auto prepared = frontend.prepare(input);
+        const auto rendered = fixture_tokenizer().decode(FrontendFactory::inspect(prepared).token_ids);
+        failures += check(nlohmann::ordered_json::parse(rendered) ==
+                              nlohmann::ordered_json{{"input", arguments}},
+                          "malformed or non-object history did not retain its original bytes");
     }
     for (const auto valid : {"", "{}", R"({"z":[1,true,null,{"s":"a\nb\"c"}],"a":2})"}) {
         arguments           = valid;
@@ -1255,6 +1246,27 @@ int test_template_file_execution() {
     const auto same     = embedded.prepare(input);
     failures += check(FrontendFactory::inspect(same).token_ids == expected,
                       "embedded and external copies of the same template rendered differently");
+    const auto& identity = overridden.loaded_identity();
+    failures += check(identity.template_sha256 == embedded.loaded_identity().template_sha256 &&
+                          identity.resources_sha256 != embedded.loaded_identity().resources_sha256 &&
+                          identity.template_sha256 == ninfer::models::frontend::sha256_hex(
+                              ninfer::models::frontend::sha256(source)),
+                      "loaded identity reopened an override or lost the embedded inventory");
+    auto original = resources();
+    const auto original_id = make_frontend(original, true).loaded_identity();
+    for (auto field : {&FrontendResources::chat_template_jinja, &FrontendResources::tokenizer_json,
+                       &FrontendResources::tokenizer_config_json, &FrontendResources::generation_config_json,
+                       &FrontendResources::preprocessor_config_json, &FrontendResources::video_preprocessor_config_json}) {
+        auto modified = original;
+        (modified.*field) += ' ';
+        const auto reloaded = make_frontend(modified, true).loaded_identity();
+        failures += check(reloaded.resources_sha256 != original_id.resources_sha256,
+                          "loaded inventory failed to bind a resource");
+        if (field == &FrontendResources::preprocessor_config_json ||
+            field == &FrontendResources::video_preprocessor_config_json)
+            failures += check(reloaded.vision_preprocessing != original_id.vision_preprocessing,
+                              "vision identity omitted preprocessing bytes");
+    }
     const auto rejects_system = make_frontend(
         resources("{% for m in messages %}{% if m.role == 'system' %}{{ raise_exception('template "
                   "declines system') }}{% endif %}{% endfor %}ok"),
@@ -2127,25 +2139,18 @@ int test_structured_tool_output() {
     int failures        = check(decision.finish_reason == ninfer::FinishReason::OutputLimit,
                                 "tool output did not reach the terminal transaction");
     const auto output   = session.commit_preview();
-    failures += check(channel_text(output, ninfer::OutputChannel::Content) == "Calling.",
-                      "frontend did not hide the terminal tool-call suffix");
+    failures += check(channel_text(output, ninfer::OutputChannel::Content) == generated,
+                      "frontend did not restore the terminal tool-call suffix");
     const std::vector<ninfer::GeneratedToolCall> calls = session.take_tool_calls();
-    failures += check(calls.size() == 1 && calls.front().name == "TaskUpdate",
-                      "frontend did not publish the structured tool call");
+    failures += check(calls.empty(), "frontend published a mismatched call");
     failures += check(session.tool_call_parse_diagnostics() ==
                           ninfer::ToolCallParseDiagnostics{
                               .marker_seen               = true,
-                              .structured_call_count     = 1,
+                              .structured_call_count     = 0,
                               .schema_mismatch_arguments = 1,
-                              .fallback_reason = ninfer::ToolCallParseFallbackReason::None,
+                              .fallback_reason = ninfer::ToolCallParseFallbackReason::SchemaMismatch,
                           },
                       "frontend did not retain tool-call parse diagnostics");
-    if (!calls.empty()) {
-        const nlohmann::json arguments = nlohmann::json::parse(calls.front().arguments_json);
-        failures += check(arguments.at("taskId").is_string() && arguments.at("taskId") == "1" &&
-                              arguments.at("enabled") == false && arguments.at("count") == "many",
-                          "frontend did not preserve normalized tool arguments");
-    }
     return failures;
 }
 

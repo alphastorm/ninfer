@@ -444,11 +444,11 @@ void GrammarSession::accept(std::span<const std::int32_t> tokens) {
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
     for (const auto token : tokens) {
         if (impl_->matcher.IsTerminated() || !impl_->matcher.AcceptToken(token))
-            throw std::logic_error("selected token violates the request grammar");
+            throw GrammarMatcherRejection("selected token violates the request grammar");
         ++impl_->tentative;
         if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[token])) {
             discard();
-            throw std::logic_error("selected token violates the request grammar state");
+            throw GrammarMatcherRejection("selected token violates the request grammar state");
         }
     }
 }

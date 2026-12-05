@@ -24,9 +24,8 @@ parse_qwen_tool_call_output(const std::string& text, std::size_t max_tool_name_l
                             const ToolCallOutputContract& contract,
                             ChatProtocol protocol = ChatProtocol::Legacy);
 
-// Consumes committed model text exactly once. A recognized tool header commits the interpretation;
-// subsequent model-format errors are request-local failures, never a retraction into ordinary text.
-// Arguments and aggregate calls share the same append-only JSON encoding.
+// Strict calls publish deltas immediately. Non-strict regions whose interpretation can still
+// change publish only after resolution: ordered calls or the original bytes, never a retraction.
 class ToolCallOutputDecoder final : public models::frontend::BodyDecoder {
 public:
     ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
