@@ -12,9 +12,21 @@ struct CheckpointVictim {
     auto operator<=>(const CheckpointVictim&) const = default;
 };
 
+struct CheckpointProofPins {
+    std::shared_ptr<CheckpointProofPins> next;
+};
 struct CheckpointPermission {
-    bool granted = true;
-    std::shared_ptr<const void> pins;
+    CheckpointPermission(bool allowed = true) : granted(allowed) {}
+    CheckpointPermission(CheckpointPermission&&) noexcept = default;
+    CheckpointPermission(const CheckpointPermission&) = delete;
+    ~CheckpointPermission() {
+        guards.clear();
+        if (pins) retire(owner, std::move(pins));
+    }
+    bool granted;
+    std::shared_ptr<CheckpointProofPins> pins;
+    void* owner = nullptr;
+    void (*retire)(void*, std::shared_ptr<CheckpointProofPins>) noexcept = nullptr;
     std::vector<CurrentGenerationGuard> guards;
 };
 
@@ -24,7 +36,7 @@ class CheckpointPressure {
     using Names = std::vector<CheckpointVictim>;
     using Proofs = std::vector<std::unique_ptr<ReclaimableSessionProof>>;
     enum class State { Queued, Running, Pending, Ready };
-    struct Job {
+    struct Job : CheckpointProofPins {
         explicit Job(Names targets) : names(std::move(targets)) {}
         const Names names;
         State state = State::Queued;
@@ -46,15 +58,13 @@ public:
     }
     void handler(std::shared_ptr<PressureCheckpointHandler> value) {
         std::lock_guard lock(mutex_);
-        handler_ = std::move(value);
-        jobs_.clear();
-        ++revision_;
+        handler_.swap(value);
+        retire_jobs();
     }
     void oracle(std::shared_ptr<const ReclaimableSessionOracle> value) {
         std::lock_guard lock(mutex_);
-        oracle_ = std::move(value);
-        jobs_.clear();
-        ++revision_;
+        oracle_.swap(value);
+        retire_jobs();
     }
     void notified() {
         std::lock_guard lock(mutex_);
@@ -72,7 +82,7 @@ public:
         if (!oracle) return false;
         for (const auto& name : names) {
             auto proof = oracle->pin_recoverable(name.digest, name.tag);
-            if (!proof || !validate_(*proof, limits) || !proof->attest()) return false;
+            if (!proof || !verified(*proof, limits)) return false;
             out.push_back(std::move(proof));
         }
         return true;
@@ -86,7 +96,10 @@ public:
         auto it = std::ranges::find_if(jobs_, [&](const auto& j) { return j->names == names; });
         if (it == jobs_.end()) {
             // Old plans cannot keep generations pinned after the owning RAM name disappears.
-            if (jobs_.size() >= kDurableMaxPoints) jobs_.erase(jobs_.begin());
+            if (jobs_.size() >= kDurableMaxPoints) {
+                retire_locked(std::move(jobs_.front()));
+                jobs_.erase(jobs_.begin());
+            }
             jobs_.push_back(std::make_shared<Job>(std::move(names)));
             cv_.notify_one();
             return {false};
@@ -98,7 +111,6 @@ public:
         }
         if (job.state != State::Ready) return {false};
         CheckpointPermission result;
-        result.pins = *it;
         result.guards.reserve(job.proofs.size());
         for (const auto& proof : job.proofs) {
             if (!proof) continue; // explicitly settled pressure loss
@@ -118,11 +130,37 @@ public:
             }
             result.guards.push_back(std::move(guard));
         }
+        result.pins = std::move(*it);
+        result.owner = this;
+        result.retire = [](void* self, std::shared_ptr<CheckpointProofPins> pins) noexcept {
+            auto& coordinator = *static_cast<CheckpointPressure*>(self);
+            std::lock_guard lock(coordinator.mutex_);
+            coordinator.retire_locked(std::move(pins));
+            coordinator.cv_.notify_one();
+        };
         jobs_.erase(it);
         return result;
     }
 
 private:
+    // A last reader can own file descriptors. Return it to the verifier without allocating
+    // on the worker, after releasing the short-lived generation guards.
+    void retire_locked(std::shared_ptr<CheckpointProofPins> pins) noexcept {
+        pins->next = std::move(retired_);
+        retired_ = std::move(pins);
+    }
+    void retire_jobs() noexcept {
+        for (auto& job : jobs_) retire_locked(std::move(job));
+        jobs_.clear();
+        ++revision_;
+        cv_.notify_one();
+    }
+    bool verified(ReclaimableSessionProof& proof, const DurableLimits& limits) const noexcept {
+        // Reader/codec exceptions describe the victim's generation, not the incoming
+        // import or export. A corrupt victim must never quarantine a healthy target.
+        try { return validate_(proof, limits) && proof.attest(); }
+        catch (...) { return false; }
+    }
     bool resolve(const Names& names, const std::shared_ptr<PressureCheckpointHandler>& handler,
                  const std::shared_ptr<const ReclaimableSessionOracle>& oracle, Proofs& out) {
         std::vector<PressureCheckpointVictim> victims;
@@ -136,7 +174,7 @@ private:
         for (std::size_t i = 0; i < victims.size(); ++i) {
             if (victims[i].reason != DurableReason::None) continue;
             auto proof = oracle ? oracle->pin_recoverable(names[i].digest, names[i].tag) : nullptr;
-            if (!proof || !validate_(*proof, proof->limits()) || !proof->attest()) {
+            if (!proof || !verified(*proof, proof->limits())) {
                 if (handler) handler->invalidate_saved(names[i].digest, names[i].tag);
                 return false;
             }
@@ -149,10 +187,17 @@ private:
         for (;;) {
             std::shared_ptr<Job> job;
             cv_.wait(lock, [&] {
-                if (stopping_) return true;
+                if (stopping_ || retired_) return true;
                 for (auto& j : jobs_) if (j->state == State::Queued) { job = j; return true; }
                 return false;
             });
+            if (retired_) {
+                auto retired = std::move(retired_);
+                lock.unlock();
+                while (retired) retired = std::move(retired->next);
+                lock.lock();
+                continue;
+            }
             if (stopping_) return;
             job->state = State::Running;
             job->revision = revision_;
@@ -164,12 +209,16 @@ private:
             try { ready = resolve(job->names, handler, oracle, proofs); } catch (...) {}
             if (!ready) proofs.clear();
             lock.lock();
-            job->proofs = std::move(proofs);
+            job->proofs.swap(proofs);
             job->state = ready ? State::Ready : State::Pending;
             const bool wake = (ready || job->revision != revision_) &&
                               std::ranges::find(jobs_, job) != jobs_.end();
             lock.unlock();
             if (wake) wake_();
+            proofs.clear();
+            job.reset();
+            handler.reset();
+            oracle.reset();
             lock.lock();
         }
     }
@@ -178,6 +227,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::vector<std::shared_ptr<Job>> jobs_;
+    std::shared_ptr<CheckpointProofPins> retired_;
     std::shared_ptr<PressureCheckpointHandler> handler_;
     std::shared_ptr<const ReclaimableSessionOracle> oracle_;
     std::uint64_t revision_ = 0;

@@ -1,5 +1,6 @@
 #include "resource_manager_fixture.h"
 #include "runtime/engine/scheduler.h"
+#include "runtime/engine/checkpoint_space.h"
 
 #include <atomic>
 #include <future>
@@ -31,6 +32,14 @@ void held_prepare_and_drain() {
         bool cancelled = false;
         void cancel() noexcept { cancelled = true; }
     } op;
+    struct Return : CheckpointCommands::Command {
+        std::function<void()> release;
+        void run() noexcept override { release(); }
+    } give_back;
+    give_back.release = [&] {
+        borrows.remove(pin);
+        f.program.contents[h.index].evictable = true;
+    };
     auto reader = std::async(std::launch::async, [&] {
         return call(Kind::Prepare, [&] {
             borrows.add(pin, op);
@@ -59,13 +68,11 @@ void held_prepare_and_drain() {
             "cancel prematurely retired last reader");
     auto retire = std::async(std::launch::async, [&] {
         require(!rejected.get(), "stop did not refuse queued prepare");
-        return call(Kind::Retire, [&] {
-            borrows.remove(pin);
-            f.program.contents[h.index].evictable = true;
-        });
+        mailbox.retire(mutex, wake, give_back);
     });
     mailbox.drain(mutex, wake, [&] { return !borrows.empty(); });
-    require(retire.get() && f.cache.erase(f.program, h), "last reader did not return its lease at stop");
+    retire.get();
+    require(f.cache.erase(f.program, h), "last reader did not return its lease at stop");
 }
 
 void replace_while_retiring() {
@@ -274,13 +281,93 @@ struct Oracle final : ReclaimableSessionOracle {
         return p;
     }
 };
+
+struct SpaceProgram : Program {
+    struct PoolView { std::array<ninfer::ContextPoolUsage,1> pools; };
+    PoolView physical_usage() const {
+        auto used = Program::physical_usage();
+        PoolView view{};
+        auto& p = view.pools.front();
+        p.domain = ninfer::ContextMemoryDomain::Host;
+        p.live_bytes = used.occupied.host_bytes;
+        p.capacity_bytes = host_capacity;
+        p.assigned_free_bytes = host_capacity - p.live_bytes;
+        return view;
+    }
+};
+struct SpaceModel : Model { using Session = SpaceProgram; };
+struct Bytes {
+    std::size_t size;
+    bool empty() const { return !size; }
+    operator std::size_t() const { return size; }
+};
+struct SpaceWorker {
+    using CheckpointCall = CheckpointMailbox::Kind;
+    CheckpointPressure* pressure;
+    CheckpointPressure* pressure_view() const { return pressure; }
+    DurableReason checkpoint_refusal() const { return DurableReason::Cancelled; }
+    template<class F>
+    bool checkpoint_call(CheckpointCall, F action) { action(); return true; }
+};
+void export_space_guards() {
+    SpaceProgram program;
+    program.host_capacity = 32;
+    ResourceManager<SpaceModel> cache(true, {});
+    auto oracle = std::make_shared<Oracle>();
+    CheckpointPressure pressure([&](auto&, const auto&) {
+        if (!oracle->evidence->valid) throw std::runtime_error("victim checksum mismatch");
+        return true;
+    }, [] {});
+    pressure.oracle(oracle);
+    SpaceWorker worker{&pressure};
+    auto target = std::make_shared<CheckpointGate>("a");
+    auto victim = std::make_shared<CheckpointGate>("b");
+    const auto shared = program.host_block(16);
+    auto named = program.add({1}, {shared}, Role::Continuation);
+    auto alias = program.add({2}, {shared}, Role::Continuation);
+    auto own = program.add({3}, {program.host_block(16)}, Role::Continuation);
+    std::uint64_t order = 0;
+    for (auto h : {named,alias,own}) {
+        Base input{.tokens=program.contents[h.index].tokens};
+        auto sources = cache.candidates(program, input);
+        const auto owner = cache.adopt(program, sources.back(), input, ++order, false);
+        cache.publish(program, owner, h);
+        cache.finish(program, owner, input, order);
+        if (h != alias) {
+            auto gate = h == own ? target : victim;
+            cache.finished_candidate(owner, gate, "tag");
+            cache.resolve_candidate(gate->digest, "tag", true);
+        }
+    }
+    auto recover = [&](bool prove_named) {
+        DurableExportResult result;
+        checkpoint_space(worker, cache, program, *target, prove_named, {},
+            [](auto&) { return Bytes{16}; }, [&] { return std::vector{own}; }, result);
+        return result;
+    };
+    require(!recover(false).reclaim.reclaimed_host_bytes && program.released.empty(),
+            "automatic save reclaimed a named physical alias");
+    oracle->evidence->valid = false;
+    require(recover(true).reclaim.reclaim_declined && program.released.empty(),
+            "invalid unrelated bytes were charged to the healthy export");
+    oracle->evidence->valid = true;
+    oracle->evidence->current = false;
+    require(recover(true).reclaim.reclaim_declined && program.released.empty(),
+            "proof became noncurrent before commit but its alias group was released");
+    oracle->evidence->current = true;
+    auto r = recover(true);
+    require(r.reclaim.reclaimed_owners == 1 && r.reclaim.reclaimed_cache_steps == 2 &&
+            r.reclaim.reclaimed_host_bytes == 16 && r.proof_pins.size() == 1 && program.valid_checkpoint(own),
+            "export reclaim lost its protected target, double-counted aliases, or dropped the proof");
+}
 void guarded_pressure() {
     auto handler = std::make_shared<Verdicts>();
     auto oracle = std::make_shared<Oracle>();
     std::counting_semaphore<> wake{0};
     const auto worker = std::this_thread::get_id();
     CheckpointPressure pressure([&](auto&, const auto&) {
-        return std::this_thread::get_id() != worker && oracle->evidence->valid;
+        if (!oracle->evidence->valid) throw std::runtime_error("obsolete victim index");
+        return std::this_thread::get_id() != worker;
     }, [&] { wake.release(); });
     pressure.handler(handler);
     pressure.oracle(oracle);
@@ -337,6 +424,6 @@ void guarded_pressure() {
 
 int main() {
     try { held_prepare_and_drain(); replace_while_retiring(); spare_admission(); stored_lineage_and_restore();
-          destructive_plans(); guarded_pressure(); }
+          destructive_plans(); guarded_pressure(); export_space_guards(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

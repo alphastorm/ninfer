@@ -138,7 +138,7 @@ private:
 
 class CheckpointMailbox {
 public:
-    enum class Kind { Control, Prepare, Retire };
+    enum class Kind { Control, Prepare };
     bool pending() const noexcept { return prepares_.load() || controls_.load(); }
     template<class F, class Closed>
     bool call(std::mutex& mutex, std::condition_variable& wake, std::size_t capacity,
@@ -150,13 +150,12 @@ public:
             void run() noexcept override { try { action(); } catch (...) { error = std::current_exception(); } }
         } node(action);
         std::unique_lock lock(mutex);
-        if (closed() && kind != Kind::Retire) return false;
+        if (closed()) return false;
         if (kind == Kind::Prepare) {
             if (prepares_ >= capacity) return false;
             ++prepares_;
             prepare_.push(node);
         } else {
-            node.retire = kind == Kind::Retire;
             ++controls_;
             control_.push(node);
         }
@@ -164,6 +163,16 @@ public:
         completed_.wait(lock, [&] { return node.done; });
         if (node.error) std::rethrow_exception(node.error);
         return node.accepted;
+    }
+    // The node was constructed before the native lease. Its unbounded return path remains
+    // available during shutdown and cannot allocate or compete for a prepare slot.
+    void retire(std::mutex& mutex, std::condition_variable& wake, CheckpointCommands::Command& node) noexcept {
+        std::unique_lock lock(mutex);
+        node.retire = true;
+        ++controls_;
+        control_.push(node);
+        wake.notify_all();
+        completed_.wait(lock, [&] { return node.done; });
     }
     template<class Ready, class Started>
     bool boundary(std::mutex& mutex, Ready ready, Started started) {

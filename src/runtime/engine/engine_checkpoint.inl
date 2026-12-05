@@ -47,20 +47,24 @@ DurablePrepareState classify_prepare(Reason reason) {
 
 // The adapter and the Engine object can disappear independently of an outstanding K4 guard.
 // Keep the core alive until the reservation is returned to the worker.
-template<class Adoption>
+template<class Lease, class Adoption>
 class PendingImport final : public DurableEngineImport {
 public:
+    template<class Core>
+    PendingImport(std::shared_ptr<void> owner, Core& core) : keep_alive(std::move(owner)), lease(core) {}
     std::shared_ptr<void> keep_alive;
-    std::optional<models::qwen4::CheckpointImport> native;
-    CheckpointBorrows::Pin pin;
+    Lease lease;
     std::unique_ptr<Adoption> adoption;
-    std::function<DurableImportResult(bool)> finish;
-    ~PendingImport() override { abort(); }
+    std::function<DurableImportResult()> finish;
     DurableImportResult commit() noexcept override {
-        if (!native) return {.reason = Reason::Cancelled};
-        try { return finish(true); } catch (...) { abort(); return {}; }
+        if (!lease.native) return {.reason = Reason::Cancelled};
+        try {
+            auto result = finish();
+            lease.retire();
+            return result;
+        } catch (...) { abort(); return {}; }
     }
-    void abort() noexcept override { if (native) (void)finish(false); }
+    void abort() noexcept override { lease.retire(); }
 };
 
 models::frontend::PreparedSessionKey checkpoint_scope(std::string_view name) {
@@ -269,14 +273,14 @@ DurablePrepareResult CheckpointEngineAccess::prepare_import(Engine& engine,
                 }, space);
         }
         using Adoption = std::remove_reference_t<decltype(core.resources_)>::Adoption;
-        auto operation = std::make_unique<PendingImport<Adoption>>();
-        operation->keep_alive = engine.impl_;
+        using Lease = Engine::Impl::DurableCore::CheckpointLease<models::qwen4::CheckpointImport>;
+        auto operation = std::make_unique<PendingImport<Lease, Adoption>>(engine.impl_, core);
         auto scope = checkpoint_scope("http:" + target.session_sha256);
         auto shared = target.shared_reuse_scope ? std::optional(checkpoint_scope(*target.shared_reuse_scope)) : std::nullopt;
         operation->finish = [p = operation.get(), &core, gate, target, stats]
-            (bool commit) -> DurableImportResult {
+            () -> DurableImportResult {
             DurableImportResult result{.reason = Reason::Cancelled};
-            if (commit) core.checkpoint_call(Call::Control, [&] {
+            core.checkpoint_call(Call::Control, [&] {
                 std::unique_lock publishing(gate->publication, std::try_to_lock);
                 if (!publishing) { result.reason = Reason::TransactionBusy; return; }
                 std::lock_guard lock(gate->mutex);
@@ -292,23 +296,22 @@ DurablePrepareResult CheckpointEngineAccess::prepare_import(Engine& engine,
                     order = core.next_publication_order_++;
                 }
                 if (core.resources_.install_import(*p->adoption, order,
-                    [&] { return core.instance_.session->commit_import(*p->native); }))
+                    [&] { return core.instance_.session->commit_import(*p->lease.native); }))
                     result = {DurableImportState::Imported, Reason::None, stats};
                 else result.reason = Reason::TransactionBusy;
             });
-            core.checkpoint_call(Call::Retire, [&] { p->native.reset(); core.checkpoint_retired(p->pin); });
             return result;
         };
         if (!core.checkpoint_call(Call::Prepare, [&] {
                 std::lock_guard lock(gate->mutex);
                 if (!eligible()) throw CheckpointError(Reason::StalePublication, "target changed during restore");
-                operation->native.emplace(core.instance_.session->prepare_checkpoint_import(std::move(set), limits));
-                core.durable_borrows_.add(operation->pin, *operation->native);
+                operation->lease.native.emplace(core.instance_.session->prepare_checkpoint_import(std::move(set), limits));
+                operation->lease.acquired();
             })) throw CheckpointError(core.checkpoint_refusal(), "checkpoint worker unavailable");
-        operation->native->fill(fresh ? *fresh : reader);
+        operation->lease.native->fill(fresh ? *fresh : reader);
         if (!core.checkpoint_call(Call::Control, [&] {
                 operation->adoption = core.resources_.prepare_adoption(gate, target.expected_tag, scope, shared,
-                                                         operation->native->stage());
+                                                         operation->lease.native->stage());
             }))
             throw CheckpointError(Reason::Cancelled, "checkpoint worker stopped during restore");
         return {DurablePrepareState::Prepared, Reason::None, std::move(operation)};
@@ -329,8 +332,8 @@ DurableExportResult CheckpointEngineAccess::export_session(Engine& engine, std::
         using Call = Engine::Impl::DurableCore::CheckpointCall;
         using Memory = models::context::ContextMemory;
         auto gate = core.sessions_.get(digest);
-        std::optional<models::qwen4::CheckpointExport> operation;
-        CheckpointBorrows::Pin pin;
+        Engine::Impl::DurableCore::CheckpointLease<models::qwen4::CheckpointExport> lease(core);
+        auto& operation = lease.native;
         auto& session = *core.instance_.session;
         const auto points = [&] {
             std::lock_guard lock(gate->mutex);
@@ -350,7 +353,7 @@ DurableExportResult CheckpointEngineAccess::export_session(Engine& engine, std::
                     if (e.reason != Reason::Capacity) throw;
                     return;
                 }
-                core.durable_borrows_.add(pin, *operation);
+                lease.acquired();
             })) throw CheckpointError(core.checkpoint_refusal(), "checkpoint worker unavailable");
         if (!operation) {
             checkpoint_space(core, core.resources_, session, *gate,
@@ -370,22 +373,17 @@ DurableExportResult CheckpointEngineAccess::export_session(Engine& engine, std::
                     if (!copied) {
                         ++result.reclaim.prepare_attempts;
                         operation.emplace(session.prepare_checkpoint_export(handles, limits, Memory::Device));
-                        core.durable_borrows_.add(pin, *operation);
+                        lease.acquired();
                     }
                 })) throw CheckpointError(core.checkpoint_refusal(), "checkpoint worker unavailable");
             if (copied && !core.checkpoint_call(Call::Prepare, [&] {
                     auto handles = points();
                     ++result.reclaim.prepare_attempts;
                     operation.emplace(session.prepare_checkpoint_export(handles, limits, Memory::Device));
-                    core.durable_borrows_.add(pin, *operation);
+                    lease.acquired();
                 })) throw CheckpointError(core.checkpoint_refusal(), "checkpoint copy could not retire");
         }
-        try { result.stats = operation->write(writer); }
-        catch (...) {
-            core.checkpoint_call(Call::Retire, [&] { operation.reset(); core.checkpoint_retired(pin); });
-            throw;
-        }
-        core.checkpoint_call(Call::Retire, [&] { operation.reset(); core.checkpoint_retired(pin); });
+        result.stats = operation->write(writer);
         result.state = DurableExportState::Exported;
         result.reason = Reason::None;
     } catch (const CheckpointError& e) {

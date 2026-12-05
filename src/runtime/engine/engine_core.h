@@ -390,6 +390,21 @@ public:
         ++durable_progress_;
         checkpoint_wake();
     }
+    template<class Native>
+    struct CheckpointLease final : CheckpointCommands::Command {
+        explicit CheckpointLease(EngineCore& owner) : core(owner) {}
+        ~CheckpointLease() { retire(); }
+        CheckpointLease(const CheckpointLease&) = delete;
+        std::optional<Native> native;
+        void acquired() noexcept { core.durable_borrows_.add(pin, *native); }
+        void retire() noexcept {
+            if (native) core.checkpoint_mailbox_.retire(core.queue_mutex_, core.queue_cv_, *this);
+        }
+    private:
+        void run() noexcept override { native.reset(); core.checkpoint_retired(pin); }
+        EngineCore& core;
+        CheckpointBorrows::Pin pin;
+    };
 
 private:
     friend class CheckpointEngineAccess;

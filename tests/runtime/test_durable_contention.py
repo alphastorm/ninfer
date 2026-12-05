@@ -18,6 +18,8 @@ def main():
             inventories.append(json.loads((out / "inventory.json").read_bytes()))
         if inventories[0] != inventories[1]:
             raise ValueError("Host and Device-staged descriptors or delivered bytes differ")
+        subprocess.run([sys.argv[1], "--fragment", os.environ["NINFER_TEST_QWEN4_FRAGMENT_BYTES"]],
+                       check=True, timeout=600)
     return 0
 
 
