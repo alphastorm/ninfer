@@ -50,6 +50,9 @@ cover goes to the lead with the command output that shows it.
 - **R8 Internal contracts follow upstream `AGENTS.md`**: no compatibility aliases for replaced
   internal contracts. External contracts are the OpenAI/Anthropic protocols and the product
   contract above.
+- **R9 Prefix-cache isolation.** Retained prefixes are never reused across principals: reuse is
+  keyed by (scope, prefix identity). WP3 derives the scope from principal and session and owns the
+  request-level scope field; WP6a enforces it where the runtime selects reuse.
 
 ## Work packages
 
@@ -64,10 +67,16 @@ files asks that owner or the lead, it does not edit them.
 | WP2 Config | A | `src/product/config/**`, `apps/serve/main.cpp` (sole editor), `src/serve/stop_event.*` |
 | WP3 Serve | A | `src/serve/**` except WP2's and the phase B durable files (`session_checkpoint_*`, `automatic_checkpoint_queue.*`, `checkpoint_policy.h`, `checkpoint_identity.*`); `src/product/{logging,observations.cpp,statistics.*}` |
 | WP4 Frontend | A | `src/models/common/qwen/frontend/**`, `src/models/common/frontend/**`, `src/text/**`, `third_party/xgrammar/**`; in phase A also `src/models/qwen4/session/commit.cpp` for grammar-failure isolation only |
-| WP6a Engine stats | A | `src/runtime/engine/**`, `src/runtime/executor/**` (runtime statistics for status schema 2, GPU keep-warm) |
+| WP6a Engine stats | A | `src/runtime/engine/**`, `src/runtime/executor/**` (runtime statistics for status schema 2, GPU keep-warm, R9 enforcement in the runtime prefix index) |
 | WP9 Harness | A | `tools/smoke/**`, `tools/bench/**` and their tests |
 | WP-D Durability design | B design | `docs/durable/**` |
 | WP5, WP6b, WP7, WP8 | B | assigned from the WP-D design; WP6b inherits `src/runtime/engine/**` after WP6a merges, WP8 inherits `src/models/qwen4/**` |
+| WP3 (moved) | A | `src/core/sha256.*` (byte-identical fork port; phase B consumes it) |
+
+Public headers under `include/ninfer/**` are lead-owned. Approved additive edits: WP4 adds
+`ToolKind {Function, Custom}` and a `kind` member on the tool-call types in `types.h`; WP3 adds the
+request-level reuse-scope fields to `types.h`; WP2 adds `EngineOptions::gpu_keep_warm_ms`; WP6a adds
+`RuntimeStats::last_selected_reuse_path` to `observability/snapshot.h`. Anything else needs the lead.
 
 Tests: a package owns the tests it adds or changes for its own files.
 
