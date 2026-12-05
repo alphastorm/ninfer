@@ -77,6 +77,9 @@ Generation generate(q4::Session& s, qwen::PreparedPrompt prompt,
         }
         require(s.start_prefill(seq).has_value(), "prefill submission failed");
         auto progress = next<q4::PrefillProgress>(s);
+        // A sampled prefill reports the prospective boundary before its commit. Capture
+        // only after the accepted row and all its physical writes have retired.
+        if (progress.pending) accept(std::move(*progress.pending), false);
         if (progress.rows.at(0).capture_ready) {
             require(s.start_capture(seq) == runtime::ContextStart::Started, "capture refused");
             auto result = next<q4::ContextProgress>(s);
@@ -87,7 +90,6 @@ Generation generate(q4::Session& s, qwen::PreparedPrompt prompt,
                 else require(s.release_checkpoint(h), "shared capture leaked");
             }
         }
-        if (progress.pending) accept(std::move(*progress.pending), false);
     }
     while (!cut && g.tokens.size() < target) {
         const runtime::RoundBudget budget{target - static_cast<unsigned>(g.tokens.size())};
