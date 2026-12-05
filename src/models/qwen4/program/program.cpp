@@ -1,5 +1,6 @@
 #include "models/qwen4/program/internal.h"
 #include "models/qwen4/session/durable_layout.h"
+#include "models/qwen4/ple/disk/price_backing.h"
 #include "core/startup.h"
 
 #include <algorithm>
@@ -200,6 +201,15 @@ SessionPlan RankProgram::session_plan() const {
 }
 
 const ExecutionPlan& RankProgram::plan() const { return impl_->resources.plan; }
+
+speculative::PriceResources RankProgram::price_resources() const {
+    speculative::PriceResources out;
+    if (const auto& experts = impl_->resources.experts) out.worker_features = experts->worker_features();
+    const auto& table = impl_->parameters.model.ple_table();
+    if (const auto* disk = std::get_if<std::shared_ptr<const ple::disk::Table>>(&table))
+        out.disk_files = ple::disk::price_backing((*disk)->files());
+    return out;
+}
 
 void RankProgram::validate_work(const Work& work, runtime::FrameKind kind) const {
     impl_->validate_work(work, kind);

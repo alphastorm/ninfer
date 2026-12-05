@@ -163,9 +163,17 @@ To repeat greedy runs without timing-dependent verification geometry, run once w
 `--spec-length-policy adaptive --save-spec-cost-table costs.json`. Use `--spec-cost-table costs.json`
 instead of the save flag in subsequent runs with the same artifact and execution configuration.
 The fit is bound to the resolved engine options and calibration limits, including available
-KV pages. It also identifies each rank's build, GPU, CUDA versions, permitted CPU topology,
-execution plan (cache formats, graph routes, capacity, PLE and expert offload), and selected
-collective and peer routes (including native RDMA links and NCCL configuration).
+KV pages. It identifies each rank's executable and loaded ninfer library contents, GPU, CUDA
+versions, permitted CPU topology, hybrid workers' common ISA, execution plan (cache formats,
+graph routes, capacity, PLE and expert offload), and selected native RDMA links. Capture with
+the exact binaries you will run: a different build can require a new table even from the same
+source. All workers must report v4 rank profiles. Disk PLE additionally requires an identifiable
+ext-family volume or XFS data volume (not a realtime file) on a single disk with a visible
+worldwide identifier in sysfs. Device-mapper and software RAID volumes cannot be pinned.
+The volume UUID, disk identity and direct-I/O alignment must match for each open backing file.
+A selected NCCL collective or peer route cannot save
+or load tables: the public communicator API does not identify its live network plugin/device.
+These restrictions do not affect ordinary unpinned calibration.
 Automatic capacity can resolve differently even on the same GPU;
 use an explicit capacity for repeatable imports. Regenerate the table after a mismatch. Older
 table formats are rejected.

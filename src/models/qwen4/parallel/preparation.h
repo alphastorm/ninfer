@@ -34,7 +34,10 @@ public:
                  std::size_t available_host_bytes);
     void release_resources();
     [[nodiscard]] RankExecutionDescription describe() const;
-    [[nodiscard]] const ExecutionPlan& price_plan() const { return instance_->program->plan(); }
+    [[nodiscard]] auto price_plan() const {
+        return std::tuple<const ExecutionPlan&, speculative::PriceResources>{
+            instance_->program->plan(), instance_->program->price_resources()};
+    }
     [[nodiscard]] ExecutionCodec codec(const distributed::ExecutionTopology&) const;
     [[nodiscard]] std::unique_ptr<Instance> finish() &&;
 

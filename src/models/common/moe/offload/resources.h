@@ -106,6 +106,7 @@ public:
     void synchronize() const;
     [[nodiscard]] std::uint64_t uploaded_bytes() const noexcept;
     [[nodiscard]] ExpertCacheUsage cache_usage() const;
+    [[nodiscard]] std::optional<CpuFeatures> worker_features() const noexcept;
     [[nodiscard]] const Plan& plan() const;
 
 private:

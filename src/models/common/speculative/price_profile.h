@@ -6,6 +6,9 @@
 #include "runtime/contract/resources.h"
 
 namespace ninfer {
+// Emitted by the rank that observed execution; a legacy worker emits only a SHA-256.
+inline constexpr std::string_view rank_price_v4 = "v4:";
+
 // Path/ordinal aliases are replaced by loaded artifact and physical rank identity.
 // Chat templates and the observer affect input preparation / startup reporting, not
 // the fixed calibration rounds. Everything else, including GPU timing, is kept.

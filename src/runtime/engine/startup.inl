@@ -160,8 +160,10 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
         std::optional<DeviceMemorySnapshot> ready;
         try {
             auto control_plan = plan_session(startup.sequence);
-            if (needs_price_profile(options))
-                plan.price_profile = rank_price_profile(device, startup);
+            // The complete plan is about to be moved. Snapshot it now, but identify
+            // executable images and worker/storage resources only on the accepted program.
+            const auto profile = needs_price_profile(options) ? price_profile::digest(startup)
+                                                              : std::string{};
             instance.program = create_rank_program(instance.parameters, std::move(startup.sequence),
                                                    device, options.startup_observer,
                                                    models::GraphPreparationMode::Capture);
@@ -172,6 +174,9 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
             device.synchronize();
             ready = device_memory_snapshot(device.device());
             if (budget.fits(*ready)) {
+                if (!profile.empty())
+                    plan.price_profile = rank_price_profile(device, profile,
+                                                            instance.program->price_resources());
                 options.prefill_chunk                                      = startup.chunk;
                 options.context_cache.host_capacity_bytes                  = host_bytes;
                 memory.context_capacities                                  = {startup.capacity};

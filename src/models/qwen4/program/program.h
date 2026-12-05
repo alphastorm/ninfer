@@ -5,6 +5,7 @@
 #include "models/qwen4/work.h"
 #include "models/common/parallel_execution.h"
 #include "models/common/graph_preparation.h"
+#include "models/common/speculative/price_resources.h"
 
 namespace ninfer::models::qwen4 {
 namespace execution {
@@ -29,6 +30,7 @@ public:
 
     [[nodiscard]] SessionPlan session_plan() const;
     [[nodiscard]] const ExecutionPlan& plan() const;
+    [[nodiscard]] speculative::PriceResources price_resources() const;
     GraphPreparationSample prepare_execution(GraphPreparationMode = GraphPreparationMode::Complete);
     void release_execution();
     void validate_work(const Work&, runtime::FrameKind) const;

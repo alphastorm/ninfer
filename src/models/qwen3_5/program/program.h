@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/planning.h"
 #include "models/qwen3_5/work.h"
+#include "models/common/speculative/price_resources.h"
 
 #include <memory>
 #include <optional>
@@ -31,6 +32,7 @@ public:
     void drain();
 
     [[nodiscard]] RankMemoryUsage observe_resources() const;
+    [[nodiscard]] speculative::PriceResources price_resources() const;
     [[nodiscard]] std::optional<GraphMemorySummary> graph_memory_observation() const;
     void reset_measurement_peaks() noexcept;
 

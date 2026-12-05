@@ -74,11 +74,25 @@ ninfer_add_test(ninfer_speculative_round_plan_test
   LIBRARIES ninfer_model_control)
 ninfer_add_test(ninfer_speculative_controller_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_controller.cpp" LIBRARIES ninfer::json)
+# Same source and SONAME; only the effective compilation of these CPU-only DSOs differs.
+foreach(opt IN ITEMS 0 2)
+  add_library(ninfer_price_cpu_O${opt} SHARED "${PROJECT_SOURCE_DIR}/src/core/dtype.cpp")
+  ninfer_internal_includes(ninfer_price_cpu_O${opt})
+  target_compile_options(ninfer_price_cpu_O${opt} PRIVATE -O${opt})
+  set_target_properties(ninfer_price_cpu_O${opt} PROPERTIES OUTPUT_NAME ninfer_price_cpu
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/price-image-O${opt}")
+  add_dependencies(ninfer_speculative_controller_test ninfer_price_cpu_O${opt})
+  target_compile_definitions(ninfer_speculative_controller_test PRIVATE
+    PRICE_CPU_O${opt}="$<TARGET_FILE:ninfer_price_cpu_O${opt}>")
+endforeach()
 ninfer_add_test(ninfer_price_profile_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_price_profile.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/batch.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/speculative/round_plan.cpp"
   LIBRARIES ninfer_sha256 ninfer::json CUDA::cudart)
+ninfer_add_test(ninfer_price_files_test BOUNDED_HOST
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_price_files.cpp" LIBRARIES ninfer_sha256)
+target_link_options(ninfer_price_files_test PRIVATE "LINKER:--wrap=fstat" "LINKER:--wrap=ioctl")
 if(NINFER_ENABLE_DISTRIBUTED)
   target_link_libraries(ninfer_speculative_controller_test PRIVATE ninfer_model_control)
 else()

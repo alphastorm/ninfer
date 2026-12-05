@@ -616,6 +616,11 @@ void expanded_membership(std::shared_ptr<const glm::ModelDefinition> definition)
     require(f.session.physical_usage().state_objects == 0, "expanded membership retained State");
 }
 
+struct CalibrationClock : std::chrono::steady_clock {
+    static inline time_point current{};
+    static time_point now() { return current += std::chrono::microseconds(1); }
+};
+
 void calibrate_attention_owners(std::shared_ptr<const glm::ModelDefinition> definition) {
     Fixture f(std::move(definition));
     auto frontend           = glm::make_frontend(f.definition->resources(),
@@ -631,10 +636,17 @@ void calibrate_attention_owners(std::shared_ptr<const glm::ModelDefinition> defi
 
     std::vector<StartupStatus> phases;
     const StartupObserver observer{[&](const StartupEvent& event) {
-        if (event.phase == StartupPhase::SpeculativeCalibration) phases.push_back(event.status);
+        if (event.phase != StartupPhase::SpeculativeCalibration) return;
+        phases.push_back(event.status);
+        if (event.status == StartupStatus::Begin) CalibrationClock::current += std::chrono::hours(1);
     }};
-    const auto calibration =
-        rt::calibrate_speculative(instance, observer, f.session.calibration_constraints(), "aabbab");
+    const auto constraints = f.session.calibration_constraints();
+    const auto adaptive = rt::calibrate_speculative<CalibrationClock>(
+        instance, observer, constraints, rt::CalibrationMode::Adaptive, "aabbab");
+    require(!adaptive && !f.executor.bindings, "unpinned probes ignored the spent startup budget");
+    phases.clear();
+    const auto calibration = rt::calibrate_speculative<CalibrationClock>(
+        instance, observer, constraints, rt::CalibrationMode::Capture, "aabbab");
     const auto cost        = f.session.speculative_cost_summary();
     require(cost.fitted && cost.anchor_count && !cost.online_cell_count,
             "two-owner calibration did not fit from isolated probes");
