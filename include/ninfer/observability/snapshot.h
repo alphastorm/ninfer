@@ -198,6 +198,7 @@ struct SpeculativeStartupSummary {
     std::uint32_t calibration_contexts = 0;
     double calibration_seconds         = 0.0;
     std::vector<std::uint32_t> target_widths;
+    bool costs_pinned = false;
 };
 
 struct StartupReport {

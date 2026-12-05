@@ -153,10 +153,18 @@ are separate from the GPU Vision budget. Processor-specific media limits still a
 | `speculative.draft_tokens` | `--draft-tokens` | 0 when none; MTP 1..5; DFlash/DFlash2 1..15; DSpark 1..7 (default 7) | Startup draft window. Under `adaptive`, this is the maximum, and verification depth can vary by request and step |
 | `speculative.proposal_head` | `--proposal-head` | `full/optimized` / `full` | Draft head; requires a backend and the selected weights |
 | `speculative.length_policy` | `--spec-length-policy` | `default/adaptive/fixed` / `default` | `default` resolves to `fixed` for `ninfer` and `adaptive` for `ninfer-serve` and `ninfer_bench` |
+| `speculative.save_cost_table` | `--save-spec-cost-table` | New file / unset | Measure adaptive prices at startup, save the fit, and keep those prices fixed in this engine |
+| `speculative.cost_table` | `--spec-cost-table` | Existing file / unset | Use a saved fit instead of startup and online timing |
 
 With a speculative backend enabled, `adaptive` calibrates execution cost at startup
 (`calibrating speculative execution`) and can shorten or bypass verification. `fixed` skips
 that calibration and uses the configured window subject to request and capacity limits.
+To repeat greedy runs without timing-dependent verification geometry, run once with
+`--spec-length-policy adaptive --save-spec-cost-table costs.json`. Use `--spec-cost-table costs.json`
+instead of the save flag in subsequent runs with the same artifact and execution configuration.
+Requests still adapt to draft confidence, available capacity, and accepted tokens. Pinning does not
+promise identical results across different batch membership, hardware, or model builds. The table
+is optional; an incompatible or malformed input is an error, not a request to recalibrate.
 The [CLI guide](cli.md#speculative-decoding) describes model-specific backends and optimized heads.
 
 ## Generation defaults

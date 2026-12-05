@@ -5,6 +5,10 @@
 
 #include <array>
 
+namespace ninfer {
+struct EngineOptions;
+}
+
 namespace ninfer::models::speculative {
 
 namespace detail {
@@ -70,6 +74,8 @@ public:
     [[nodiscard]] const Features& weights() const noexcept { return weights_; }
 
     void fit(std::span<const TimedCostAnchor>, double elapsed_ms = 0.0);
+    void pin_startup_table(const EngineOptions&, std::span<const std::byte> artifact,
+                           std::span<const std::uint32_t> target_widths);
     [[nodiscard]] double base_predict_ms(const CostQuery&) const;
     [[nodiscard]] double predict_ms(const CostQuery&) const;
     void observe_retired_step(const CostQuery&, double total_ms);
@@ -99,6 +105,7 @@ private:
     CostModelConfig config_;
     std::vector<double> expert_counts_;
     Features weights_;
+    bool pinned_ = false;
     CostModelSummary calibration_;
     std::map<OnlineCellKey, OnlineCell> online_;
 };

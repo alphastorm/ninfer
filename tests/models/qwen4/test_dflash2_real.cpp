@@ -52,7 +52,9 @@ void check_speculation(const GenerationResult& result, std::size_t tokens) {
             "DFlash2 did not verify a proposal");
 }
 
-void replay_greedy(const std::filesystem::path& path, bool speculative) {
+void replay_greedy(const std::filesystem::path& path, std::string_view mode,
+                   const std::filesystem::path& table = {}) {
+    const bool speculative = mode != "replay-none";
     EngineOptions options;
     options.artifact_path                     = path;
     options.max_context                       = 8192;
@@ -65,7 +67,14 @@ void replay_greedy(const std::filesystem::path& path, bool speculative) {
     if (speculative)
         options.speculative = {SpeculativeBackend::DFlash2, 7, ProposalHead::Full,
                                SpeculativeLengthPolicy::Adaptive};
+    if (mode == "replay-save") options.save_speculative_cost_table = table;
+    if (mode == "replay-pinned") options.speculative_cost_table = table;
     Engine engine(options);
+    if (speculative) {
+        const auto& startup = engine.startup_report().speculative;
+        require(startup && startup->costs_pinned && startup->calibrated == (mode == "replay-save"),
+                "greedy replay used the wrong adaptive price source");
+    }
     PromptInput input;
     input.options.enable_thinking   = false;
     input.context_cache.session_key = "greedy-replay";
@@ -250,13 +259,15 @@ int main(int argc, char** argv) {
         const std::array<std::string_view, 4> modes{"full", "optimized", "eager", "adaptive"};
         if (argc == 1) {
             for (auto mode : modes) run(path, mode);
-        } else if (argc == 2 && (std::string_view(argv[1]) == "replay-none" ||
-                                std::string_view(argv[1]) == "replay-adaptive")) {
-            replay_greedy(path, std::string_view(argv[1]) == "replay-adaptive");
+        } else if (argc == 2 && std::string_view(argv[1]) == "replay-none") {
+            replay_greedy(path, argv[1]);
+        } else if (argc == 3 && (std::string_view(argv[1]) == "replay-save" ||
+                                 std::string_view(argv[1]) == "replay-pinned")) {
+            replay_greedy(path, argv[1], argv[2]);
         } else if (argc == 2 && std::ranges::find(modes, argv[1]) != modes.end()) {
             run(path, argv[1]);
         } else {
-            throw std::invalid_argument("expected full, optimized, eager, adaptive, replay-none or replay-adaptive");
+            throw std::invalid_argument("expected a DFlash2 test or greedy replay mode");
         }
         return 0;
     } catch (const std::exception& error) {

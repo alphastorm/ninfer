@@ -1,5 +1,7 @@
 #include "models/common/speculative/calibration.h"
 #include "models/common/speculative/controller.h"
+#include "ninfer/types.h"
+#include "fixtures/durable/posix_test.h"
 
 #include <algorithm>
 #include <cmath>
@@ -203,6 +205,27 @@ void cost_fit_and_online() {
     auto second_fit = SpeculativeCostModel(mtp.config);
     second_fit.fit(anchors);
     require(model.weights() == second_fit.weights(), "startup fit was nondeterministic");
+    {
+        durable_test::Temp dir;
+        EngineOptions options;
+        options.save_speculative_cost_table = dir.path / "prices.json";
+        const std::array artifact{std::byte{42}};
+        const std::array widths{1U, 4U, 8U};
+        second_fit.pin_startup_table(options, artifact, widths);
+        options.speculative_cost_table = std::exchange(options.save_speculative_cost_table, {});
+        SpeculativeCostModel loaded(mtp.config);
+        loaded.pin_startup_table(options, artifact, widths);
+        const auto price = model.predict_ms(q);
+        second_fit.observe_retired_step(q, .01 * price);
+        loaded.observe_retired_step(q, 100.0 * price);
+        require(second_fit.predict_ms(q) == price && loaded.predict_ms(q) == price &&
+                    loaded.weights() == model.weights(),
+                "measured prices did not round-trip or were changed by online timing");
+        try {
+            loaded.pin_startup_table(options, std::array{std::byte{43}}, widths);
+            throw std::runtime_error("accepted costs measured for another artifact");
+        } catch (const std::invalid_argument&) {}
+    }
     check_monotone(model);
     for (const auto batch : {8u, 16u})
         for (const auto depth : {0u, 1u, 3u, 7u})

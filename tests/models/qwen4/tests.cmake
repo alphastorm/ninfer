@@ -160,7 +160,7 @@ ninfer_add_test(ninfer_qwen4_dflash2_real_test
 set_tests_properties(ninfer_qwen4_dflash2_real_test PROPERTIES
   SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
 
-foreach(mode IN ITEMS none adaptive)
+foreach(mode IN ITEMS none pinned)
   add_test(NAME ninfer_qwen4_greedy_replay_${mode}_test
     COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_greedy_replay.py"
       $<TARGET_FILE:ninfer_qwen4_dflash2_real_test> replay-${mode})

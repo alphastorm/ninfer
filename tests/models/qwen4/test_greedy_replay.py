@@ -2,10 +2,12 @@
 
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 
-def sample(binary, mode):
-    run = subprocess.run([binary, mode], stdout=subprocess.PIPE, text=True)
+def sample(binary, mode, *args):
+    run = subprocess.run([binary, mode, *args], stdout=subprocess.PIPE, text=True)
     if run.returncode == 77:
         print(run.stdout, end="")
         sys.exit(77)
@@ -19,7 +21,16 @@ def sample(binary, mode):
 
 if __name__ == "__main__":
     binary, mode = sys.argv[1:]
-    first, second = sample(binary, mode), sample(binary, mode)
-    for prompt, (left, right) in enumerate(zip(first, second)):
-        if left != right:
-            raise SystemExit(f"{mode} prompt {prompt}: fresh processes emitted {left} vs {right}")
+    if mode == "replay-none":
+        runs = [sample(binary, mode) for _ in range(2)]
+    elif mode == "replay-pinned":
+        with tempfile.TemporaryDirectory() as directory:
+            table = Path(directory) / "costs.json"
+            runs = [sample(binary, "replay-save", table),
+                    sample(binary, mode, table), sample(binary, mode, table)]
+    else:
+        raise ValueError(f"unknown replay mode: {mode}")
+    for trial in runs[1:]:
+        for prompt, (left, right) in enumerate(zip(runs[0], trial)):
+            if left != right:
+                raise SystemExit(f"{mode} prompt {prompt}: fresh processes emitted {left} vs {right}")

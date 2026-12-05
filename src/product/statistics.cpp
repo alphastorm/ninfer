@@ -306,6 +306,7 @@ Json startup_resources_json(const EngineDescription& description, const StartupR
                                  {"length_policy", speculative_length_policy_name(s.length_policy)},
                                  {"draft_window", s.draft_window},
                                  {"calibrated", s.calibrated},
+                                 {"costs_pinned", s.costs_pinned},
                                  {"calibration_anchors", s.calibration_anchors},
                                  {"calibration_contexts", s.calibration_contexts},
                                  {"calibration_seconds", s.calibration_seconds},

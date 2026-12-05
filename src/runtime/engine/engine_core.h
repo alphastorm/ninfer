@@ -113,7 +113,7 @@ public:
         std::promise<std::optional<SpeculativeStartupSummary>> startup;
         auto started = startup.get_future();
         worker_ =
-            std::thread([this, spec = options.speculative, &observer = options.startup_observer,
+            std::thread([this, &options, &observer = options.startup_observer,
                          startup = std::move(startup)]() mutable {
                 try {
                     instance_.executor->bind_to_current_thread();
@@ -124,7 +124,7 @@ public:
                             std::fprintf(stderr, "warning: GPU keep-warm disabled: %s\n", error.what());
                         }
                     }
-                    auto summary = prepare_speculative_startup(spec, observer);
+                    auto summary = prepare_speculative_startup(options, observer);
                     StartupPhaseScope phase(observer, StartupPhase::EngineFinalize);
                     publish_runtime_stats();
                     phase.complete();
@@ -818,21 +818,36 @@ private:
     void worker_loop() noexcept;
 
     std::optional<SpeculativeStartupSummary>
-    prepare_speculative_startup(const SpeculativeOptions& options,
+    prepare_speculative_startup(const EngineOptions& engine,
                                 const StartupObserver& observer) {
+        const auto& options = engine.speculative;
+        const bool load = !engine.speculative_cost_table.empty();
+        const bool save = !engine.save_speculative_cost_table.empty();
+        if ((load && save) || ((load || save) && (options.backend == SpeculativeBackend::None ||
+                              options.length_policy != SpeculativeLengthPolicy::Adaptive)))
+            throw std::invalid_argument("choose one cost table input or output and an adaptive backend");
         if (options.backend == SpeculativeBackend::None) return {};
         SpeculativeStartupSummary summary{.backend       = options.backend,
                                           .length_policy = options.length_policy,
                                           .draft_window  = options.draft_tokens,
                                           .target_widths =
                                               instance_.session->decode_target_widths()};
-        if (options.length_policy == SpeculativeLengthPolicy::Adaptive) {
+        if (!load && options.length_policy == SpeculativeLengthPolicy::Adaptive) {
             if (const auto calibration = calibrate_speculative(instance_, observer)) {
                 summary.calibrated           = true;
                 summary.calibration_anchors  = calibration->anchors;
                 summary.calibration_contexts = calibration->contexts;
                 summary.calibration_seconds  = calibration->seconds;
             }
+        }
+        if (load || save) {
+            if constexpr (requires { instance_.definition->artifact_id(); }) {
+                instance_.session->startup_cost_model().pin_startup_table(
+                    engine, instance_.definition->artifact_id(), summary.target_widths);
+            } else {
+                throw std::logic_error("a speculative cost table requires an identified model");
+            }
+            summary.costs_pinned = true;
         }
         return summary;
     }

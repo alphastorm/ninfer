@@ -71,6 +71,10 @@ constexpr FieldSpec kFields[] = {
     {Field::SpecLengthPolicy, "speculative.length_policy", "--spec-length-policy", "",
      "default|adaptive|fixed", "Draft verification length policy; CLI fixed, serve adaptive.",
      Scope::Generation},
+    {Field::SpecCostTable, "speculative.cost_table", "--spec-cost-table", "", "FILE",
+     "Load immutable adaptive verification prices instead of measuring them."},
+    {Field::SpecSaveCostTable, "speculative.save_cost_table", "--save-spec-cost-table", "", "FILE",
+     "Write and pin the startup calibration result; the file must not already exist."},
     {Field::MediaCache, "media.cache_capacity", "--media-cache-capacity", "", "SIZE",
      "Retained media cache (1GiB); 0B disables reuse.", Scope::Generation,
      ConfigurationUnit::Bytes},
@@ -476,6 +480,8 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::CheckpointDirectory:
     case Field::ShutdownReport:
         return text(value, true);
+    case Field::SpecCostTable:
+    case Field::SpecSaveCostTable:
     case Field::ApiKeyFile: {
         auto path = text(value, true);
         if (path.find('\0') != path.npos) invalid("expected a path without NUL bytes");
