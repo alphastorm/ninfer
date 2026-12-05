@@ -222,10 +222,24 @@ int main(int argc, char** argv) try {
             auto g = generate(s, std::move(original), {}, name == "one" ? 1 : name == "wrap" ? 64 : 8,
                               true, name == "wrap");
             points = std::move(g.points);
-            auto lease = s.prepare_checkpoint_export(points, limits, ctx::ContextMemory::Device);
             Writer out(dir);
-            const auto stats = lease.write(out);
-            require(stats.points == points.size(), "export dropped private points");
+            {
+                auto lease = s.prepare_checkpoint_export(points, limits, ctx::ContextMemory::Device);
+                require(lease.write(out).points == points.size(), "export dropped private points");
+            }
+            require(!s.checkpoint_export_host_requirements(points).empty(), "expected missing Host replicas");
+            require(s.start_checkpoint_export_host_copy(points) == runtime::ContextStart::Started,
+                    "Host checkpoint copy not admitted");
+            const auto deadline = Clock::now() + std::chrono::minutes(3);
+            while (s.has_context_operation()) {
+                (void)s.poll(false);
+                require(Clock::now() < deadline, "held gate prevented accepted copy retirement");
+            }
+            require(s.checkpoint_export_host_requirements(points).empty(), "copy omitted required coverage");
+            Writer promoted;
+            auto host = s.prepare_checkpoint_export(points, limits, ctx::ContextMemory::Host);
+            (void)host.write(promoted);
+            require(promoted.inventory == out.inventory, "Host promotion changed native bytes");
         }
         Reader in(dir);
         auto set = ctx::durable::read_index(in, limits);
@@ -273,11 +287,17 @@ int main(int argc, char** argv) try {
             Reader restore(dir);
             auto op = s.prepare_checkpoint_import(ctx::durable::read_index(restore, limits), limits);
             op.fill(restore);
+            std::vector<runtime::PrefixId> staged_prefixes;
             for (const auto& p : op.stage()) {
-                require(!s.valid_checkpoint(p.handle), "provisional point published");
+                require(p.prefix.owner && !s.valid_checkpoint(p.handle),
+                        "staging did not retain an unpublished exact prefix");
                 points.push_back(p.handle);
+                staged_prefixes.push_back(p.prefix);
             }
             require(s.commit_import(op), "verified import did not commit");
+            for (std::size_t i = 0; i < points.size(); ++i)
+                require(s.checkpoint_prefix(points[i]) == staged_prefixes[i],
+                        "published exact prefix differs from staged adoption");
             Writer out;
             auto lease = s.prepare_checkpoint_export(points, limits, ctx::ContextMemory::Host);
             (void)lease.write(out);

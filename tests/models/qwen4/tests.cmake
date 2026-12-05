@@ -43,6 +43,9 @@ set_tests_properties(ninfer_qwen4_state_layout_test PROPERTIES ENVIRONMENT "CUDA
 ninfer_add_test(ninfer_qwen4_durable_metadata_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_durable_metadata.cpp"
   LIBRARIES ninfer_model_execution)
+ninfer_add_test(ninfer_qwen4_durable_host_copy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_durable_host_copy.cpp"
+  LIBRARIES ninfer_model_control)
 ninfer_add_test(ninfer_qwen4_durable_transfer_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_durable_transfer.cpp"
   LIBRARIES ninfer_model_execution)
@@ -50,7 +53,7 @@ ninfer_test_interpose(ninfer_qwen4_durable_transfer_test cudaGetDeviceCount cuda
   cudaGetDevice cudaSetDeviceFlags cudaGetDeviceProperties_v2 cudaStreamCreateWithFlags
   cudaStreamIsCapturing cudaStreamGetDevice cudaStreamDestroy cudaMalloc cudaMallocHost
   cudaFree cudaFreeHost cudaMemcpyAsync cudaStreamSynchronize)
-set_tests_properties(ninfer_qwen4_durable_metadata_test ninfer_qwen4_durable_transfer_test
+set_tests_properties(ninfer_qwen4_durable_metadata_test ninfer_qwen4_durable_host_copy_test ninfer_qwen4_durable_transfer_test
   PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
 
 add_executable(ninfer_qwen4_durable_restart "${CMAKE_CURRENT_LIST_DIR}/test_durable_restart.cpp")

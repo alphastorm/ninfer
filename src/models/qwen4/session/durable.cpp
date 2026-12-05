@@ -4,6 +4,7 @@
 #include "models/qwen4/session/internal.h"
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace ninfer::models::qwen4 {
 namespace {
@@ -32,17 +33,62 @@ const DurableNativeLayout& layout(const detail::SessionImpl& s) {
     return *s.plan.checkpoint_layout;
 }
 
+bool producer_busy(const detail::SessionImpl& s) {
+    return s.operation || s.pause_reservation || s.compute || s.scoring || s.release_ticket ||
+           s.directory.maintenance_active();
+}
+
 std::unique_ptr<DurableTransfer> borrow(detail::SessionImpl& s, const DurableLimits& limits) {
     if (s.checkpoint_cleanup_pending || !s.executor)
         throw codec::Error(DurableReason::Cancelled, "Qwen4 session is stopping");
-    if (s.operation || s.pause_reservation || s.compute || s.scoring || s.release_ticket ||
-        s.directory.maintenance_pending())
+    if (producer_busy(s))
         throw codec::Error(DurableReason::TransactionBusy, "checkpoint requires retired producers");
     auto rank = s.plan.checkpoint_rank.lock();
     if (!rank) throw codec::Error(DurableReason::Cancelled, "local checkpoint rank has retired");
     return rank->borrow(limits.staging_bytes);
 }
 
+} // namespace
+
+detail::CheckpointHostCopy detail::CheckpointHostCopy::quote(
+        const context::ContextDirectory& directory, const Checkpoints& checkpoints,
+        std::span<const CheckpointHandle> handles) {
+    if (handles.empty() || handles.size() > kDurableMaxPoints)
+        throw codec::Error(DurableReason::MetadataLimit, "invalid private checkpoint count");
+    CheckpointHostCopy out;
+    out.demand.kv_pages.resize(directory.pool_count());
+    std::array<std::unordered_set<std::uint32_t>, 2> missing_pages;
+    for (auto h : handles) {
+        if (!checkpoints.valid(h))
+            throw codec::Error(DurableReason::SessionNotIndexed, "private checkpoint retired");
+        const auto& c = checkpoints.at(h);
+        if (c.role == CheckpointRole::SharedPrefix)
+            throw codec::Error(DurableReason::InvalidIndex, "checkpoint is not a private point");
+        const auto image = c.snapshot.continuation().image;
+        if (!directory.states().host_resident(image) &&
+            std::find(out.images.begin(), out.images.end(), image) == out.images.end())
+            out.images.push_back(image);
+        for (std::uint16_t i = 0; i < directory.pool_count(); ++i) {
+            const auto& prefix = c.snapshot.prefix(i);
+            const auto& pool = directory.pool(i);
+            auto remaining = prefix.frontier();
+            for (unsigned j = 0; remaining; ++j) {
+                const auto page = pool.histories().logical_page(prefix.history(), j);
+                const auto columns = std::min<std::uint32_t>(remaining, kPagedKVPageSize);
+                remaining -= columns;
+                if (!pool.pages().host_covers(page, 0, columns) &&
+                    missing_pages[i].insert(page.index).second)
+                    out.pages[i].push_back(page);
+            }
+        }
+    }
+    out.demand.state_images = out.images.size();
+    for (std::uint16_t i = 0; i < directory.pool_count(); ++i)
+        out.demand.kv_pages[i] = out.pages[i].size();
+    return out;
+}
+
+namespace {
 DurableModelPolicy policy(const detail::SessionImpl& s) {
     const auto& c = s.definition->config();
     return {s.shape.max_context, s.definition->resources().text.public_token_count, c.text.eos,
@@ -101,6 +147,65 @@ struct CheckpointExport::Impl {
     std::optional<DurableIo> io;
     std::optional<codec::ExportPlan> plan;
 };
+
+Session::HostRequirement
+Session::checkpoint_export_host_requirements(std::span<const CheckpointHandle> handles) const {
+    (void)layout(*impl_);
+    return detail::CheckpointHostCopy::quote(impl_->directory, impl_->checkpoints, handles).demand;
+}
+
+std::optional<context::ContextTransaction>
+detail::CheckpointHostCopy::prepare(context::ContextDirectory& directory) const {
+    if (demand.empty()) return {};
+    for (std::uint16_t i = 0; i < directory.pool_count(); ++i) {
+        const auto& store = directory.pool(i).pages();
+        for (auto page : pages[i]) {
+            // The ordinary backup borrows the full current physical page. If a writer or
+            // an old Host reader still owns it, use the exporter's protected-prefix path.
+            if (!store.can_pin_source(page) ||
+                !store.device_covers(page, 0, store.required_columns(page)) ||
+                (store.host_resident(page) && !store.can_drop_host_replica(page, 0)))
+                return {};
+        }
+    }
+    ContextDemand placement;
+    auto targets = placement.add_host(demand);
+    auto reserved = directory.try_reserve_optional(placement);
+    if (!reserved) return {};
+    auto migration = directory.begin_transaction();
+    if (targets.state.valid()) {
+        auto records = reserved->take(targets.state);
+        for (auto image : images) {
+            auto transfer = directory.states().reserve_device_to_host(image, records.split(1));
+            if (!transfer) return {};
+            migration.add_state_copy(std::move(*transfer), true);
+        }
+    }
+    for (std::uint16_t i = 0; i < directory.pool_count(); ++i)
+        if (!pages[i].empty())
+            migration.add_backups(i, pages[i], reserved->take(targets.histories[i]), false);
+    return migration;
+}
+
+runtime::ContextStart
+Session::start_checkpoint_export_host_copy(std::span<const CheckpointHandle> handles) {
+    auto& s = *impl_;
+    (void)layout(s);
+    if (producer_busy(s)) return ContextStart::Deferred;
+    const auto missing = detail::CheckpointHostCopy::quote(s.directory, s.checkpoints, handles);
+    auto frame = s.executor->try_reserve(runtime::FrameKind::Context);
+    if (!frame) return ContextStart::Deferred;
+    auto migration = missing.prepare(s.directory);
+    if (!migration) return ContextStart::Stale;
+    detail::MaintenanceOperation action;
+    action.checkpoint_sources.reserve(handles.size());
+    for (auto h : handles) action.checkpoint_sources.push_back(s.checkpoints.lease(h));
+    s.operation = std::make_unique<detail::ContextOperation>(std::move(*migration), std::move(action),
+                                                             std::move(*frame));
+    try { s.submit_context(); }
+    catch (...) { s.cancel_operation(); throw; }
+    return ContextStart::Started;
+}
 
 CheckpointExport::CheckpointExport(std::unique_ptr<Impl> p) : impl_(std::move(p)) {}
 CheckpointExport::CheckpointExport(CheckpointExport&&) noexcept = default;
@@ -201,7 +306,7 @@ CheckpointImport Session::prepare_checkpoint_import(DurableCheckpointSet set,
     for (const auto& p : set.points) {
         auto h = s.checkpoints.reserve();
         if (!h) throw codec::Error(DurableReason::Capacity, "no provisional checkpoint slot");
-        op->adoption.push_back({*h, p.role, p.origin, {}, p.main_frontier});
+        op->adoption.push_back({*h, p.role, p.origin, {}, {}, p.main_frontier});
         op->metadata.push_back(metadata(p));
     }
     op->plan.emplace(codec::prepare_import(s.directory, s.prefixes, prefix_domain(s.shape),
@@ -229,6 +334,7 @@ std::span<const DurableAdoption> CheckpointImport::stage() {
     for (std::size_t i = 0; i < native.size(); ++i) {
         auto& point = native[i];
         auto& item = op.adoption[i];
+        item.prefix = point.identity.id();
         item.key = point.identity.key();
         op.records.push_back({detail::Snapshot(states, {point.image, op.metadata[i]},
                                                std::move(point.histories), std::move(point.identity)),

@@ -59,6 +59,16 @@ struct Checkpoint {
 
 using Checkpoints = context::CheckpointStore<Checkpoint>;
 
+// A worker-turn quote; prepare immediately or quote again after yielding.
+struct CheckpointHostCopy {
+    context::HostWriteRequirements demand;
+    std::vector<Image> images;
+    std::array<std::vector<context::PageId>, 2> pages;
+    static CheckpointHostCopy quote(const context::ContextDirectory&, const Checkpoints&,
+                                    std::span<const CheckpointHandle>);
+    [[nodiscard]] std::optional<context::ContextTransaction> prepare(context::ContextDirectory&) const;
+};
+
 struct PreparedCheckpoint {
     Checkpoints::Reservation record;
     context::PrefixRef identity;
@@ -181,6 +191,7 @@ struct DemoteOperation {
 
 struct MaintenanceOperation {
     static constexpr auto kind = ContextOperationKind::Maintenance;
+    std::vector<Checkpoints::Lease> checkpoint_sources;
 };
 
 struct ContextOperation {

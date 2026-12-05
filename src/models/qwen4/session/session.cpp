@@ -464,7 +464,7 @@ void Session::supply(runtime::ExecutionTicket ticket, runtime::DecisionInput&& i
     impl_->executor->supply(ticket, std::move(input));
 }
 
-std::optional<SessionEvent> Session::poll() {
+std::optional<SessionEvent> Session::poll(bool admit_new_maintenance) {
     try {
         auto& p = *impl_;
         for (;;) {
@@ -473,8 +473,9 @@ std::optional<SessionEvent> Session::poll() {
                 p.events.pop_front();
                 return event;
             }
-            if (p.pending_maintenance) (void)p.try_pending_maintenance();
-            p.submit_releases();
+            if (admit_new_maintenance && p.pending_maintenance) (void)p.try_pending_maintenance();
+            if (admit_new_maintenance || (p.scoring && p.scoring->finishing))
+                p.submit_releases();
             auto event = p.executor->poll();
             if (!event) return {};
             std::visit(

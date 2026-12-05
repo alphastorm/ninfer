@@ -10,6 +10,7 @@ struct DurableAdoption {
     context::CheckpointHandle handle;
     runtime::DurablePointRole role;
     runtime::DurablePointOrigin origin;
+    runtime::PrefixId prefix;
     runtime::PrefixKey key;
     std::uint32_t frontier;
 };

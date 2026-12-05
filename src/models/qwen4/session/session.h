@@ -379,6 +379,11 @@ public:
     [[nodiscard]] bool revoke_snapshot(ResumeState&) noexcept;
     [[nodiscard]] std::size_t host_bytes_released(std::span<const CheckpointHandle>) const;
     using HostRequirement = context::HostWriteRequirements;
+    [[nodiscard]] HostRequirement
+    checkpoint_export_host_requirements(std::span<const CheckpointHandle>) const;
+    // Copy missing replicas only. No device eviction, victim selection or compaction.
+    [[nodiscard]] runtime::ContextStart
+    start_checkpoint_export_host_copy(std::span<const CheckpointHandle>);
     [[nodiscard]] runtime::PauseCostQuote
     pause_cost(SequenceHandle, const PauseOption&, std::span<const CheckpointHandle> sources,
                std::span<const CheckpointHandle> victims = {}) const;
@@ -464,7 +469,7 @@ public:
     start_control(std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t stride);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_score(qwen::PreparedPrompt&&,
                                                                       std::uint32_t first_target);
-    [[nodiscard]] std::optional<SessionEvent> poll();
+    [[nodiscard]] std::optional<SessionEvent> poll(bool admit_new_maintenance = true);
     void supply(runtime::ExecutionTicket, runtime::DecisionInput&&);
     [[nodiscard]] CommitResult commit(PendingBatch&&, std::span<const runtime::CommitDecision>);
     [[nodiscard]] DiscardResult discard(PendingBatch&&) noexcept;
