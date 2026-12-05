@@ -267,6 +267,7 @@ void EngineCore<Instance>::resolve_context_progress(
             cumulative_stats_.reused_prompt_tokens += control.summary.reused_prompt_tokens;
             cumulative_stats_.prompt_tokens += control.summary.prompt_tokens;
             cumulative_stats_.last_selected_frontier_tokens = control.summary.reused_prompt_tokens;
+            cumulative_stats_.last_selected_reuse_path      = control.source.reuse_path();
             // Generation start was published when the first binding obtained its resources.
         }
         finish_engine_phase(boundary, EngineHostPhase::Boundary);
@@ -1362,8 +1363,16 @@ void EngineCore<Instance>::worker_loop() noexcept {
             std::unique_lock lock(queue_mutex_);
             if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
                 !execution_outstanding()) {
-                queue_cv_.wait(lock,
-                               [&] { return stopping_ || !pending_.empty() || measurement_; });
+                const auto wake = [&] { return stopping_ || !pending_.empty() || measurement_; };
+                if (idle_gpu_) {
+                    warm_window_.idle(Clock::now, wake, [&] {
+                        if (idle_gpu_->pulse()) return true;
+                        std::fprintf(stderr, "warning: GPU keep-warm disabled after CUDA failure\n");
+                        idle_gpu_.reset();
+                        return false;
+                    }, [&](auto deadline) { queue_cv_.wait_until(lock, deadline, wake); });
+                }
+                queue_cv_.wait(lock, wake);
             }
             if (stopping_) {
                 lock.unlock();

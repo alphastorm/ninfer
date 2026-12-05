@@ -41,6 +41,10 @@ public:
 
     void bind_to_current_thread() override { worker_->bind_to_current_thread(); }
 
+    std::unique_ptr<GpuKeepWarm> open_idle_gpu() const override {
+        return std::make_unique<GpuKeepWarm>();
+    }
+
     [[nodiscard]] SessionEpoch epoch() const noexcept override { return epoch_; }
 
     [[nodiscard]] ExecutionCapacity capacity() const noexcept override { return pool_.capacity(); }

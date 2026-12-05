@@ -10,6 +10,9 @@
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/speculative_calibration.h"
 #include "runtime/engine/generation_budget.h"
+#include "runtime/engine/idle_warm_window.h"
+#include "runtime/executor/gpu_keep_warm.h"
+#include "text/grammar.h"
 #include "runtime/executor/contract.h"
 #include "runtime/executor/measurement.h"
 #include "runtime/observability/snapshot.h"
@@ -72,6 +75,7 @@ public:
                                      ? 0
                                      : options.speculative.draft_tokens),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
+          warm_window_(std::chrono::milliseconds(options.gpu_keep_warm_ms)),
           resources_(options.context_cache.enabled, std::move(context_cost)),
           slots_(max_concurrency_), capture_decisions_(max_concurrency_),
           execution_decisions_(max_concurrency_), control_executed_(max_concurrency_),
@@ -112,16 +116,25 @@ public:
                          startup = std::move(startup)]() mutable {
                 try {
                     instance_.executor->bind_to_current_thread();
+                    if (warm_window_.enabled()) {
+                        try {
+                            idle_gpu_ = instance_.executor->open_idle_gpu();
+                        } catch (const std::runtime_error& error) {
+                            std::fprintf(stderr, "warning: GPU keep-warm disabled: %s\n", error.what());
+                        }
+                    }
                     auto summary = prepare_speculative_startup(spec, observer);
                     StartupPhaseScope phase(observer, StartupPhase::EngineFinalize);
                     publish_runtime_stats();
                     phase.complete();
                     startup.set_value(std::move(summary));
                 } catch (...) {
+                    idle_gpu_.reset();
                     startup.set_exception(std::current_exception());
                     return;
                 }
                 worker_loop();
+                idle_gpu_.reset();
             });
         try {
             speculative_startup_ = started.get();
@@ -774,6 +787,8 @@ private:
     const std::uint32_t speculative_positions_;
     std::optional<SpeculativeStartupSummary> speculative_startup_;
     const std::chrono::milliseconds pending_timeout_;
+    IdleWarmWindow warm_window_;
+    std::unique_ptr<GpuKeepWarm> idle_gpu_;
     ResourceManagement resources_;
     PlacementId next_placement_tie_;
 

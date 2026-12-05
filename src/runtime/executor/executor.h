@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/executor/execution_pool.h"
+#include "runtime/executor/gpu_keep_warm.h"
 #include "runtime/executor/measurement.h"
 #include "runtime/observability/execution.h"
 #include "ninfer/types.h"
@@ -21,6 +22,10 @@ public:
 
     virtual ~Executor()                                                              = default;
     virtual void bind_to_current_thread()                                            = 0;
+    // The coordinator of a distributed executor has no bound GPU.
+    virtual std::unique_ptr<GpuKeepWarm> open_idle_gpu() const {
+        throw std::runtime_error("GPU keep-warm requires a local executor");
+    }
     [[nodiscard]] virtual SessionEpoch epoch() const noexcept                        = 0;
     [[nodiscard]] virtual ExecutionCapacity capacity() const noexcept                = 0;
     [[nodiscard]] virtual std::optional<ExecutionReservation> try_reserve(FrameKind) = 0;
