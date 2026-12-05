@@ -919,6 +919,26 @@ int test_stream_response() {
             tool_delta["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "Edit" &&
             parse_sse(tool_finish[0])["choices"][0]["finish_reason"] == "tool_calls",
         "stream encoder owns stable OpenAI tool-call shape");
+    OpenAIChatStream custom_stream(identity(), false);
+    (void)custom_stream.start();
+    GenerationOutcome custom_outcome;
+    const std::string raw = "print(42)\n";
+    custom_outcome.tool_calls.push_back({.name = "eval", .arguments_json = raw, .kind = ToolKind::Custom});
+    const auto aggregate = Json::parse(make_chat_completion_response(identity(), custom_outcome));
+    const auto& custom_call = aggregate.at("choices").at(0).at("message").at("tool_calls").at(0);
+    auto replay = base_request();
+    replay["messages"].push_back({{"role", "assistant"}, {"content", nullptr}, {"tool_calls", Json::array({custom_call})}});
+    const auto history = parse(replay);
+    const auto& parsed_call = history.generation.messages.back().tool_calls.at(0);
+    std::string input;
+    for (const auto& wire : emit_tools(custom_stream, custom_outcome.tool_calls)) {
+        const auto event = parse_sse(wire);
+        const auto& delta = event.at("choices").at(0).at("delta").at("tool_calls").at(0);
+        input += delta.at("custom").at("input").get<std::string>();
+    }
+    (void)custom_stream.finish(custom_outcome);
+    failures += check(custom_call.at("type") == "custom" && parsed_call.kind == ToolKind::Custom &&
+        parsed_call.arguments_json == raw && input == raw, "chat custom aggregate, SSE and replay disagree on raw input");
     OpenAIChatStream interrupted(identity(), false);
     (void)interrupted.start();
     tool_outcome.finish_reason = ninfer::FinishReason::OutputLimit;

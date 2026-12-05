@@ -344,7 +344,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         storage.enabled = request.store;
         try {
             commit_stored_response(openai_responses_store_, std::move(storage), id, response->body,
-                                   std::move(response->output_history), prepared.preserve_thinking, outcome.stats.engine_request_id);
+                                   std::move(response->output_history), prepared.preserve_thinking,
+                                   aggregate.stats.engine_request_id);
         } catch (const ApiException& exception) {
             const ApiError error = responses_error(exception.error());
             lifecycle->response_failure(

@@ -874,10 +874,11 @@ int main() {
 
     const OperationalRecord internal_failure = render_request_failure(
         context,
-        make_internal_request_failure(RequestFailurePhase::Generation, "sentinel-internal-detail"));
+        make_internal_request_failure(RequestFailurePhase::Generation, "sentinel-internal-detail\nsecond line"));
     failures +=
         check(internal_failure.severity == OperationalSeverity::Error &&
-                  internal_failure.message.find("sentinel-internal-detail") != std::string::npos,
+                  internal_failure.message.find("sentinel-internal-detail") != std::string::npos &&
+                  internal_failure.message.find('\n') == std::string::npos,
               "operational internal failure lost its diagnostic cause");
     const OperationalRecord disconnected = render_request_failure(
         context, make_client_disconnected_failure(RequestFailurePhase::Transport));
