@@ -14,6 +14,9 @@ endif()
 add_library(ninfer_sha256 STATIC sha256.cpp sha256_x86.cpp)
 ninfer_internal_includes(ninfer_sha256)
 
+add_library(ninfer_durable_io STATIC io/durable_file.cpp)
+ninfer_internal_includes(ninfer_durable_io)
+
 add_library(ninfer_core SHARED
   arena.cpp
   build_info.cpp

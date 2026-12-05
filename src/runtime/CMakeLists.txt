@@ -1,3 +1,9 @@
+add_library(ninfer_checkpoint_io STATIC
+  contract/checkpoint_io.cpp
+  platform/linux/io_uring_checkpoint_backend.cpp)
+ninfer_internal_includes(ninfer_checkpoint_io)
+target_link_libraries(ninfer_checkpoint_io PUBLIC ninfer_durable_io Threads::Threads)
+
 add_library(ninfer_runtime_support STATIC
   engine/context_cache/context_cost.cpp
   engine/context_cache/context_cost_defaults.cpp

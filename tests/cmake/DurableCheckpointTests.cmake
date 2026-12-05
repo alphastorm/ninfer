@@ -1,0 +1,34 @@
+ninfer_add_test(ninfer_durable_file_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../io/test_durable_file.cpp"
+  LIBRARIES ninfer_durable_io)
+target_link_options(ninfer_durable_file_test PRIVATE
+  "LINKER:--wrap=write,--wrap=close,--wrap=fsync,--wrap=renameat")
+
+foreach(part IN ITEMS backend read_queue)
+  ninfer_add_test(ninfer_io_uring_checkpoint_${part}_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_io_uring_checkpoint_${part}.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/platform/linux/io_uring_checkpoint_backend.cpp"
+    LIBRARIES ninfer_checkpoint_io)
+  target_compile_definitions(ninfer_io_uring_checkpoint_${part}_test PRIVATE NINFER_IO_URING_TESTING=1)
+  set_tests_properties(ninfer_io_uring_checkpoint_${part}_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 5)
+endforeach()
+
+add_library(ninfer_durable_test_responses STATIC "${PROJECT_SOURCE_DIR}/src/serve/openai_responses_store.cpp")
+ninfer_test_includes(ninfer_durable_test_responses)
+target_link_libraries(ninfer_durable_test_responses PRIVATE ninfer::json)
+
+foreach(part IN ITEMS session_checkpoint_store session_checkpoint_export session_checkpoint_service
+                      durable_responses automatic_checkpoint_queue checkpoint_policy)
+  ninfer_add_test(ninfer_${part}_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_${part}.cpp"
+    LIBRARIES ninfer_checkpoint_store ninfer_durable_test_responses)
+  set_tests_properties(ninfer_${part}_test PROPERTIES TIMEOUT 8)
+endforeach()
+ninfer_bounded_host_test(ninfer_automatic_checkpoint_queue_test ninfer_automatic_checkpoint_queue_test)
+foreach(part IN ITEMS session_checkpoint_store session_checkpoint_service)
+  ninfer_bounded_host_test(ninfer_${part}_test ninfer_${part}_test)
+  target_link_options(ninfer_${part}_test PRIVATE
+    "LINKER:--wrap=write,--wrap=close,--wrap=fsync,--wrap=renameat")
+endforeach()
+add_test(NAME ninfer_durable_contracts_test COMMAND ${Python3_EXECUTABLE} -B
+  "${CMAKE_CURRENT_LIST_DIR}/../test_durable_contracts.py" $<TARGET_FILE:ninfer_session_checkpoint_export_test>)
