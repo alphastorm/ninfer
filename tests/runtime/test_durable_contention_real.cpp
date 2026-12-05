@@ -133,7 +133,9 @@ void fragment(std::uint64_t host_bytes) {
     bool reclaimed = false, staged = false;
     // Alternating sizes leave private Host holders of different physical extents. Replacing
     // a stored turn removes its durable name, not its independently retained cache points.
-    constexpr std::array<unsigned, 12> lengths{48, 1200, 192, 1600, 72, 600, 144, 1400, 240, 900, 96, 1700};
+    // The last turn needs a second Host KV block even after redundant replicas are released.
+    constexpr std::array<unsigned, 13> lengths{
+        48, 1200, 192, 1600, 72, 600, 144, 1400, 240, 900, 96, 1700, 7100};
     for (unsigned i = 0; i < lengths.size(); ++i) {
         std::string text = "case " + std::to_string(i);
         for (unsigned t = 0; t < lengths[i]; ++t) text += " sample";
@@ -153,7 +155,8 @@ void fragment(std::uint64_t host_bytes) {
                    save.reclaim.host_shortage == DurableHostShortage::HostCapacity);
         if (reclaimed && staged) break;
     }
-    require(reclaimed && staged, "geometry did not produce both measured recovery and a residual staged fallback");
+    require(reclaimed, "fragmented Host arena did not exercise measured recovery");
+    require(staged, "fragmented Host arena did not exercise residual staged fallback");
 }
 } // namespace
 int main(int argc, char** argv) {
