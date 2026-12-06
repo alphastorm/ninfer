@@ -268,6 +268,75 @@ void shutdown_reconciles_eviction() {
           "Stop counted a generation evicted by a subsequent successful final save");
 }
 
+void shutdown_report_durability() {
+    Temp temp;
+    const auto directory = std::filesystem::canonical(temp.path);
+    constexpr std::string_view temporary_name = ".shutdown-", report_name = "stop.json";
+    const auto temporary_prefix = directory / temporary_name;
+    const auto report_path = directory / report_name;
+    Authority owner; // No session can cause an independent Stop refusal.
+    sv::SessionCheckpointStore store(store_options(directory), identity(), std::make_shared<FileReadQueue>());
+    sv::SessionCheckpointServiceOptions options{
+        .principal_scope = principal, .shutdown_report = report_path, .shutdown_launch_id = "faulted"};
+
+    struct Step { Fault operation; std::string_view name; bool directory_sync = false; };
+    struct Injection {
+        const Step& step;
+        std::string_view temporary_prefix, report_name, directory;
+        bool closed_temporary = false, renamed = false, hit = false;
+
+        int fail(Fault op, std::string_view path) {
+            const bool temporary = path.starts_with(temporary_prefix);
+            if (op == Fault::Close && temporary) closed_temporary = true;
+            // The rename wrapper passes only the destination basename.
+            const bool report = closed_temporary && path == report_name;
+            if (op == Fault::AfterRename && report) renamed = true;
+            if (op != step.operation) return 0;
+            const bool matches = step.directory_sync ? renamed && path == directory
+                               : op == Fault::BeforeRename ? report : temporary;
+            if (!matches) return 0;
+            hit = true;
+            return EIO;
+        }
+    };
+    static thread_local Injection* active = nullptr;
+
+    // Directory sync is last: the renamed report may already be visible.
+    for (const auto& step : {Step{Fault::Write, "write"}, Step{Fault::Sync, "file sync"},
+                            Step{Fault::Close, "close"}, Step{Fault::BeforeRename, "before rename"},
+                            Step{Fault::Sync, "directory sync", true}}) {
+        const auto expect = [&step](bool condition, std::string_view message) {
+            if (!condition) throw std::runtime_error(std::string(step.name) + ": " + std::string(message));
+        };
+        sv::SessionCheckpointService service(store, owner.bind(), options, [](const Json&) { return true; });
+        Injection fault{step, temporary_prefix.native(), report_name, directory.native()};
+        active = &fault;
+        hook.store(+[](Fault op, std::string_view path) { return active ? active->fail(op, path) : 0; });
+        const bool complete = service.final_save();
+        hook.store(nullptr);
+        active = nullptr;
+
+        expect(fault.hit, "shutdown report fault was not reached");
+        expect(!complete, "Stop succeeded despite a shutdown report fault");
+        for (const auto& entry : std::filesystem::directory_iterator(directory))
+            expect(!entry.path().filename().native().starts_with(temporary_name), "shutdown report temporary was left behind");
+        const bool visible = std::filesystem::exists(report_path);
+        if (step.directory_sync)
+            std::cout << "shutdown report visible after directory sync fault: " << (visible ? "yes" : "no") << '\n';
+        else
+            expect(!visible, "shutdown report was published despite a fault before rename");
+        expect(!service.final_save(), "Stop did not retain the cached failure");
+    }
+
+    options.shutdown_launch_id = "clean";
+    sv::SessionCheckpointService service(store, owner.bind(), options, [](const Json&) { return true; });
+    check(service.final_save(), "unfaulted Stop failed to write its shutdown report");
+    const auto report = Json::parse(read(report_path));
+    check(report.at("artifact_type") == "ninfer_serve_shutdown_report" && report.at("schema_version") == 1 &&
+          report.at("launch_id") == options.shutdown_launch_id && report.at("complete") == true &&
+          report.at("refused") == 0, "unfaulted Stop did not write a new complete shutdown report");
+}
+
 int fail_published_sync(Fault op, std::string_view path) {
     if (op == Fault::AfterRename && path == "current")
         hook.store(+[](Fault op, std::string_view path) { return op == Fault::Sync && path.ends_with(session) ? EIO : 0; });
@@ -2857,6 +2926,7 @@ int main(int argc, char** argv) {
                     for (bool stale : {false, true}) mixed_closure_trace(first, stale);
             } else if (name == "abandoned") receipted_pressure_and_stop(false);
             else if (name == "stop") receipted_pressure_and_stop(true);
+            else if (name == "shutdown_report_durability") shutdown_report_durability();
             else if (name == "ingress_stop") receipted_pressure_and_stop(true,true);
             else if (name == "delete_last_name" || name == "delete_replay_name") delete_named(name == "delete_replay_name");
             else if (name == "eviction_before_ack" || name == "eviction_after_ack") evicted_name(name=="eviction_before_ack");
