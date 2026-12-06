@@ -999,12 +999,20 @@ void withdrawn_receipt_trace(Reason initial, Reason retry, bool signal_in_retry,
     observer.await(*service, Outcome::Settled, retry, session, "resp-a", endpoint.witness(service));
     check(attempts == exhausted + 1 && receipts == 1 && signals_ok,
           "progress across exhaustion and its receipt did not buy exactly one final retry");
+    const auto before = attempts.load();
     await_probe = can_probe;
     const bool saved = service->save(session).at("committed") == true;
     await_probe = false;
     check(saved && service->pin_recoverable(session, "resp-a").proof,
           "same-turn explicit save did not provide exact coverage");
     observer.await_saved(*service);
+    // Drain any recovery probe that the commit started before published()
+    // superseded it. Keep this tag distinct from the verifier's numeric fences.
+    rt::PressureCheckpointVictim fence{"fence", "explicit-save"};
+    service->save_before_eviction(std::span(&fence, 1));
+    check(observer.verifier_fence.try_acquire_for(std::chrono::seconds(2)), "missing explicit save fence");
+    const auto probes = attempts - before;
+    check(probes <= 1, "explicit save started more than one recovery probe");
     if (quota_evict) check(service->save(foreign).at("committed") == true, "quota replacement did not commit");
     else check(service->erase(session).erased, "explicit erase did not commit");
     check(!service->pin_recoverable(session, "resp-a").proof, "stale current survived disk removal");
@@ -1016,7 +1024,7 @@ void withdrawn_receipt_trace(Reason initial, Reason retry, bool signal_in_retry,
     endpoint.verify(observer);
     check(endpoint.reclaim() == rt::ReclaimProgress::Protected && !endpoint.native.cache.waiting_for_checkpoint &&
           endpoint.native.program.valid_checkpoint(endpoint.point) && endpoint.native.program.released.empty() &&
-          receipts == 1 && attempts == exhausted + 2, "invalidated publication refunded a receipt or lost the endpoint");
+          receipts == 1 && attempts == exhausted + 2 + probes, "invalidated publication refunded a receipt or lost the endpoint");
 }
 
 void withdrawn_receipt_model(Reason initial) {
