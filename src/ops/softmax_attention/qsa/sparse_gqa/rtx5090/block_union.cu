@@ -1,10 +1,14 @@
 #include "ops/common/host/launch.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/merge.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/split_d.cuh"
+#include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/union_order.cuh"
+
+#include <cub/block/block_radix_sort.cuh>
 
 namespace ninfer::ops::detail::qsa {
 namespace {
 using Tile = SparseGqaUnionTile;
+constexpr int kClassifyThreads = Tile::queries * 32;
 
 // Classify on device for graph replay. One warp walks each selection in order.
 // Stop between rounds so even fully disjoint inputs leave empty hash slots.
@@ -36,15 +40,24 @@ classify_tiles(const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometr
         return;
     }
     constexpr int slots = 2048;
-    __shared__ int ids[slots], used, written;
-    __shared__ unsigned masks[slots], active;
+    using Sort = cub::BlockRadixSort<unsigned, kClassifyThreads, slots / kClassifyThreads, unsigned>;
+    __shared__ union {
+        struct {
+            int ids[slots];
+            unsigned masks[slots];
+        } hash;
+        Sort::TempStorage sort;
+    } scratch;
+    auto& [ids, masks] = scratch.hash;
+    __shared__ int used;
+    __shared__ unsigned active;
     for (int i = tid; i < slots; i += blockDim.x) {
         ids[i]   = -1;
         masks[i] = 0;
     }
     if (!tid) {
-        used = written = 0;
-        active         = 0;
+        used   = 0;
+        active = 0;
     }
     __syncthreads();
     if (!lane && work.size) atomicOr(&active, 1u << m);
@@ -76,14 +89,11 @@ classify_tiles(const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometr
         }
         __syncthreads();
     }
-    for (int i = tid; i < slots; i += blockDim.x) {
-        const unsigned occupied = __ballot_sync(~0u, ids[i] >= 0);
-        int base                = 0;
-        if (!lane && occupied) base = atomicAdd(&written, __popc(occupied));
-        base = __shfl_sync(~0u, base, 0);
-        if (ids[i] >= 0)
-            tile.blocks[base + __popc(occupied & ((1u << lane) - 1u))] = {ids[i], masks[i]};
-    }
+    emit_ordered_union<kClassifyThreads>(
+        tid, ids, masks, tile.blocks, used, [&](auto& keys, auto& values) {
+            __syncthreads(); // All hash entries are in registers before reusing their storage.
+            Sort(scratch.sort).SortBlockedToStriped(keys, values);
+        });
     if (!tid) {
         tile.count = used;
         tile.live  = active;
@@ -350,7 +360,7 @@ void launch_block_union(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, i
     // Short, low-overlap FP4-value groups recoup the per-query fallback cost
     // before the descriptor fills. Larger grids amortize the wider union.
     const int limit = kSparseRotatedValue<Storage> && queries <= 512 ? 768 : Tile::capacity;
-    classify_tiles<<<groups, 256, 0, execution.stream()>>>(a, queries, limit);
+    classify_tiles<<<groups, kClassifyThreads, 0, execution.stream()>>>(a, queries, limit);
     const auto submit = [&]<bool Dense>() {
         constexpr int warps   = Dense ? 16 : 8;
         constexpr auto kernel = qsa_shared_kv<Dense, Storage, Vector, Ragged>;

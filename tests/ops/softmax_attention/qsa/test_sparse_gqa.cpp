@@ -1150,6 +1150,35 @@ void add_local_cases(OpSuite& suite, KvCacheStorage storage) {
 }
 
 #if NINFER_TARGET_RTX5090
+int union_selection_order(DeviceContext& device) {
+    constexpr auto storage = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
+    // 512 query slots select BlockUnion; eight are live. At this position there
+    // are >512 but <1280 possible blocks: neither dense nor overflow can win.
+    Fixture f(512, 1, 4103, false, storage, false, 16, 2);
+    f.live_limit = 8;
+    f.reset();
+    const auto bytes = ops::qsa_sparse_gqa_workspace_capacity_bytes(
+        storage, 16, 2, f.bucket, 1, f.T, f.T, device.multiprocessor_count());
+    DeviceBuffer scratch(device.device(), bytes);
+    MemoryArena arena(scratch.span());
+    f.launch(arena, device.execution_view());
+    device.synchronize();
+    int failures = verify(f, "sparse union before selection permutation");
+    const auto n = std::size_t(f.live_limit) * f.q_heads * 256;
+    const auto first = from_device<std::uint16_t>(f.out.data(), n);
+    for (int q = 0; q < f.live_limit; ++q) {
+        auto start = f.ids.begin() + 512 * q;
+        std::reverse(start, start + f.counts[q]);
+    }
+    f.selections.copy_from_host(f.ids.data(), f.ids.size() * sizeof(int));
+    f.out.fill(0xff);
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    f.launch(arena, device.execution_view());
+    device.synchronize();
+    return failures + verify_exact("sparse union after selection permutation",
+                                   from_device<std::uint16_t>(f.out.data(), n), first);
+}
+
 void add_four_head_cases(OpSuite& suite) {
     constexpr auto storage = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
     const auto add         = [&](int t, int b, int history, bool padded = false, int cap = 512,
@@ -1282,6 +1311,10 @@ int main(int argc, char** argv) {
         add_local_cases(suite, storage);
 #if NINFER_TARGET_RTX5090
         const auto label = std::string("sparse_gqa_h16_2/") + kv_cache_storage_name(storage);
+        if (storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0)
+            suite.add(label + "/union_selection_order",
+                      [] { return union_selection_order(cuda_environment().context); },
+                      {{"format", kv_cache_storage_name(storage)}, {"suite", "union"}});
         if (storage == KvCacheStorage::Nvfp4Group16)
             suite.add(label + "/ragged/window_remainder",
                       [=] {
