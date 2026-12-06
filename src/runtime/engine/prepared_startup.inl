@@ -185,9 +185,12 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     const auto& weights    = instance->model->storage_stats();
     const auto& definition = setup.definition()->resource_stats();
     LoadSummary load;
-    if (needs_price_profile(options))
-        load.price_rank_profiles.push_back(
-            rank_price_profile(*device, instance->program->plan()));
+    std::optional<price_profile::Refusal> price_refusal;
+    if (needs_price_profile(options)) {
+        price_refusal = collect_price_attestation([&] {
+            load.price_rank_profiles.push_back(rank_price_profile(*device, instance->program->plan()));
+        });
+    }
     load.architecture           = models::architecture_name(setup.architecture());
     load.model_name             = setup.definition()->info().name;
     load.prefill_signature      = setup.prefill_signature(options.prefill_chunk);
@@ -217,7 +220,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     auto inference = std::make_unique<InferenceInstance<Types>>(
         setup.definition(), std::move(frontend), std::move(executor), std::move(*session),
         std::move(memory));
-    return {std::move(inference), std::move(load), std::move(cost.model)};
+    return {std::move(inference), std::move(load), std::move(cost.model), std::move(price_refusal)};
 }
 
 } // namespace ninfer::runtime::detail

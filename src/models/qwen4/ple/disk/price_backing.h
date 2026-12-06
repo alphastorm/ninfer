@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/io/file.h"
+#include "core/price_refusal.h"
 #include "models/common/speculative/price_resources.h"
 
 #include <algorithm>
@@ -15,27 +16,35 @@
 #include <sys/vfs.h>
 
 namespace ninfer::models::qwen4::ple::disk {
+[[noreturn]] inline void refuse_price_backing(std::string_view detail) {
+    throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedDisk, detail);
+}
+
 // The device number is only a sysfs lookup key. Re-enumerating a disk must
 // not change its identity. Partitions inherit the parent disk's WWID.
 inline std::string block_identity(const std::filesystem::path& sys_device) {
     std::error_code ec;
     auto disk = std::filesystem::canonical(sys_device, ec);
-    if (ec) throw std::invalid_argument("Disk PLE prices require visible block device topology");
+    if (ec) refuse_price_backing("Disk PLE requires visible block device topology");
     std::string start;
-    if (std::filesystem::exists(disk / "partition")) {
-        if (!(std::ifstream(disk / "start") >> start))
-            throw std::invalid_argument("Disk PLE prices require an identified partition");
+    const bool partition = std::filesystem::exists(disk / "partition", ec);
+    if (ec) refuse_price_backing("cannot identify Disk PLE partition");
+    if (partition) {
+        if (!(std::ifstream(disk / "start") >> start) ||
+            start.find_first_not_of("0123456789") != start.npos)
+            refuse_price_backing("Disk PLE requires an identified partition offset");
         disk = disk.parent_path();
     }
     const std::filesystem::directory_iterator slaves(disk / "slaves", ec);
     if (ec || slaves != std::filesystem::directory_iterator{} ||
-        std::filesystem::exists(disk / "dm") || std::filesystem::exists(disk / "md"))
-        throw std::invalid_argument("Disk PLE prices require a non-stacked block device");
+        std::filesystem::exists(disk / "dm", ec) || ec ||
+        std::filesystem::exists(disk / "md", ec) || ec)
+        refuse_price_backing("Disk PLE requires a non-stacked block device");
     // Hyper-V reports the guest disk ID, which survives moving the VHDX to another disk.
     std::string vendor, model, type;
     if ((std::ifstream(disk / "device/vendor") >> vendor) && vendor == "Msft" &&
         (std::ifstream(disk / "device/model") >> model >> type) && model == "Virtual" && type == "Disk")
-        throw std::invalid_argument(
+        refuse_price_backing(
             "Disk PLE backing is a WSL virtual disk whose physical disk cannot be identified; "
             "use Host or Device PLE, or capture without Disk PLE");
     for (const auto attribute : {"wwid", "device/wwid"}) {
@@ -43,7 +52,7 @@ inline std::string block_identity(const std::filesystem::path& sys_device) {
         if (std::getline(std::ifstream(disk / attribute), wwid) && !wwid.empty())
             return start.empty() ? wwid : wwid + "/sector:" + start;
     }
-    throw std::invalid_argument("Disk PLE prices require a persistent block device identity");
+    refuse_price_backing("Disk PLE requires a persistent block device identity");
 }
 
 using VolumeUuid = std::array<std::uint8_t, 16>;
@@ -73,8 +82,9 @@ inline speculative::DiskPriceFile price_file(io::FileView file) {
     struct stat st{};
     const int flags = ::fcntl(file.descriptor, F_GETFL);
     if (file.mode != io::ReadMode::Direct || flags < 0 || !(flags & O_DIRECT) ||
-        ::fstat(file.descriptor, &st) || !S_ISREG(st.st_mode))
-        throw std::invalid_argument("Disk PLE prices require an open direct-I/O backing file");
+        ::fstat(file.descriptor, &st) || !S_ISREG(st.st_mode) ||
+        !file.memory_alignment || !file.offset_alignment)
+        refuse_price_backing("Disk PLE requires an open direct-I/O backing file with known alignment");
     // A stacked filesystem may return its own UUID while routing different files
     // to different underlying volumes. Only attest to single-data-device layouts.
     struct statfs volume{};
@@ -83,7 +93,7 @@ inline speculative::DiskPriceFile price_file(io::FileView file) {
         !(volume.f_type == EXT4_SUPER_MAGIC ||
           (volume.f_type == XFS_SUPER_MAGIC && ::ioctl(file.descriptor, FS_IOC_FSGETXATTR, &attrs) == 0 &&
            !(attrs.fsx_xflags & FS_XFLAG_REALTIME))))
-        throw std::invalid_argument("Disk PLE prices require a known single-device backing filesystem");
+        refuse_price_backing("Disk PLE requires a known single-device backing filesystem");
     const auto bytes = descriptor_uuid(file.descriptor, volume.f_type);
     std::string uuid;
     if (bytes != VolumeUuid{}) {
@@ -96,24 +106,25 @@ inline speculative::DiskPriceFile price_file(io::FileView file) {
         // Older kernels: resolve a block volume by device number, never by the
         // artifact path (which may have been replaced since the table was opened).
         std::error_code ec;
-        for (const auto& entry : std::filesystem::directory_iterator("/dev/disk/by-uuid", ec)) {
+        for (std::filesystem::directory_iterator entry("/dev/disk/by-uuid", ec), end;
+             !ec && entry != end; entry.increment(ec)) {
             struct stat volume{};
-            if (::stat(entry.path().c_str(), &volume) == 0 && S_ISBLK(volume.st_mode) &&
+            if (::stat(entry->path().c_str(), &volume) == 0 && S_ISBLK(volume.st_mode) &&
                 volume.st_rdev == st.st_dev) {
-                uuid = entry.path().filename().string();
+                uuid = entry->path().filename().string();
                 std::erase(uuid, '-');
                 break;
             }
         }
     }
-    if (uuid.empty()) throw std::invalid_argument("Disk PLE prices require a known volume UUID");
+    if (uuid.empty()) refuse_price_backing("Disk PLE requires a known volume UUID");
     auto device = std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
     return {block_identity(std::filesystem::path("/sys/dev/block") / device), std::move(uuid),
             file.memory_alignment, file.offset_alignment};
 }
 
 inline std::vector<speculative::DiskPriceFile> price_backing(std::span<const io::FileView> files) {
-    if (files.empty()) throw std::invalid_argument("Disk PLE prices require direct-I/O files");
+    if (files.empty()) refuse_price_backing("Disk PLE requires direct-I/O files");
     std::vector<speculative::DiskPriceFile> backing;
     backing.reserve(files.size());
     for (const auto& file : files) backing.push_back(price_file(file));

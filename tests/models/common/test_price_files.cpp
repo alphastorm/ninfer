@@ -72,7 +72,11 @@ int main() {
         check(disk::block_identity(after) != first, "replacement medium kept the price key");
         const auto refused = [&] {
             try { (void)disk::block_identity(after); }
-            catch (const std::invalid_argument&) { return; }
+            catch (const ninfer::price_profile::Refusal& error) {
+                check(error.reason() == ninfer::SpeculativeCostTableRefusal::UnattestedDisk,
+                      "backing failure lost its typed refusal");
+                return;
+            }
             throw std::runtime_error("unidentified physical backing was accepted");
         };
         for (auto stack : {"dm", "md", "slaves/child"}) {

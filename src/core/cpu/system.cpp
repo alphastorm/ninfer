@@ -90,7 +90,8 @@ CpuTopology::CpuTopology() : impl_(std::make_unique<Impl>()) {
         }
         state.info.processors.push_back(processor);
     }
-    if (state.info.processors.empty()) throw std::runtime_error("no available CPUs");
+    if (state.info.processors.empty())
+        throw std::system_error(std::make_error_code(std::errc::no_such_device), "no available CPUs");
 }
 
 CpuTopology::~CpuTopology() = default;

@@ -159,6 +159,12 @@ struct ObservabilityOptions {
 
 enum class PlePlacement : std::uint8_t { Auto, Host, Disk };
 
+struct SpeculativeCostTableInput {
+    std::filesystem::path path;
+    std::string sha256;
+    SpeculativeCostTablePolicy on_refusal = SpeculativeCostTablePolicy::Error;
+};
+
 struct EngineOptions {
     ObservabilityOptions observability;
     std::optional<DeploymentOptions> deployment;
@@ -195,7 +201,8 @@ struct EngineOptions {
     StartupObserver startup_observer;
     // Coordinator-only paths. Load immutable adaptive prices, or export and pin a fresh fit.
     // Both empty retains startup calibration and online timing updates.
-    std::filesystem::path speculative_cost_table, save_speculative_cost_table;
+    SpeculativeCostTableInput speculative_cost_table;
+    std::filesystem::path save_speculative_cost_table;
 };
 
 // Immutable model-owned values used when a request does not override a sampling field. Seed is

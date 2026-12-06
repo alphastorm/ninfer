@@ -35,7 +35,23 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_REQUEST_LOG_RE = re.compile(r"requests-[0-9]{8}T[0-9]{6}\.[0-9]{6}Z\.jsonl")
 _RESTART_POLICIES = {"no", "unless-stopped"}
+_SERVE_COMMAND = "/usr/local/bin/ninfer-serve"
+_SPEC_COST_MOUNT_TARGET = "/run/ninfer/spec-cost"
+_SPEC_COST_FILENAME = "table.json"
+_SPEC_COST_LIMIT = 8192
+_SPEC_COST_REFUSALS = {
+    "table_unavailable",
+    "digest_mismatch",
+    "unsupported_format",
+    "invalid_table",
+    "profile_mismatch",
+    "unattested_rank",
+    "unattested_build",
+    "unattested_disk",
+    "unattested_transport",
+}
 _RESERVED_SERVER_ARGS = {
     "--config",
     "--host",
@@ -49,6 +65,10 @@ _RESERVED_SERVER_ARGS = {
     "--deployment-profile",
     "--request-log-jsonl",
     "--session-checkpoint-dir",
+    "--spec-cost-table",
+    "--spec-cost-table-sha256",
+    "--spec-cost-table-on-refusal",
+    "--save-spec-cost-table",
 }
 _CONFIG_KEYS = {
     "image",
@@ -63,6 +83,7 @@ _CONFIG_KEYS = {
     "api_key_file",
     "restart_policy",
     "args",
+    "spec_cost_table",
 }
 _REQUIRED_CONFIG_KEYS = _CONFIG_KEYS - {
     "bind_host",
@@ -70,11 +91,19 @@ _REQUIRED_CONFIG_KEYS = _CONFIG_KEYS - {
     "checkpoint_dir",
     "restart_policy",
     "args",
+    "spec_cost_table",
 }
 
 
 class LifecycleError(RuntimeError):
     pass
+
+
+@dataclasses.dataclass(frozen=True)
+class SpecCostTable:
+    path: Path
+    sha256: str
+    on_refusal: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -91,9 +120,10 @@ class RuntimeConfig:
     api_key_file: Path | None
     restart_policy: str
     args: tuple[str, ...]
+    spec_cost_table: SpecCostTable | None = None
 
     def canonical_identity(self) -> dict[str, Any]:
-        return {
+        value: dict[str, Any] = {
             "bind_host": self.bind_host,
             "api_key_configured": self.api_key_file is not None,
             "args": list(self.args),
@@ -112,6 +142,12 @@ class RuntimeConfig:
             ),
             "restart_policy": self.restart_policy,
         }
+        if self.spec_cost_table is not None:
+            value["spec_cost_table"] = {
+                "sha256": self.spec_cost_table.sha256,
+                "mount_target": _SPEC_COST_MOUNT_TARGET,
+            }
+        return value
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,6 +181,25 @@ def require_absolute_path(value: Any, field: str) -> Path:
     if not path.is_absolute():
         fail(f"{field} must be an absolute path")
     return path
+
+
+def parse_spec_cost_table(value: Any) -> SpecCostTable:
+    if not isinstance(value, dict) or not {"path", "sha256"} <= value.keys() or (
+        value.keys() - {"path", "sha256", "on_refusal"}
+    ):
+        fail("spec_cost_table requires path and sha256, with optional on_refusal")
+    digest = require_string(value["sha256"], "spec_cost_table.sha256")
+    if not _SHA256_RE.fullmatch(digest):
+        fail("spec_cost_table.sha256 must be 64 lowercase hexadecimal characters")
+    policy = value.get("on_refusal", "error")
+    if policy not in ("error", "adaptive"):
+        fail('spec_cost_table.on_refusal must be either "error" or "adaptive"')
+    path = require_absolute_path(value["path"], "spec_cost_table.path")
+    if path.name != _SPEC_COST_FILENAME or path.parent.name != digest:
+        fail("spec_cost_table.path must name table.json in its SHA-256 directory")
+    if ".." in path.parts or any(character in os.fspath(path) for character in ',"'):
+        fail("spec_cost_table.path is not a valid bind source")
+    return SpecCostTable(path, digest, policy)
 
 
 def load_config(path: Path) -> RuntimeConfig:
@@ -227,6 +282,10 @@ def load_config(path: Path) -> RuntimeConfig:
         api_key_file=api_key_file,
         restart_policy=restart_policy,
         args=tuple(args),
+        spec_cost_table=(
+            parse_spec_cost_table(raw["spec_cost_table"])
+            if "spec_cost_table" in raw else None
+        ),
     )
 
 
@@ -380,6 +439,20 @@ def image_id(image: str) -> str:
     return value
 
 
+def image_entrypoint(image: str) -> list[str]:
+    try:
+        entrypoint = json.loads(
+            docker(["image", "inspect", "--format", "{{json .Config.Entrypoint}}", image]).stdout
+        )
+    except json.JSONDecodeError as error:
+        raise LifecycleError("Docker returned an invalid image entrypoint") from error
+    if entrypoint is None:
+        return []
+    if not isinstance(entrypoint, list) or not all(isinstance(arg, str) for arg in entrypoint):
+        fail("Docker returned an invalid image entrypoint")
+    return entrypoint
+
+
 def image_binary_sha256(image: str) -> str:
     container_id = docker(["create", "--entrypoint", "/bin/true", image]).stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):
@@ -474,6 +547,53 @@ def validate_secret_file(path: Path | None) -> None:
         fail("api_key_file must contain one non-empty line")
 
 
+def verify_spec_cost_table(config: RuntimeConfig, *, prepare: bool = False) -> None:
+    table = config.spec_cost_table
+    if table is None:
+        return
+    directory = table.path.parent
+    for writable in (config.request_log_dir, config.checkpoint_dir):
+        if writable is not None:
+            writable = writable.resolve()
+            if directory.is_relative_to(writable) or writable.is_relative_to(directory):
+                fail("spec_cost_table must be separate from writable mounts")
+    if prepare and table.on_refusal == "adaptive" and not directory.exists():
+        prepare_private_bind_directory(directory, "spec_cost_table directory")
+    validate_bind_path(directory, "spec_cost_table directory", directory=True)
+    if directory.lstat().st_uid != os.geteuid():
+        fail("spec_cost_table directory must be owned by the lifecycle user")
+    try:
+        if any(entry.name != _SPEC_COST_FILENAME for entry in directory.iterdir()):
+            fail("spec_cost_table directory must contain only the table")
+    except OSError as error:
+        raise LifecycleError("failed to inspect spec_cost_table directory") from error
+
+    # An unavailable or altered file can be refused by the engine on every boot.
+    # Docker still gets the same stable, dedicated directory, not a replacement pin.
+    try:
+        descriptor = os.open(table.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                reason = "table_unavailable"
+            elif metadata.st_uid not in {0, os.geteuid()} or metadata.st_mode & 0o022:
+                fail("spec_cost_table file must be owner-controlled")
+            else:
+                with os.fdopen(descriptor, "rb", closefd=False) as source:
+                    content = source.read(_SPEC_COST_LIMIT)
+                reason = None
+                if len(content) == _SPEC_COST_LIMIT:
+                    reason = "invalid_table"
+                elif hashlib.sha256(content).hexdigest() != table.sha256:
+                    reason = "digest_mismatch"
+        finally:
+            os.close(descriptor)
+    except OSError:
+        reason = "table_unavailable"
+    if reason is not None and table.on_refusal == "error":
+        fail(f"spec_cost_table refused: {reason}")
+
+
 def measure_runtime(config: RuntimeConfig) -> RuntimeIdentity:
     validate_bind_path(config.model_path, "model_path", directory=False)
     validate_secret_file(config.api_key_file)
@@ -551,9 +671,38 @@ def require_managed_container(config: RuntimeConfig) -> dict[str, Any]:
     return inspected
 
 
+def server_command(
+    config: RuntimeConfig, identity: RuntimeIdentity, request_log_name: str
+) -> list[str]:
+    command = [
+        _SERVE_COMMAND,
+        "/models/model.ninfer",
+        "--host", "0.0.0.0",
+        "--port", "8080",
+        "--model-id", config.model_id,
+        "--binary-sha256", identity.binary_sha256,
+        "--artifact-sha256", identity.model_artifact_sha256,
+        "--config-sha256", identity.config_sha256,
+        "--deployment-profile", config.deployment_profile,
+        "--request-log-jsonl", f"/logs/{request_log_name}",
+    ]
+    if config.checkpoint_dir is not None:
+        command.extend(("--session-checkpoint-dir", "/checkpoints-v013"))
+    if config.api_key_file is not None:
+        command.extend(("--api-key-file", "/run/secrets/ninfer_api_key"))
+    if (table := config.spec_cost_table) is not None:
+        command.extend((
+            "--spec-cost-table", f"{_SPEC_COST_MOUNT_TARGET}/{_SPEC_COST_FILENAME}",
+            "--spec-cost-table-sha256", table.sha256,
+            "--spec-cost-table-on-refusal", table.on_refusal,
+        ))
+    command.extend(config.args)
+    return command
+
+
 def verify_container_configuration(
-    config: RuntimeConfig, inspected: dict[str, Any]
-) -> None:
+    config: RuntimeConfig, inspected: dict[str, Any], *, request_log_name: str | None = None
+) -> RuntimeIdentity:
     host_config = inspected.get("HostConfig", {})
     restart_policy = host_config.get("RestartPolicy", {}).get("Name")
     if restart_policy != config.restart_policy:
@@ -599,10 +748,11 @@ def verify_container_configuration(
         or host_config.get("PidMode") not in {"", None}
     ):
         fail("managed container privilege configuration drifted")
-    if inspected.get("Config", {}).get("User") != f"{os.geteuid()}:{os.getegid()}":
+    published = inspected.get("Config", {})
+    if published.get("User") != f"{os.geteuid()}:{os.getegid()}":
         fail("managed container user identity drifted")
 
-    labels = inspected.get("Config", {}).get("Labels") or {}
+    labels = published.get("Labels") or {}
     expected_seccomp = (
         _CHECKPOINT_SECCOMP_PROFILE_SHA256
         if config.checkpoint_dir is not None
@@ -611,9 +761,10 @@ def verify_container_configuration(
     if labels.get("org.ninfer.checkpoint-seccomp-sha256") != expected_seccomp:
         fail("managed container checkpoint seccomp identity label drifted")
 
+    mount_list = inspected.get("Mounts") or []
     mounts = {
         value.get("Destination"): value
-        for value in inspected.get("Mounts", [])
+        for value in mount_list
         if isinstance(value, dict) and isinstance(value.get("Destination"), str)
     }
     expected_mounts: list[tuple[str, Path, bool]] = [
@@ -626,24 +777,40 @@ def verify_container_configuration(
         expected_mounts.append(
             ("/run/secrets/ninfer_api_key", config.api_key_file, False)
         )
+    if config.spec_cost_table is not None:
+        expected_mounts.append((_SPEC_COST_MOUNT_TARGET, config.spec_cost_table.path.parent, False))
+    if len(mount_list) != len(mounts) or set(mounts) != {
+        destination for destination, _, _ in expected_mounts
+    }:
+        fail("managed container has missing or unexpected mounts")
     for destination, source, writable in expected_mounts:
-        mount = mounts.get(destination)
-        if mount is None or bool(mount.get("RW")) != writable:
+        mount = mounts[destination]
+        if mount.get("Type") != "bind" or mount.get("RW") is not writable:
             fail("managed container mount configuration drifted")
         try:
             if not os.path.samefile(mount.get("Source", ""), source):
                 fail("managed container mount source drifted")
         except OSError as error:
             raise LifecycleError("failed to verify managed container mount") from error
-    if set(mounts) != {destination for destination, _, _ in expected_mounts}:
-        fail("managed container has unexpected mounts")
-    command = inspected.get("Config", {}).get("Cmd") or []
-    if (
-        not command
-        or command[0] != "/usr/local/bin/ninfer-serve"
-        or "/bin/sh" in command
-    ):
+    command = published.get("Cmd")
+    if not isinstance(command, list) or not command or command[0] != _SERVE_COMMAND or "/bin/sh" in command:
         fail("managed container command drifted")
+    if request_log_name is None:
+        try:
+            log_path = command[command.index("--request-log-jsonl") + 1]
+        except (ValueError, IndexError):
+            fail("managed container request log argument drifted")
+        if not isinstance(log_path, str) or not log_path.startswith("/logs/"):
+            fail("managed container request log argument drifted")
+        request_log_name = log_path.removeprefix("/logs/")
+        if not _REQUEST_LOG_RE.fullmatch(request_log_name):
+            fail("managed container request log argument drifted")
+    identity = identity_from_labels(inspected)
+    if command != server_command(config, identity, request_log_name):
+        fail("managed container command drifted")
+    if (published.get("Entrypoint") or []) != image_entrypoint(identity.image_id):
+        fail("managed container entrypoint differs from the measured image")
+    return identity
 
 
 def require_gpu_idle() -> None:
@@ -717,6 +884,7 @@ def preflight(config: RuntimeConfig, expected: ExpectedIdentity) -> RuntimeIdent
     checkpoint_seccomp_profile(config)
     identity = measure_runtime(config)
     verify_expected(identity, expected)
+    verify_spec_cost_table(config, prepare=True)
     return identity
 
 
@@ -825,7 +993,7 @@ def fetch_status(config: RuntimeConfig) -> dict[str, Any]:
 
 def verify_status(
     config: RuntimeConfig, identity: RuntimeIdentity, status: dict[str, Any]
-) -> None:
+) -> dict[str, Any] | None:
     if (
         status.get("artifact_type") != "ninfer_server_status"
         or status.get("schema_version") != 2
@@ -850,11 +1018,41 @@ def verify_status(
     if runtime.get("public_model_id") != config.model_id:
         fail("status public_model_id differs from lifecycle configuration")
 
+    table = config.spec_cost_table
+    if table is None and "speculative" not in status:
+        return None  # Older unpinned images did not report startup costs on this endpoint.
+    costs = status.get("speculative")
+    fields = ("state", "on_refusal", "expected_sha256", "loaded_sha256", "refusal_reason", "costs_pinned")
+    if not isinstance(costs, dict) or not costs.keys() >= set(fields):
+        fail("status endpoint omitted speculative cost table outcome")
+    outcome = {field: costs[field] for field in fields}
+    state = outcome["state"]
+    reason = outcome["refusal_reason"]
+    loaded = outcome["loaded_sha256"]
+    pinned = outcome["costs_pinned"]
+    policy = "error" if table is None else table.on_refusal
+    expected_digest = None if table is None else table.sha256
+    if outcome["on_refusal"] != policy or outcome["expected_sha256"] != expected_digest:
+        fail("status speculative cost table request differs from lifecycle configuration")
+    if table is None and state == "unpinned" and pinned is False and loaded is None and reason is None:
+        return outcome
+    if table is not None:
+        if state == "loaded" and pinned is True and loaded == table.sha256 and reason is None:
+            return outcome
+        if (
+            policy == "adaptive" and state == "degraded" and pinned is False and loaded is None
+            and isinstance(reason, str) and reason in _SPEC_COST_REFUSALS
+        ):
+            return outcome
+    fail("status speculative cost table outcome does not satisfy lifecycle configuration")
+
 
 def receipt(
     event: str,
     config: RuntimeConfig,
     identity: RuntimeIdentity,
+    *,
+    pin_outcome: dict[str, Any] | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
     value: dict[str, Any] = {
@@ -878,6 +1076,13 @@ def receipt(
             else None
         ),
     }
+    if pin_outcome is not None:
+        value["spec_cost_table"] = pin_outcome
+    elif config.spec_cost_table is not None:
+        value["spec_cost_table"] = {
+            "expected_sha256": config.spec_cost_table.sha256,
+            "on_refusal": config.spec_cost_table.on_refusal,
+        }
     value.update(extra)
     return value
 
@@ -1000,27 +1205,6 @@ def command_start(args: argparse.Namespace) -> None:
         if seccomp_profile is None:
             fail("checkpoint seccomp profile was not resolved")
         command.extend(("--security-opt", f"seccomp={seccomp_profile}"))
-    server_args = [
-        "/models/model.ninfer",
-        "--host",
-        "0.0.0.0",
-        "--port",
-        "8080",
-        "--model-id",
-        config.model_id,
-        "--binary-sha256",
-        identity.binary_sha256,
-        "--artifact-sha256",
-        identity.model_artifact_sha256,
-        "--config-sha256",
-        identity.config_sha256,
-        "--deployment-profile",
-        config.deployment_profile,
-        "--request-log-jsonl",
-        f"/logs/{request_log_name}",
-    ]
-    if config.checkpoint_dir is not None:
-        server_args.extend(("--session-checkpoint-dir", "/checkpoints-v013"))
     if config.api_key_file is not None:
         command.extend(
             (
@@ -1028,20 +1212,24 @@ def command_start(args: argparse.Namespace) -> None:
                 f"{config.api_key_file}:/run/secrets/ninfer_api_key:ro",
             )
         )
-        server_args.extend(("--api-key-file", "/run/secrets/ninfer_api_key"))
-    server_args.extend(config.args)
-    command.extend((config.image, "/usr/local/bin/ninfer-serve", *server_args))
+    if config.spec_cost_table is not None:
+        source = config.spec_cost_table.path.parent
+        command.extend((
+            "--mount",
+            f"type=bind,source={source},target={_SPEC_COST_MOUNT_TARGET},readonly",
+        ))
+    command.extend((identity.image_id, *server_command(config, identity, request_log_name)))
 
     container_id = ""
     try:
         container_id = docker(command).stdout.strip()
         inspected = require_managed_container(config)
-        verify_container_configuration(config, inspected)
-        if identity_from_labels(inspected) != identity:
+        verified = verify_container_configuration(config, inspected, request_log_name=request_log_name)
+        if verified != identity:
             fail("created container identity differs from the measured candidate")
         wait_for_health(config, args.timeout)
         status = fetch_status(config)
-        verify_status(config, identity, status)
+        pin_outcome = verify_status(config, identity, status)
     except (Exception, KeyboardInterrupt):
         inspected = inspect_container(config.container)
         if inspected is not None:
@@ -1057,6 +1245,7 @@ def command_start(args: argparse.Namespace) -> None:
                 identity,
                 container_id=container_id,
                 request_log=request_log_name,
+                pin_outcome=pin_outcome,
             ),
             sort_keys=True,
         )
@@ -1077,12 +1266,12 @@ def command_health(args: argparse.Namespace) -> None:
 def command_status(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     inspected = require_managed_container(config)
-    verify_container_configuration(config, inspected)
-    identity = identity_from_labels(inspected)
+    identity = verify_container_configuration(config, inspected)
     measured = measure_runtime(config)
     verify_expected(measured, parse_expected(args))
     if identity != measured:
         fail("managed container identity differs from current trusted measurements")
+    verify_spec_cost_table(config)
     value = fetch_status(config)
     verify_status(config, identity, value)
     print(json.dumps(value, sort_keys=True))

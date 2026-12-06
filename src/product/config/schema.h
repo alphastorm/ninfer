@@ -36,6 +36,8 @@ enum class Field {
     ProposalHead,
     SpecLengthPolicy,
     SpecCostTable,
+    SpecCostTableSha256,
+    SpecCostTableOnRefusal,
     SpecSaveCostTable,
     MediaCache,
     MediaLive,

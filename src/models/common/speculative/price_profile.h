@@ -13,6 +13,7 @@ inline constexpr std::string_view rank_price_v4 = "v4:";
 // Chat templates and the observer affect input preparation / startup reporting, not
 // the fixed calibration rounds. Everything else, including GPU timing, is kept.
 inline auto price_exclusions(const EngineOptions& o) {
+    // Import path, digest, and policy occupy the historical excluded input slot.
     return std::tie(o.artifact_path, o.chat_template_path, o.device,
                     o.speculative_cost_table, o.save_speculative_cost_table);
 }
@@ -25,7 +26,7 @@ inline auto price_exclusions(const LoadSummary& l) {
                     l.max_rank_staging_bytes, l.device_object_count, l.host_object_count);
 }
 inline bool needs_price_profile(const EngineOptions& o) {
-    return !o.speculative_cost_table.empty() || !o.save_speculative_cost_table.empty();
+    return !o.speculative_cost_table.path.empty() || !o.save_speculative_cost_table.empty();
 }
 } // namespace ninfer
 

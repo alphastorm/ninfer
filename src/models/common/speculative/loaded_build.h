@@ -1,8 +1,10 @@
 #pragma once
 
+#include "core/price_refusal.h"
 #include "core/sha256.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -33,7 +35,8 @@ inline Mapping parse_mapping(const std::string& line) {
     unsigned maj, min;
     if (std::sscanf(line.c_str(), "%lx-%lx %*s %*s %x:%x %lu",
                     &begin, &end, &maj, &min, &inode) != 5)
-        throw std::invalid_argument("cannot parse speculative price build mappings");
+        throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedBuild,
+                                     "cannot parse executable mappings");
     return {begin, end, makedev(maj, min), inode};
 }
 
@@ -43,7 +46,10 @@ inline Mapping parse_mapping(const std::string& line) {
 // unlink/rename cannot recycle it, even for a byte-identical replacement.
 inline bool mapped_as(int fd, dev_t device, ino_t inode) {
     void* page = ::mmap(nullptr, 1, PROT_NONE, MAP_PRIVATE, fd, 0);
-    if (page == MAP_FAILED) return false;
+    if (page == MAP_FAILED) {
+        if (errno == ENOMEM) throw std::bad_alloc();
+        return false;
+    }
     const auto unmap = [](void* p) { ::munmap(p, 1); };
     std::unique_ptr<void, decltype(unmap)> mapping(page, unmap);
     const auto address = reinterpret_cast<unsigned long>(page);
@@ -60,16 +66,19 @@ inline bool mapped_as(int fd, dev_t device, ino_t inode) {
 inline std::string image_digest(const char* path, dev_t device, ino_t inode) {
     const auto close = [](std::FILE* file) { std::fclose(file); };
     std::unique_ptr<std::FILE, decltype(close)> file(std::fopen(path, "rb"), close);
+    if (!file && errno == ENOMEM) throw std::bad_alloc();
     struct stat st{};
     if (!file || ::fstat(::fileno(file.get()), &st) ||
         ((st.st_dev != device || st.st_ino != inode) && !mapped_as(::fileno(file.get()), device, inode)))
-        throw std::invalid_argument("cannot identify the mapped speculative price build image");
+        throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedBuild,
+                                     "cannot identify a mapped build image");
     crypto::Sha256 hash;
     std::array<std::byte, 64 * 1024> buffer;
     while (const auto n = std::fread(buffer.data(), 1, buffer.size(), file.get()))
         hash.update(std::span(buffer).first(n));
     if (std::ferror(file.get()))
-        throw std::invalid_argument("cannot read the mapped speculative price build image");
+        throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedBuild,
+                                     "cannot read a mapped build image");
     return crypto::sha256_hex(hash.finish());
 }
 
@@ -107,7 +116,9 @@ inline LoadedBuild loaded_build() {
         const auto m = detail::parse_mapping(line);
         if (m.inode) mappings.push_back(m);
     }
-    if (!maps.eof()) throw std::invalid_argument("cannot read speculative price build mappings");
+    if (!maps.eof())
+        throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedBuild,
+                                     "cannot read executable mappings");
     struct Image { std::string name, path; unsigned long address; };
     struct Inventory {
         std::vector<Image> images;
@@ -122,13 +133,18 @@ inline LoadedBuild loaded_build() {
         try {
             for (const auto& h : std::span(image->dlpi_phdr, image->dlpi_phnum)) {
                 if (h.p_type != PT_LOAD || !h.p_filesz) continue;
-                inventory.images.push_back({std::string(name),
-                                            executable ? std::filesystem::read_symlink("/proc/self/exe").string()
-                                                       : image->dlpi_name,
+                std::error_code error;
+                auto path = executable ? std::filesystem::read_symlink("/proc/self/exe", error).string()
+                                       : image->dlpi_name;
+                if (error)
+                    throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedBuild,
+                                                 "cannot locate the mapped executable");
+                inventory.images.push_back({std::string(name), std::move(path),
                                             image->dlpi_addr + h.p_vaddr});
                 return 0;
             }
-            throw std::invalid_argument("speculative price build image has no load segment");
+            throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedBuild,
+                                         "mapped build image has no load segment");
         } catch (...) {
             inventory.failure = std::current_exception(); // Never unwind through the loader.
             return 1;
@@ -141,14 +157,17 @@ inline LoadedBuild loaded_build() {
             return m.begin <= image.address && image.address < m.end;
         });
         if (m == mappings.end())
-            throw std::invalid_argument("speculative price build image has no verified mapping");
+            throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedBuild,
+                                         "build image has no verified mapping");
         auto digest = detail::image_digest(image.path.c_str(), m->device, m->inode);
         if (image.name.empty()) build.executable = std::move(digest);
         else if (!build.libraries.emplace(image.name, std::move(digest)).second)
-            throw std::invalid_argument("ambiguous mapped ninfer library for speculative prices");
+            throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedBuild,
+                                         "ambiguous mapped ninfer library");
     }
     if (build.executable.empty())
-        throw std::invalid_argument("cannot identify executable for speculative prices");
+        throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedBuild,
+                                     "cannot identify executable");
     return build;
 }
 } // namespace ninfer::models::speculative

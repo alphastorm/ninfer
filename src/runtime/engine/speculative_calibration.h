@@ -4,6 +4,7 @@
 #include "models/common/speculative/calibration.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/request.h"
+#include "runtime/engine/speculative_cost_startup.h"
 #include "runtime/executor/executor.h"
 
 #include <algorithm>
@@ -22,8 +23,6 @@ struct SpeculativeCalibrationResult {
     std::uint32_t contexts;
     double seconds;
 };
-
-enum class CalibrationMode { Adaptive, Capture };
 
 namespace detail {
 

@@ -280,6 +280,26 @@ Json resource_json(const RankSnapshot& rank) {
     return out;
 }
 
+Json speculative_startup_json(const std::optional<SpeculativeStartupSummary>& startup) {
+    static const SpeculativeStartupSummary unpinned;
+    const auto& s = startup ? *startup : unpinned;
+    return {{"backend", speculative_backend_name(s.backend)},
+            {"length_policy", speculative_length_policy_name(s.length_policy)},
+            {"draft_window", s.draft_window},
+            {"calibrated", s.calibrated},
+            {"costs_pinned", s.costs_pinned},
+            {"calibration_anchors", s.calibration_anchors},
+            {"calibration_contexts", s.calibration_contexts},
+            {"calibration_seconds", s.calibration_seconds},
+            {"target_widths", s.target_widths},
+            {"state", speculative_cost_table_state_name(s.state)},
+            {"on_refusal", speculative_cost_table_policy_name(s.on_refusal)},
+            {"expected_sha256", s.expected_sha256.empty() ? Json(nullptr) : Json(s.expected_sha256)},
+            {"loaded_sha256", s.loaded_sha256.empty() ? Json(nullptr) : Json(s.loaded_sha256)},
+            {"refusal_reason", s.refusal_reason
+                ? Json(speculative_cost_table_refusal_name(*s.refusal_reason)) : Json(nullptr)}};
+}
+
 Json startup_resources_json(const EngineDescription& description, const StartupReport& startup,
                             const EngineSnapshot& snapshot) {
     Json ranks = Json::array();
@@ -300,18 +320,7 @@ Json startup_resources_json(const EngineDescription& description, const StartupR
     if (const auto& ple = startup.load.ple)
         result["ple"] = {{"placement", resolved_ple_placement_name(ple->placement)},
                          {"table_bytes", ple->table_bytes}};
-    if (startup.speculative) {
-        const auto& s         = *startup.speculative;
-        result["speculative"] = {{"backend", speculative_backend_name(s.backend)},
-                                 {"length_policy", speculative_length_policy_name(s.length_policy)},
-                                 {"draft_window", s.draft_window},
-                                 {"calibrated", s.calibrated},
-                                 {"costs_pinned", s.costs_pinned},
-                                 {"calibration_anchors", s.calibration_anchors},
-                                 {"calibration_contexts", s.calibration_contexts},
-                                 {"calibration_seconds", s.calibration_seconds},
-                                 {"target_widths", s.target_widths}};
-    }
+    result["speculative"] = speculative_startup_json(startup.speculative);
     return result;
 }
 

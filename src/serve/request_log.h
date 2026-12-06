@@ -49,7 +49,8 @@ std::string format_server_start_json(
     std::optional<std::uint64_t> artifact_size_bytes);
 std::string format_status_json(const product::ServeOptions& options, const EngineOptions& engine,
                                const std::string& public_model_id, const EngineDescription& description,
-                               const LoadSummary& load, const RuntimeStats& runtime, bool available = true);
+                               const StartupReport& startup, const RuntimeStats& runtime,
+                               bool available = true);
 std::string format_request_start_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp_unix_ms,
                                       const RequestLogContext& context);

@@ -445,7 +445,7 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
 
 void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& definition,
                               q4::SampleKind fault, bool calibration = false,
-                              bool draft_overflow = false) {
+                              bool draft_overflow = false, bool pin_fallback = false) {
     auto spec = contract();
     const bool terminal_cache = fault == q4::SampleKind::NextToken && draft_overflow;
     if (terminal_cache) {
@@ -478,7 +478,27 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
         Executor* executor;
         q4::Session* session;
     } instance{frontend, &executor, &session};
-    rt::EngineCore<Instance> engine(instance, options, {});
+    unsigned calibration_starts = 0;
+    std::optional<price_profile::Refusal> price_refusal;
+    if (pin_fallback) {
+        options.speculative_cost_table = {"prices.json", std::string(64, 'a')};
+        options.startup_observer.callback = [&](const StartupEvent& event) {
+            if (event.phase == StartupPhase::SpeculativeCalibration &&
+                event.status == StartupStatus::Begin)
+                ++calibration_starts;
+        };
+        price_refusal.emplace(SpeculativeCostTableRefusal::UnattestedRank);
+        bool strict_failed = false;
+        try {
+            rt::EngineCore<Instance> strict(instance, options, {}, {}, {}, price_refusal);
+        } catch (const price_profile::Refusal& failure) {
+            strict_failed = failure.reason() == SpeculativeCostTableRefusal::UnattestedRank;
+        }
+        require(strict_failed && calibration_starts == 0,
+                "strict early pin refusal admitted requests or attempted calibration");
+        options.speculative_cost_table.on_refusal = SpeculativeCostTablePolicy::Adaptive;
+    }
+    rt::EngineCore<Instance> engine(instance, options, {}, {}, {}, price_refusal);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     const CancellationView timeout([&] { return std::chrono::steady_clock::now() >= deadline; });
     const auto submit = [&](TokenId id, std::uint32_t budget, std::string digest = {}, int length = 3) {
@@ -499,6 +519,12 @@ void engine_numerical_failure(const std::shared_ptr<const q4::ModelDefinition>& 
     };
     if (calibration) {
         const auto startup = engine.take_speculative_startup();
+        if (pin_fallback)
+            require(startup && startup->state == SpeculativeCostTableState::Degraded &&
+                        startup->refusal_reason == SpeculativeCostTableRefusal::UnattestedRank &&
+                        startup->loaded_sha256.empty() && !startup->costs_pinned &&
+                        calibration_starts == 1,
+                    "a rank refusal did not enter the real adaptive calibration path once");
         require(executor.saw_failed_commit && startup && !startup->calibrated &&
                     startup->calibration_anchors == 0 && engine.is_available() &&
                     submit('B', 1).wait(nullptr, timeout).generated_token_ids == std::vector<TokenId>{'B'},
@@ -575,6 +601,8 @@ int main(int argc, char** argv) {
             else if (name == "calibration-prefill" || name == "calibration-decode")
                 engine_numerical_failure(definition, name == "calibration-prefill" ? q4::SampleKind::FirstToken
                                                                                    : q4::SampleKind::NextToken, true);
+            else if (name == "pin-fallback")
+                engine_numerical_failure(definition, q4::SampleKind::FirstToken, true, false, true);
             else
                 throw std::invalid_argument("unknown containment case");
             return 0;

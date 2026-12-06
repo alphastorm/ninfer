@@ -67,6 +67,18 @@ EngineOptions normalize_engine_options(EngineOptions options) {
 
     if (!options.context_cache.checkpoint_interval)
         throw std::invalid_argument("checkpoint interval must be positive");
+    const auto& pin = options.speculative_cost_table;
+    const bool import = !pin.path.empty();
+    const bool capture = !options.save_speculative_cost_table.empty();
+    if ((import && capture) || ((import || capture) &&
+        (options.speculative.backend == SpeculativeBackend::None ||
+         options.speculative.length_policy != SpeculativeLengthPolicy::Adaptive)))
+        throw std::invalid_argument("choose one cost table input or output and an adaptive backend");
+    if ((!import && (!pin.sha256.empty() || pin.on_refusal != SpeculativeCostTablePolicy::Error)) ||
+        (!pin.sha256.empty() && !price_profile::is_sha256(pin.sha256)) ||
+        (pin.on_refusal != SpeculativeCostTablePolicy::Error &&
+         pin.on_refusal != SpeculativeCostTablePolicy::Adaptive))
+        throw std::invalid_argument("invalid speculative cost table import controls");
     return options;
 }
 
@@ -93,17 +105,19 @@ ConstructedModel construct_model(EngineOptions& options) {
             auto built = detail::build_distributed_model<models::glm5next::ParallelStartup>(
                 reader, options, start);
             return {std::move(built.instance), std::move(built.load),
-                    std::move(built.context_cost)};
+                    std::move(built.context_cost), std::move(built.price_refusal)};
         }
 #endif
         auto built =
             detail::build_prepared_local_model<models::glm5next::Startup>(reader, options, start);
-        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost),
+                std::move(built.price_refusal)};
     }
     case models::Architecture::Inkling2: {
         auto built =
             detail::build_prepared_local_model<models::inkling2::Startup>(reader, options, start);
-        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost),
+                std::move(built.price_refusal)};
     }
     case models::Architecture::Qwen4: {
 #if NINFER_ENABLE_DISTRIBUTED
@@ -113,16 +127,18 @@ ConstructedModel construct_model(EngineOptions& options) {
             auto built = detail::build_distributed_model<models::qwen4::ParallelStartup>(
                 reader, options, start);
             return {std::move(built.instance), std::move(built.load),
-                    std::move(built.context_cost)};
+                    std::move(built.context_cost), std::move(built.price_refusal)};
         }
 #endif
         auto built = detail::build_local_model<models::qwen4::Startup>(reader, options, start);
-        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost),
+                std::move(built.price_refusal)};
     }
     case models::Architecture::Qwen3_5:
     case models::Architecture::Qwen3_5Moe: {
         auto built = detail::build_local_model<models::qwen3_5::Startup>(reader, options, start);
-        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost),
+                std::move(built.price_refusal)};
     }
     }
     throw std::logic_error("architecture has no Engine construction route");

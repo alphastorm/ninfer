@@ -87,6 +87,7 @@ foreach(opt IN ITEMS 0 2)
 endforeach()
 ninfer_add_test(ninfer_price_profile_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_price_profile.cpp"
+          "${PROJECT_SOURCE_DIR}/src/distributed/wire.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/batch.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/speculative/round_plan.cpp"
   LIBRARIES ninfer_sha256 ninfer::json CUDA::cudart)

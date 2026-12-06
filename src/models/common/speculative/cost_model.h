@@ -78,10 +78,11 @@ public:
     [[nodiscard]] const Features& weights() const noexcept { return weights_; }
 
     void fit(std::span<const TimedCostAnchor>, double elapsed_ms = 0.0);
-    void pin_startup_table(const EngineOptions&, const EngineDescription&, const LoadSummary&,
-                           std::span<const std::byte> artifact,
-                           std::span<const std::uint32_t> target_widths,
-                           const CalibrationConstraints&);
+    // Returns the digest of the exact bytes loaded, or an empty string for capture.
+    std::string pin_startup_table(const EngineOptions&, const EngineDescription&, const LoadSummary&,
+                                  std::span<const std::byte> artifact,
+                                  std::span<const std::uint32_t> target_widths,
+                                  const CalibrationConstraints&);
     [[nodiscard]] double base_predict_ms(const CostQuery&) const;
     [[nodiscard]] double predict_ms(const CostQuery&) const;
     void observe_retired_step(const CostQuery&, double total_ms);

@@ -198,7 +198,7 @@ int main() {
         {.domain = ninfer::ContextMemoryDomain::Host, .live_records = 5},
         {.domain = ninfer::ContextMemoryDomain::Host, .history_pool = 0, .live_bytes = 7654}};
     const auto status = Json::parse(format_status_json(options, engine_options, "deployment-alias",
-        description, load, status_runtime, false));
+        description, startup_report, status_runtime, false));
     failures += check(status.at("schema_version") == 2 && status.at("status") == "unavailable" &&
         status.at("identity") == server.at("identity") && server.at("schema_version") == 35 &&
         status.at("identity").at("binary_sha256") == options.binary_sha256 &&
@@ -265,10 +265,16 @@ int main() {
                                                                    {"length_policy", "adaptive"},
                                                                    {"draft_window", 3},
                                                                    {"calibrated", true},
+                                                                   {"costs_pinned", false},
                                                                    {"calibration_anchors", 12},
                                                                    {"calibration_contexts", 4},
                                                                    {"calibration_seconds", 0.75},
-                                                                   {"target_widths", {1, 2, 4}}},
+                                                                   {"target_widths", {1, 2, 4}},
+                                                                   {"state", "unpinned"},
+                                                                   {"on_refusal", "error"},
+                                                                   {"expected_sha256", nullptr},
+                                                                   {"loaded_sha256", nullptr},
+                                                                   {"refusal_reason", nullptr}},
               "startup speculative length policy and calibration are missing");
     failures +=
         check(server.at("engine").at("proposal_head") == "optimized", "proposal head missing");

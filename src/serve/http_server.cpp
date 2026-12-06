@@ -487,7 +487,7 @@ void HttpServer::register_routes() {
         res.status = available ? 200 : 503;
         res.set_header("Cache-Control", "no-store");
         res.set_content(format_status_json(options_, service_->engine_options(), public_model_id_,
-            service_->description(), service_->startup_report().load, snapshot.runtime, available), "application/json");
+            service_->description(), service_->startup_report(), snapshot.runtime, available), "application/json");
     });
     register_checkpoint_routes(server_);
     register_monitor_routes();

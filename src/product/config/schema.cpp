@@ -72,7 +72,12 @@ constexpr FieldSpec kFields[] = {
      "default|adaptive|fixed", "Draft verification length policy; CLI fixed, serve adaptive.",
      Scope::Generation},
     {Field::SpecCostTable, "speculative.cost_table", "--spec-cost-table", "", "FILE",
-     "Load immutable adaptive verification prices instead of measuring them."},
+     "Load immutable adaptive verification prices instead of measuring them (strict by default)."},
+    {Field::SpecCostTableSha256, "speculative.cost_table_sha256", "--spec-cost-table-sha256", "", "HEX",
+     "Expected lowercase SHA-256 of the imported cost table."},
+    {Field::SpecCostTableOnRefusal, "speculative.cost_table_on_refusal",
+     "--spec-cost-table-on-refusal", "", "error|adaptive",
+     "Import only: fail (error, default) or calibrate adaptively if the pin is refused."},
     {Field::SpecSaveCostTable, "speculative.save_cost_table", "--save-spec-cost-table", "", "FILE",
      "Write and pin the startup calibration result; the file must not already exist."},
     {Field::MediaCache, "media.cache_capacity", "--media-cache-capacity", "", "SIZE",
@@ -462,6 +467,8 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return enumeration(value, {"full", "optimized"});
     case Field::SpecLengthPolicy:
         return enumeration(value, {"adaptive", "fixed"});
+    case Field::SpecCostTableOnRefusal:
+        return enumeration(value, {"error", "adaptive"});
     case Field::ReasoningEffort:
         return enumeration(value, {"none", "minimal", "low", "medium", "high", "xhigh", "max"});
     case Field::ConstraintKind:
@@ -489,6 +496,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     }
     case Field::BinarySha256:
     case Field::ArtifactSha256:
+    case Field::SpecCostTableSha256:
     case Field::ConfigSha256: {
         auto digest = text(value);
         if (digest.size() != 64 || digest.find_first_not_of(kLowerHex) != digest.npos)

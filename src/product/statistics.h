@@ -37,6 +37,8 @@ struct GenerationRates {
 [[nodiscard]] const char* context_domain_name(ContextMemoryDomain) noexcept;
 [[nodiscard]] nlohmann::json context_capacity_json(std::span<const ContextPoolCapacity>);
 [[nodiscard]] nlohmann::json context_usage_json(const RuntimeStats&);
+[[nodiscard]] nlohmann::json speculative_startup_json(
+    const std::optional<SpeculativeStartupSummary>&);
 [[nodiscard]] nlohmann::json startup_resources_json(const EngineDescription&, const StartupReport&,
                                                     const EngineSnapshot&);
 // Subtract only cumulative counters. Current gauges, allocation capacities and lifetime peaks

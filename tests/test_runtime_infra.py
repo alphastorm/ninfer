@@ -1,4 +1,5 @@
 import dataclasses
+import hashlib
 import io
 import json
 import os
@@ -9,7 +10,10 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
 
+from tools.lifecycle import ninfer_container as lifecycle
 from tools.lifecycle.ninfer_container import LifecycleError, load_config
 from tools.release.package import ReleaseOptions, package_release
 from tools.release.runtime_archive import PLATFORM, ReleaseError, unpack_runtime_archive
@@ -131,8 +135,246 @@ class LifecycleConfig(unittest.TestCase):
             tuning = ["--proposal-head", "optimized", "--host-cache-capacity", "8 GiB"]
             path.write_text(json.dumps({**profile, "args": tuning}), encoding="utf-8")
             self.assertEqual(load_config(path).args, tuple(tuning))
-            for override in ("--config", "--host=0.0.0.0", "--binary-sha256=" + "a" * 64):
+            for override in (
+                "--config", "--host=0.0.0.0", "--binary-sha256=" + "a" * 64,
+                "--spec-cost-table", "--spec-cost-table=/tmp/prices.json",
+                "--spec-cost-table-sha256=" + "a" * 64, "--spec-cost-table-on-refusal=adaptive",
+                "--save-spec-cost-table=/tmp/would-overwrite.json",
+            ):
                 with self.subTest(override=override):
                     path.write_text(json.dumps({**profile, "args": [*tuning, override]}), encoding="utf-8")
                     with self.assertRaisesRegex(LifecycleError, "lifecycle-owned option"):
                         load_config(path)
+
+    def test_absent_pin_keeps_pre_change_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps({
+                "image": "ninfer:test", "container": "test", "model_path": "/models/qwen4.ninfer",
+                "model_id": "q4-ninfer", "deployment_profile": "rtx5090", "port": 8080,
+                "request_log_dir": "/logs", "api_key_file": "/secrets/api-key",
+                "args": ["--proposal-head", "optimized"],
+            }))
+            config = load_config(path)
+            self.assertEqual(lifecycle.canonical_config_sha256(config),
+                             "a3bcf0b2bd8ca3062ba6695ca3b845f6420e3c2271fa1f65b341449033386b78")
+
+
+class LifecycleCostTable(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=SOURCE)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.path = self.root / "runtime.json"
+        self.model = self.root / "model.ninfer"
+        self.model.write_bytes(b"model fixture")
+        self.key = self.root / "key"
+        self.key.write_text("test-only-key\n")
+        self.key.chmod(0o600)
+        self.logs = self.root / "logs"
+        self.logs.mkdir()
+        self.bytes = json.dumps({
+            "format": "ninfer.speculative-cost.v4", "key": "a" * 64, "weights": [1.0] * 16,
+        }).encode()
+        self.digest = hashlib.sha256(self.bytes).hexdigest()
+        self.table = self.root / "prices" / self.digest / "table.json"
+        self.entrypoint = ["/opt/vendor/entrypoint.sh"]
+        self.log = "requests-20260203T040506.000001Z.jsonl"
+
+    def config(self, *, adaptive=False):
+        pin = {"path": str(self.table), "sha256": self.digest}
+        if adaptive:
+            pin["on_refusal"] = "adaptive"
+        self.path.write_text(json.dumps({
+            "image": "ninfer:test", "container": "test", "model_path": str(self.model),
+            "model_id": "q4-ninfer", "deployment_profile": "rtx5090", "port": 8080,
+            "request_log_dir": str(self.logs), "api_key_file": str(self.key),
+            "restart_policy": "unless-stopped", "args": ["--spec", "dflash2", "--draft-tokens", "7"],
+            "spec_cost_table": pin,
+        }))
+        return load_config(self.path)
+
+    def stage(self):
+        self.table.parent.mkdir(parents=True, exist_ok=True)
+        self.table.write_bytes(self.bytes)
+
+    def identity(self, config):
+        return lifecycle.RuntimeIdentity(
+            "sha256:" + "1" * 64, "2" * 64, lifecycle.sha256_file(self.model),
+            lifecycle.canonical_config_sha256(config),
+        )
+
+    def inspection(self, config, identity, log_name=None):
+        return {
+            "Image": identity.image_id,
+            "Config": {
+                "User": f"{os.geteuid()}:{os.getegid()}",
+                "Entrypoint": self.entrypoint,
+                "Labels": {
+                    "org.ninfer.lifecycle": "tools.lifecycle.ninfer_container",
+                    "org.ninfer.binary-sha256": identity.binary_sha256,
+                    "org.ninfer.model-artifact-sha256": identity.model_artifact_sha256,
+                    "org.ninfer.config-sha256": identity.config_sha256,
+                },
+                "Cmd": [
+                    "/usr/local/bin/ninfer-serve", "/models/model.ninfer",
+                    "--host", "0.0.0.0", "--port", "8080", "--model-id", "q4-ninfer",
+                    "--binary-sha256", identity.binary_sha256,
+                    "--artifact-sha256", identity.model_artifact_sha256,
+                    "--config-sha256", identity.config_sha256,
+                    "--deployment-profile", "rtx5090",
+                    "--request-log-jsonl", f"/logs/{log_name or self.log}",
+                    "--api-key-file", "/run/secrets/ninfer_api_key",
+                    "--spec-cost-table", "/run/ninfer/spec-cost/table.json",
+                    "--spec-cost-table-sha256", self.digest,
+                    "--spec-cost-table-on-refusal", config.spec_cost_table.on_refusal,
+                    "--spec", "dflash2", "--draft-tokens", "7",
+                ],
+            },
+            "HostConfig": {
+                "RestartPolicy": {"Name": "unless-stopped"}, "CapDrop": ["ALL"],
+                "IpcMode": "host", "SecurityOpt": ["no-new-privileges=true"], "Privileged": False,
+            },
+            "Mounts": [
+                {"Type": "bind", "Source": str(source), "Destination": destination, "RW": writable}
+                for source, destination, writable in (
+                    (self.model, "/models/model.ninfer", False),
+                    (self.logs, "/logs", True),
+                    (self.key, "/run/secrets/ninfer_api_key", False),
+                    (self.table.parent, "/run/ninfer/spec-cost", False),
+                )
+            ],
+        }
+
+    def status(self, config, identity, *, reason=None):
+        return {
+            "artifact_type": "ninfer_server_status", "schema_version": 2, "status": "ok",
+            "identity": {"binary_sha256": identity.binary_sha256,
+                         "model_artifact_sha256": identity.model_artifact_sha256,
+                         "config_sha256": identity.config_sha256, "deployment_profile": "rtx5090"},
+            "runtime": {"public_model_id": "q4-ninfer"},
+            "speculative": {
+                "state": "degraded" if reason else "loaded",
+                "on_refusal": config.spec_cost_table.on_refusal,
+                "expected_sha256": self.digest, "loaded_sha256": None if reason else self.digest,
+                "costs_pinned": reason is None, "refusal_reason": reason,
+            },
+        }
+
+    def test_strict_start_and_status_measure_the_same_pin(self):
+        self.stage()
+        config = self.config()
+        identity = self.identity(config)
+        live = self.status(config, identity)
+        expected = [part for key, value in dataclasses.asdict(identity).items()
+                    for part in ("--expect-" + key.replace("_", "-"), value)]
+        parser = lifecycle.create_parser()
+        launch = parser.parse_args(["start", "--config", str(self.path), *expected])
+        query = parser.parse_args(["status", "--config", str(self.path), *expected])
+        inspected = None
+
+        def docker(args):
+            nonlocal inspected
+            if args[0] == "run":
+                bind = args[args.index("--mount") + 1]
+                self.assertEqual(bind, f"type=bind,source={self.table.parent},"
+                                       "target=/run/ninfer/spec-cost,readonly")
+                command = args[args.index(identity.image_id) + 1:]
+                log = command[command.index("--request-log-jsonl") + 1].removeprefix("/logs/")
+                inspected = self.inspection(config, identity, log)
+                self.assertEqual(command, inspected["Config"]["Cmd"])
+                return subprocess.CompletedProcess(args, 0, stdout="container-id\n")
+            self.assertEqual(args, [
+                "image", "inspect", "--format", "{{json .Config.Entrypoint}}", identity.image_id,
+            ])
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(self.entrypoint))
+
+        launched, reported = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(lifecycle.shutil, "which", return_value="docker"),
+            mock.patch.multiple(
+                lifecycle, docker=docker, inspect_container=lambda _: inspected,
+                require_gpu_idle=lambda: None, port_is_open=lambda _: False,
+                image_id=lambda _: identity.image_id, image_binary_sha256=lambda _: identity.binary_sha256,
+                wait_for_health=lambda *_: None, fetch_status=lambda _: live,
+            ),
+        ):
+            with redirect_stdout(launched):
+                launch.handler(launch)
+            with redirect_stdout(reported):
+                query.handler(query)
+            self.table.write_bytes(self.bytes + b"\n")
+            with self.assertRaisesRegex(LifecycleError, "digest_mismatch"):
+                query.handler(query)
+        self.assertEqual(json.loads(launched.getvalue())["spec_cost_table"], live["speculative"])
+        self.assertEqual(json.loads(reported.getvalue())["speculative"], live["speculative"])
+        self.assertNotIn(str(self.root), launched.getvalue() + reported.getvalue())
+
+    def test_inspected_mounts_entrypoint_and_argv_cannot_drift(self):
+        self.stage()
+        config = self.config()
+        identity = self.identity(config)
+        with mock.patch.object(lifecycle, "image_entrypoint", return_value=self.entrypoint):
+            for reason, corrupt in (
+                ("mount configuration", lambda row: row["Mounts"][-1].update(RW=True)),
+                ("mount configuration", lambda row: row["Mounts"][-1].update(Type="volume")),
+                ("mount source", lambda row: row["Mounts"][-1].update(Source=str(self.root))),
+                ("unexpected mounts", lambda row: row["Mounts"][-1].update(Destination="/wrong")),
+                ("unexpected mounts", lambda row: row["Mounts"].append(
+                    dict(row["Mounts"][0], Destination="/extra"))),
+                ("unexpected mounts", lambda row: row["Mounts"].append(row["Mounts"][0])),
+                ("entrypoint", lambda row: row["Config"].update(Entrypoint=["/bin/sh", "-c"])),
+                ("command", lambda row: row["Config"]["Cmd"].__setitem__(0, "/bin/true")),
+                ("command", lambda row: row["Config"]["Cmd"].append("--spec-cost-table-on-refusal=adaptive")),
+                ("command", lambda row: row["Config"]["Cmd"].append("--host=127.0.0.1")),
+            ):
+                with self.subTest(reason=reason, case=corrupt.__code__.co_firstlineno):
+                    row = self.inspection(config, identity)
+                    corrupt(row)
+                    with self.assertRaisesRegex(LifecycleError, reason):
+                        lifecycle.verify_container_configuration(config, row)
+
+    def test_adaptive_first_install_and_restart_do_not_substitute_bytes(self):
+        strict = self.config()
+        config = self.config(adaptive=True)
+        identity = self.identity(config)
+        self.assertEqual(identity, self.identity(strict))
+        lifecycle.verify_spec_cost_table(config, prepare=True)
+        directory = self.table.parent.stat().st_ino
+        self.assertEqual(list(self.table.parent.iterdir()), [])
+        with self.assertRaisesRegex(LifecycleError, "table_unavailable"):
+            lifecycle.verify_spec_cost_table(strict)
+        for content, reason in ((None, "table_unavailable"), (self.bytes + b" ", "digest_mismatch"),
+                                (self.bytes, None)):
+            with self.subTest(reason=reason):
+                if content is not None:
+                    self.table.write_bytes(content)
+                lifecycle.verify_spec_cost_table(config)
+                outcome = lifecycle.verify_status(config, identity, self.status(config, identity, reason=reason))
+                self.assertEqual(outcome["state"], "degraded" if reason else "loaded")
+                self.assertEqual(outcome["loaded_sha256"], None if reason else self.digest)
+                self.assertEqual(self.table.parent.stat().st_ino, directory)
+                if content is not None:
+                    self.assertEqual(self.table.read_bytes(), content)
+                    self.table.unlink()
+        self.table.symlink_to(self.key)
+        lifecycle.verify_spec_cost_table(config)
+        with self.assertRaisesRegex(LifecycleError, "table_unavailable"):
+            lifecycle.verify_spec_cost_table(strict)
+        self.table.unlink()
+        (self.table.parent / "unexpected-file").touch()
+        with self.assertRaisesRegex(LifecycleError, "must contain only the table"):
+            lifecycle.verify_spec_cost_table(config)
+
+    def test_status_never_qualifies_degraded_or_unrequested_prices_as_strict(self):
+        config = self.config()
+        identity = self.identity(config)
+        for mutated in (
+            dict(state="degraded", costs_pinned=False, loaded_sha256=None, refusal_reason="profile_mismatch"),
+            dict(loaded_sha256="0" * 64), dict(expected_sha256="0" * 64),
+            dict(on_refusal="adaptive"), dict(costs_pinned=False),
+        ):
+            status = self.status(config, identity)
+            status["speculative"].update(mutated)
+            with self.subTest(mutated=mutated), self.assertRaisesRegex(LifecycleError, "speculative cost table"):
+                lifecycle.verify_status(config, identity, status)
