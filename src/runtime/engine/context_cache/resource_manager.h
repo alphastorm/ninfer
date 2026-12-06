@@ -2239,15 +2239,17 @@ public:
         const auto could_fit = [&](const Owner* promoted) {
             if constexpr (requires { session.project_reclaim(); }) {
                 auto view = session.project_reclaim();
+                const Settlement settlement{promoted};
+                auto need = replan ? replan(view, settlement) : std::optional(current);
+                if (!need || need->impossible() || need->waiting()) return false;
+                if (need->feasible()) return true;
+                prepare_ledger(session, cursor);
                 ReclaimCursor decision{.victims = cursor.victims, .owners = cursor.owners,
                     .admission = cursor.admission, .id = cursor.id,
                     .ledger = std::make_unique<Ledger>(session, *cursor.ledger),
                     .ledger_catalog_revision = cursor.ledger_catalog_revision,
                     .rights = cursor.rights, .protected_points = cursor.protected_points};
-                const Settlement settlement{promoted};
-                auto need = replan ? replan(view, settlement) : std::optional(current);
-                while (need && !need->feasible()) {
-                    if (need->impossible() || need->waiting()) return false;
+                do {
                     const auto step = [&](const ContextAssessment& target, bool watermark) {
                         Evaluation projected{.cursor = &decision, .settlement = settlement, .view = &view};
                         return trial(view, decision, *need, target, watermark, projected);
@@ -2260,8 +2262,8 @@ public:
                     // other step dropped a Device or redundant Host replica in this view.
                     if (*progress == ReclaimProgress::Deferred) break;
                     need = replan ? replan(view, settlement) : std::optional(view.assess(current.demand));
-                }
-                if (!need) return false;
+                    if (!need || need->impossible() || need->waiting()) return false;
+                } while (!need->feasible());
             } else {
                 // Without a durable move adapter the only quotable settlement is
                 // a complete direct release; never enter native execution for it.
@@ -2276,16 +2278,18 @@ public:
                     selection.commit(*next);
                 }
             }
-            waiting_for_checkpoint = true;
             return true;
         };
-        if ((settling || ((denied || named_source) &&
-                          std::ranges::any_of(owners_, [](const auto& o) { return o.awaiting_store.has_value(); }))) &&
-            could_fit(nullptr)) return ReclaimProgress::Deferred;
-        if ((protected_named || named_source) && !cursor.admission && cursor.rights.purpose != ReclaimPurpose::OptionalWrite) {
-            for (const auto& owner : owners_)
-                if (owner.awaiting_store && owner.can_promote() && could_fit(&owner))
-                    return ReclaimProgress::Deferred;
+        const bool check_abandonment = settling || ((denied || named_source) &&
+            std::ranges::any_of(owners_, [](const auto& o) { return o.awaiting_store.has_value(); }));
+        const bool check_promotion = (protected_named || named_source) && !cursor.admission &&
+                                     cursor.rights.purpose != ReclaimPurpose::OptionalWrite;
+        if ((check_abandonment && could_fit(nullptr)) ||
+            (check_promotion && std::ranges::any_of(owners_, [&](const auto& owner) {
+                return owner.awaiting_store && owner.can_promote() && could_fit(&owner);
+            }))) {
+            waiting_for_checkpoint = true;
+            return ReclaimProgress::Deferred;
         }
         return settling || protected_named ? ReclaimProgress::Protected : ReclaimProgress::Blocked;
     }

@@ -300,8 +300,11 @@ void takeover_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
     Cache cache(true, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
     auto lineage = std::make_shared<runtime::CheckpointGate>("lineage");
     auto holder = std::make_shared<runtime::CheckpointGate>("holder");
-    auto branch = f.bind(frontier, 71, 0);
-    f.grant(branch, frontier);
+    auto branch = f.bind(frontier - 1, 71, 0);
+    f.grant(branch, frontier - 1);
+    const auto shallow = f.finish(branch);
+    branch = f.bind(frontier, 71, 0, shallow);
+    f.grant(branch, 1);
     auto capture = f.s.prepare_capture(branch);
     require(capture && capture->reserved && f.s.start_prefill(branch), "could not reserve input capture");
     require(next<q4::PrefillProgress>(f.s).rows.at(0).capture_ready &&
@@ -311,22 +314,26 @@ void takeover_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
     const auto input = captured.captured_checkpoints.at(0);
     require(f.s.checkpoint_metadata(input).role == runtime::CheckpointRole::InputReplay,
             "waiting source is not an InputReplay");
-    f.grant(branch, 0);
-    const auto shallow = f.finish(branch);
+    require(f.s.abort(branch).status == runtime::ConsumeStatus::Consumed, "capture writer did not retire");
     auto fork = f.bind(frontier + 1, 71, 0, input);
     f.grant(fork, 1);
     const auto deep = f.finish(fork);
-    publish_endpoint(f, cache, {shallow}, f.prompt(frontier, 71), 1, holder, "keep", true);
+    publish_endpoint(f, cache, {shallow}, f.prompt(frontier - 1, 71), 1, holder, "keep", true);
     publish_endpoint(f, cache, {input, deep}, f.prompt(frontier + 1, 71), 2, lineage, "old", true);
 
     // Neither abandoning the successor nor reclaiming the old family can supply
     // a KV block to root fallback: an unrelated checkpoint retains each page.
     const auto other = f.seed(73);
-    fork = f.bind(4, 73, 0, other);
-    f.grant(fork, 1);
-    const auto successor = f.finish(fork);
+    // Seven States in two four-slot blocks. Even erasing both old points
+    // cannot empty or compact away a whole State block for a root's KV.
+    auto successor = other;
+    for (unsigned n : {4U, 5U, 6U}) {
+        fork = f.bind(n, 73, 0, successor);
+        f.grant(fork, 1);
+        successor = f.finish(fork);
+    }
     auto replacement = same_gate ? lineage : std::make_shared<runtime::CheckpointGate>("unrelated");
-    publish_endpoint(f, cache, {successor}, f.prompt(4, 73), 3, replacement, "new", false);
+    publish_endpoint(f, cache, {successor}, f.prompt(6, 73), 3, replacement, "new", false);
 
     std::vector<TokenId> ids(frontier, 71);
     ids.push_back(72);
@@ -351,7 +358,7 @@ void takeover_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
     const bool bound = same_gate && stored;
     require(actual == (bound ? BindOutcome::Bound : BindOutcome::Refused) && !moves &&
             f.s.valid_checkpoint(input) != bound && f.s.valid_checkpoint(deep) != bound &&
-            f.s.valid_checkpoint(shallow) && f.s.valid_checkpoint(other) && f.s.valid_checkpoint(successor),
+            f.s.valid_checkpoint(shallow) && f.s.valid_checkpoint(other) && (!stored || f.s.valid_checkpoint(successor)),
             "live takeover did not Move the shallow source and retire only its longer sibling");
 }
 

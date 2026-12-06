@@ -399,9 +399,9 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
                                               const typename ResourceManagement::BindingReplan& replan) {
     if (assessment.ready()) return ReclaimProgress::Retry;
     if (assessment.waiting()) return ReclaimProgress::Deferred;
-    if (assessment.impossible() && !replan) return ReclaimProgress::Blocked;
+    if (assessment.impossible() && (!replan || excluded.empty())) return ReclaimProgress::Blocked;
     if (checkpoint_boundary()) return ReclaimProgress::Deferred;
-    if (instance_.session->reclaim_capture_reservation(assessment)) {
+    if (!assessment.impossible() && instance_.session->reclaim_capture_reservation(assessment)) {
         request_admission_check();
         return ReclaimProgress::Changed;
     }
@@ -417,7 +417,7 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
         if (progress == ReclaimProgress::Changed) { request_admission_check(); }
         return progress;
     }
-    if (cursor && cursor->rights.purpose != ReclaimPurpose::Execution)
+    if (assessment.impossible() || (cursor && cursor->rights.purpose != ReclaimPurpose::Execution))
         return progress;
     auto blocked = progress;
     std::vector<Checkpoint> paused_sources;
