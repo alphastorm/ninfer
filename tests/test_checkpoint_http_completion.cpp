@@ -272,19 +272,50 @@ int hold_delete_sync(Fault op, std::string_view path) {
     return 0;
 }
 
-void sse_stop_latch(bool before_put) {
+enum class StopAt { DagWait, PeerProbe, TerminalWrite };
+
+void sse_stop_latch(StopAt boundary) {
     Temp tmp;
-    std::binary_semaphore admitted{0}, start_provider{0}, notifying{0}, finish_stop{0};
+    std::binary_semaphore parked{0}, resume{0}, notifying{0}, finish_stop{0};
+    bool connected = false;
     Server server(tmp.path, [&]{
         if (handling_stop) { notifying.release(); finish_stop.acquire(); }
     }, [&](const httplib::Request& req, httplib::Response& res) {
-        if (before_put && req.path=="/v1/responses" && res.is_chunked_content_provider_) {
+        if (req.path!="/v1/responses" || !res.is_chunked_content_provider_) return;
+        if (boundary==StopAt::DagWait) {
             // Admission (including begin_publication) has finished. Hold the
             // provider until DELETE owns the DAG, then observe its put attempt.
             put_mutex = server.http.openai_responses_store_.mutex_.native_handle();
-            admitted.release();
-            start_provider.acquire();
+            parked.release();
+            resume.acquire();
+            return;
         }
+        res.content_provider_ = [&, provide=std::move(res.content_provider_)](
+            auto offset, auto length, httplib::DataSink& sink) {
+            httplib::DataSink fenced;
+            fenced.done = sink.done;
+            fenced.write = [&](const char* data, std::size_t size) {
+                const std::string_view frame(data,size);
+                if (boundary==StopAt::PeerProbe && frame.starts_with("event: response.output_item.done\n"))
+                    put_mutex = server.http.openai_responses_store_.mutex_.native_handle();
+                if (boundary==StopAt::TerminalWrite && frame.starts_with("event: response.completed\n")) {
+                    parked.release(); // Row inserted and acknowledged, terminal not written.
+                    resume.acquire();
+                }
+                return sink.write(data,size);
+            };
+            fenced.is_writable = [&] {
+                // This provider's DAG lock attempt has returned: fence the
+                // actual peer probe under the lock, not the earlier check.
+                if (boundary==StopAt::PeerProbe && at_put.try_acquire()) {
+                    parked.release();
+                    resume.acquire();
+                    return connected = sink.is_writable();
+                }
+                return sink.is_writable();
+            };
+            return provide(offset,length,fenced);
+        };
     });
     const auto previous = server.create("first");
     std::string frames;
@@ -295,8 +326,8 @@ void sse_stop_latch(bool before_put) {
     });
     std::jthread deletion;
     bool deleted = false;
-    if (before_put) {
-        admitted.acquire();
+    parked.acquire();
+    if (boundary==StopAt::DagWait) {
         check(save(server.store,snapshot(foreign,"unrelated")).committed(),"could not seed unrelated disk row");
         hook.store(hold_delete_sync);
         deletion = std::jthread([&]{
@@ -304,9 +335,9 @@ void sse_stop_latch(bool before_put) {
             deleted = r && r->status==200;
         });
         at_delete_sync.acquire();
-        start_provider.release();
+        resume.release();
         at_put.acquire();
-    } else peer.join(); // Positive control: Stop cannot retract an inserted endpoint.
+    }
 
     std::binary_semaphore listening{0};
     std::jthread monitor([&]{
@@ -324,33 +355,36 @@ void sse_stop_latch(bool before_put) {
     check(pthread_kill(monitor.native_handle(),SIGTERM)==0,"signal Stop monitor");
     notifying.acquire();
     const bool latch_only = !server.generation.checkpoints()->allows_pressure_loss() && !server.generation.draining_.load();
-    if (before_put) {
+    if (boundary==StopAt::DagWait) {
         finish_delete.release();
         deletion.join();
         hook.store(nullptr);
-        peer.join();
-    }
+    } else resume.release();
+    peer.join();
     finish_stop.release();
     monitor.join();
     server.listener.join();
-    check(latch_only && (!before_put || deleted),"did not release committed DELETE inside the Stop latch interval");
+    check(latch_only,"provider resumed outside the Stop latch interval");
+    if (boundary==StopAt::DagWait) check(deleted,"unrelated DELETE failed");
+    if (boundary==StopAt::PeerProbe) check(connected,"peer disconnected during final probe");
     check(frames.starts_with("event: response.created\ndata: ") &&
           frames.find("event: response.output_item.done")!=frames.npos,"missing pre-terminal SSE delivery");
     const auto first = frames.find("data: ")+6;
     const std::string id = Json::parse(frames.substr(first,frames.find('\n',first)-first)).at("response").at("id");
-    const auto& survivor = before_put ? previous : id;
+    const bool retained = boundary==StopAt::TerminalWrite;
+    const auto& survivor = retained ? id : previous;
     check(server.generation.finish_serving(true)==0,"final save failed");
     auto& responses = server.http.openai_responses_store_;
     const bool inserted = bool(responses.get_for_session(id,session));
     const bool acknowledged = server.endpoint==id;
     const bool persisted = bool(server.store.load(session,id).checkpoint);
-    check(inserted==!before_put && acknowledged==!before_put && persisted==!before_put,
+    check(inserted==retained && acknowledged==retained && persisted==retained,
           "Stop boundary: inserted="+std::to_string(inserted)+" acknowledged="+std::to_string(acknowledged)+
           " persisted="+std::to_string(persisted));
     const auto disk = server.store.load(session,survivor).checkpoint;
     check(server.endpoint==survivor && responses.get_for_session(survivor,session) &&
           disk && disk->origin_authenticated && disk->responses.latest_response_id==survivor &&
-          (frames.find("event: response.completed")!=frames.npos)==!before_put,
+          (frames.find("event: response.completed")!=frames.npos)==retained,
           "Stop lost the surviving endpoint or delivered the wrong terminal frame");
 }
 }
@@ -364,8 +398,11 @@ int main(int argc,char** argv) {
             sse_retain_boundary(true);
         }
         else if (name=="sse_stop_latch") {
-            sse_stop_latch(false);
-            sse_stop_latch(true);
+            sse_stop_latch(StopAt::DagWait);
+        }
+        else if (name=="sse_stop_insert") {
+            sse_stop_latch(StopAt::TerminalWrite);
+            sse_stop_latch(StopAt::PeerProbe);
         }
         else media_completion(name=="media_url");
     });
