@@ -1056,7 +1056,9 @@ struct AdmissionExport {
     }
 };
 
-void exhausted_scan(const char* root, std::shared_ptr<const q4::ModelDefinition> model,
+enum class ScanRecovery { None, Younger, Publication };
+
+void exhausted_scan(ScanRecovery recovery, const char* root, std::shared_ptr<const q4::ModelDefinition> model,
                     const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
     using namespace std::chrono_literals;
     using Access = runtime::AdmissionTestAccess;
@@ -1084,41 +1086,106 @@ void exhausted_scan(const char* root, std::shared_ptr<const q4::ModelDefinition>
     runtime::EngineCore<AdmissionInstance> core(instance, options, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
     using Core = decltype(core);
     auto pressure = std::make_unique<runtime::CheckpointPressure>([&](auto& proof, const auto& bound) {
-        ++reads;
+        // The last owner's retry fails first. The younger row's new read for
+        // the first owner succeeds, with no publication or native catalog change.
+        if (++reads == 2 * owners + 1 && recovery == ScanRecovery::Younger) readers.drain();
         auto reader = proof.reader();
         f.s.validate_checkpoint_import(codec::read_index(*reader, bound), *reader, bound);
         return ProofStatus::Available;
     }, [&] { core.checkpoint_wake(); verdict.release(); });
     pressure->oracle(oracle); // no producer for any of the alternatives
-    std::optional<Core::Submission> row;
+    if (recovery == ScanRecovery::Publication) {
+        struct Settled : runtime::PressureCheckpointHandler {
+            const sv::CheckpointTerminalSignal& terminal;
+            explicit Settled(const sv::CheckpointTerminalSignal& terminal) : terminal(terminal) {}
+            std::optional<std::uint64_t> terminal_revision() const noexcept override { return terminal.revision(); }
+            bool allows_pressure_loss() const noexcept override { return false; }
+            void save_before_eviction(std::span<runtime::PressureCheckpointVictim> victims) noexcept override {
+                for (auto& victim : victims) victim.outcome = runtime::PressureCheckpointOutcome::Settled;
+            }
+            runtime::PressureCheckpointOutcome invalidate_saved(std::string_view, std::string_view) noexcept override {
+                return runtime::PressureCheckpointOutcome::Settled;
+            }
+        };
+        pressure->handler(std::make_shared<Settled>(oracle->store.terminal()));
+    }
+    std::optional<Core::Submission> row, younger;
     require(core.checkpoint_call(Core::CheckpointCall::Control, [&] {
         auto& cache = Access::catalog(core);
         Access::install(core, std::move(pressure));
         Access::next_request(core);
         std::vector<q4::CheckpointHandle> points;
+        std::optional<AdmissionExport> first_capture;
+        std::string first_key;
+        std::ranges::fill(f.rank->memory[0], std::byte{});
         for (unsigned i = 0; i < owners; ++i) {
             const auto id = std::to_string(i);
             const auto key = std::string(64-id.size(), 'a') + id;
             const auto h = f.seed(40+i);
             points.push_back(h);
             publish_endpoint(f, cache, {h}, f.prompt(3,40+i), i+1, std::make_shared<runtime::CheckpointGate>(key), "resp-a", true);
-            const AdmissionExport capture(f, h, f.root / ("export-" + id));
+            AdmissionExport capture(f, h, f.root / ("export-" + id));
             require(oracle->store.save(disk::snapshot(key), [&](auto& w) { return capture.deliver(w); },
                                        disk::publish).committed(), "could not seed exact generation");
+            if (i == 0 && recovery == ScanRecovery::Publication) {
+                first_key = key;
+                first_capture.emplace(std::move(capture));
+            }
         }
-        auto input = prepared(std::vector<TokenId>(4,143), false);
-        const auto summary = input.summary();
-        runtime::ResolvedRequestOptions request;
-        request.execution.requested_output_tokens = 1;
-        request.execution.allow_prefix_reuse = false;
-        request.output.raw = true;
-        row.emplace(core.submit(std::move(input), summary, 0, request, OutputConsumerMode::Aggregate, {}));
+        const auto submit = [&](TokenId token) {
+            auto input = prepared(std::vector<TokenId>(4, token), false);
+            const auto summary = input.summary();
+            runtime::ResolvedRequestOptions request;
+            request.execution.requested_output_tokens = 1;
+            request.execution.allow_prefix_reuse = false;
+            request.output.raw = true;
+            return core.submit(std::move(input), summary, 0, request, OutputConsumerMode::Aggregate, {});
+        };
+        row.emplace(submit(143));
         // Every alternative is independently sufficient and still named. Hold the
         // reader queue full: no proof, catalog or provider revision moves.
         readers.fill();
         const auto revision = f.s.checkpoint_catalog_revision();
-        for (unsigned i = 0; i < 2 * owners; ++i)
+        for (unsigned i = 0; i < 2 * owners; ++i) {
+            if (i == 2 * owners - 1 && recovery == ScanRecovery::Younger) younger.emplace(submit(144));
             require(!Access::scan(core) && verdict.try_acquire_for(2s), "missing queue-full verifier completion");
+        }
+        if (recovery == ScanRecovery::Younger) {
+            require(verdict.try_acquire_for(2s) && reads == 2 * owners + 1 &&
+                    f.s.checkpoint_catalog_revision() == revision, "younger admission did not complete its new read");
+            require(Access::scan(core), "older admission ignored the younger row's ready proof");
+        } else if (recovery == ScanRecovery::Publication) {
+            readers.drain();
+            // The store has published the replacement, but its notification has
+            // not reached pressure. Run the entire next scan inside that window.
+            auto& signal = oracle->store.terminal();
+            const auto epoch = signal.revision();
+            std::binary_semaphore entered{0}, resume{0};
+            sv::CheckpointTerminalSignal::Wake listen = [&] {
+                entered.release();
+                resume.acquire();
+                cache.pressure->notified();
+            };
+            signal.listen(listen);
+            auto writer = std::async(std::launch::async, [&] {
+                return oracle->store.save(disk::snapshot(first_key),
+                    [&](auto& w) { return first_capture->deliver(w); }, disk::publish);
+            });
+            const bool published = entered.try_acquire_for(2s) && signal.revision() != epoch;
+            const bool rechecked = published && !Access::scan(core) && verdict.try_acquire_for(2s);
+            const bool bound = rechecked && Access::scan(core);
+            resume.release();
+            const auto saved = writer.get();
+            signal.disconnect();
+            require(saved.committed() && published, "replacement did not enter its publication listener");
+            require(bound, "old read budget refused admission before the publication listener returned");
+        }
+        if (recovery != ScanRecovery::None) {
+            require(!f.s.valid_checkpoint(points.front()) &&
+                    std::ranges::all_of(points | std::views::drop(1), [&](auto h) { return f.s.valid_checkpoint(h); }),
+                    "recovered admission did not release exactly its first proven owner");
+            return;
+        }
         cache.waiting_for_checkpoint = false;
         require(!Access::scan(core) && !cache.waiting_for_checkpoint && reads == 2 * owners &&
                 f.s.checkpoint_catalog_revision() == revision &&
@@ -1126,6 +1193,11 @@ void exhausted_scan(const char* root, std::shared_ptr<const q4::ModelDefinition>
                 "exhausted admission restarted a read after verifier eviction");
     }), "could not drive exhausted admission");
     const auto deadline = std::chrono::steady_clock::now() + 3s;
+    if (recovery != ScanRecovery::None) {
+        require(row->wait(nullptr, CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; }))
+                    .generated_token_ids == std::vector<TokenId>{11}, "older admission did not finish");
+        return;
+    }
     try { (void)row->wait(nullptr, CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; })); }
     catch (const RequestError& error) { if (error.kind() == RequestErrorKind::Overloaded) return; throw; }
     throw std::runtime_error("unreadable alternatives did not refuse the submission");
@@ -2136,8 +2208,10 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
         admission_history(root, model, spec, executor, jobs+1, Alternative::Unnamed, 0, Progress::None);
         return;
     }
-    if (name == "exhausted_scan_beyond_capacity") {
-        exhausted_scan(root, model, spec, executor);
+    if (name == "exhausted_scan_beyond_capacity" || name == "spent_ready_handoff" || name == "spent_publication_handoff") {
+        const auto recovery = name == "spent_ready_handoff" ? ScanRecovery::Younger :
+                              name == "spent_publication_handoff" ? ScanRecovery::Publication : ScanRecovery::None;
+        exhausted_scan(recovery, root, model, spec, executor);
         return;
     }
     if (name == "live_revocation_before_pending") {

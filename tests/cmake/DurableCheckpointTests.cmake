@@ -30,6 +30,12 @@ target_compile_definitions(ninfer_session_checkpoint_service_test PRIVATE NINFER
 target_sources(ninfer_session_checkpoint_service_test PRIVATE
   "${PROJECT_SOURCE_DIR}/src/runtime/platform/linux/io_uring_checkpoint_backend.cpp")
 target_compile_definitions(ninfer_session_checkpoint_service_test PRIVATE NINFER_IO_URING_TESTING=1)
+foreach(case IN ITEMS reopened_gc_quota reopened_save_quota retained_marker_credit durable_marker_cleanup)
+  set(test ninfer_checkpoint_store_${case}_test)
+  add_test(NAME ${test} COMMAND ninfer_session_checkpoint_store_test ${case})
+  set_tests_properties(${test} PROPERTIES TIMEOUT 8)
+  ninfer_bounded_host_test(${test} ninfer_session_checkpoint_store_test)
+endforeach()
 add_test(NAME ninfer_checkpoint_pressure_reader_queue_retry_test COMMAND ninfer_session_checkpoint_service_test reader_queue_retry)
 set_tests_properties(ninfer_checkpoint_pressure_reader_queue_retry_test PROPERTIES TIMEOUT 8)
 ninfer_bounded_host_test(ninfer_checkpoint_pressure_reader_queue_retry_test ninfer_session_checkpoint_service_test)
