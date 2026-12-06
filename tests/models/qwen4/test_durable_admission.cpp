@@ -719,6 +719,8 @@ struct ObservedModel : q4::RuntimeTypes { using Session = ObservedSession; };
 enum class Alternative { Unnamed, PinnedQuota, Callback, Exact };
 enum class Progress { None, Store, Retire, Proof, ReplaceOracle };
 
+// The engine, placement and verifier are real. Scripted providers control the
+// save verdict and either supply the terminal epoch or use notification fallback.
 void admission_history(const char* root, std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor,
                        unsigned refusals, Alternative alternative, unsigned waiter, Progress event,
