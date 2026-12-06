@@ -262,7 +262,9 @@ SessionCheckpointService::Save SessionCheckpointService::save_session(
             return outcome;
         }
         outcome.result = store_.save(*snapshot, [&](auto& writer) {
-            return bindings_.export_session(session, outcome.tag, writer, store_.limits(), intent);
+            auto exported = bindings_.export_session(session, outcome.tag, writer, store_.limits(), intent);
+            outcome.returned_lease = exported.returned_lease;
+            return exported;
         }, [&](auto epoch, const auto& replace) {
             return bindings_.publish_export(session, outcome.tag, std::move(epoch), replace);
         });
@@ -416,7 +418,7 @@ AutomaticCheckpointResult SessionCheckpointService::automatic_save(
     if (saved.tag.empty() && expected) saved.tag = *expected;
     return {std::move(saved.tag), reason, false,
             reason == Reason::Capacity && saved.result.reclaim.host_shortage == runtime::DurableHostShortage::Busy,
-            saved.result.pinned_quota};
+            saved.result.pinned_quota, saved.returned_lease};
 }
 
 void SessionCheckpointService::save_before_eviction(std::span<runtime::PressureCheckpointVictim> victims) noexcept {

@@ -124,6 +124,7 @@ private:
         SessionCheckpointSaveResult result;
         std::string tag;
         bool covered = false, replay_only = false;
+        bool returned_lease = false;
     };
     [[nodiscard]] Save save_session(std::string_view, std::optional<std::string_view>,
                                     runtime::DurableSaveIntent, bool allow_covered);

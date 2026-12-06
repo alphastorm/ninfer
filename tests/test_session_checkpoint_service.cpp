@@ -2393,6 +2393,7 @@ void full_volume_pressure(bool other_progress) {
         (void)writer.finish();
         if (other_progress) ++engine; // E.g. a context operation retires while the export is borrowed.
         ++engine; // The prepared export synchronously returns its own native lease.
+        result.returned_lease = true;
         return result;
     };
     unsigned refusals = 0, receipts = 0;

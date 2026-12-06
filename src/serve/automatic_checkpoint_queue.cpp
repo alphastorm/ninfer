@@ -431,6 +431,9 @@ void AutomaticCheckpointQueue::run() {
             entry.busy = result.reason == Reason::TransactionBusy ||
                 (result.reason == Reason::Capacity && result.pinned_capacity);
             entry.observed = progress;
+            // Discount only this save's return; a concurrent lease or context
+            // retirement still buys a retry, including across the loss receipt.
+            entry.observed.engine += result.returned_lease;
             const bool probe = std::exchange(entry.recovery_probe, false);
             if (probe && !entry.busy && !result.pinned_quota &&
                 (result.reason == Reason::Capacity || result.reason == Reason::IoUnavailable || result.reason == Reason::Quota)) {

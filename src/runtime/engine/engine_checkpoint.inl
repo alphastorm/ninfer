@@ -389,6 +389,9 @@ DurableExportResult CheckpointEngineAccess::export_session(Engine& engine, std::
                     lease.acquired();
                 })) throw CheckpointError(core.checkpoint_refusal(), "checkpoint copy could not retire");
         }
+        // All prepare paths now own one lease. Its destructor waits for retirement
+        // before this result escapes, including when streaming fails.
+        result.returned_lease = true;
         result.stats = operation->write(writer);
         result.state = DurableExportState::Exported;
         result.reason = Reason::None;
