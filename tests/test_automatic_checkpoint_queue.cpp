@@ -1,6 +1,7 @@
 #include "fixtures/durable/posix_test.h"
 #include "serve/automatic_checkpoint_queue.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <map>
@@ -391,6 +392,50 @@ void receipt_belongs_to_turn() {
     check(s.ask("overflow").outcome == Outcome::Pending, "fresh response did not retire the old turn's receipt");
 }
 
+void full_volume_peers(bool one_host_slot) {
+    std::atomic<bool> older_busy{!one_host_slot};
+    char host_owner = 0;
+    Scenario s([&](auto key, unsigned) {
+        if (key == "a" && older_busy) return AutomaticCheckpointResult{"tag", Reason::TransactionBusy};
+        // A single Host slot can retain either victim's redundant replica, not both.
+        // Switching owners then retires a Host copy before the failing write returns its lease.
+        const bool copied = one_host_slot && std::exchange(host_owner, key.front()) != key.front();
+        s.engine += 1 + copied;
+        return AutomaticCheckpointResult{.tag = "tag", .reason = Reason::Capacity, .returned_lease = true};
+    });
+    const auto exhaust = [&] {
+        s.fence();
+        for (unsigned i = 0; i <= kCheckpointRetryRearms; ++i) {
+            s.advance(kCheckpointRetryFallback.count());
+            s.fence();
+        }
+    };
+    s.queue.completed_turn("a", "tag", 1, true);
+    if (one_host_slot) {
+        exhaust();
+        s.queue.completed_turn("b", "tag", 1, true);
+        s.fence(); // b has taken a's Host slot; a is the oldest exhausted entry.
+        (void)s.ask("a");
+        s.fence(); // no peer can overtake a between its final retry and its decision
+        const auto a = s.ask("a");
+        check(a.outcome == Outcome::Abandoned && a.reason == Reason::Capacity && s.receipts() == 1,
+              "a full-volume victim's own final Host recopy protected it without its receipt");
+        return;
+    }
+    s.fence();
+    s.queue.completed_turn("b", "tag", 1, true);
+    exhaust();
+    older_busy = false;
+    std::array<Victim, 2> plan{{{"a", "tag"}, {"b", "tag"}}};
+    for (auto& victim : plan) victim.endpoint = s.witness(victim.session_sha256);
+    s.queue.save_before_eviction(plan);
+    exhaust();
+    s.queue.save_before_eviction(plan);
+    check(s.receipts() == plan.size() && std::ranges::all_of(plan, [](const auto& victim) {
+              return victim.outcome == Outcome::Abandoned && victim.reason == Reason::Capacity;
+          }), "a coordinator lease return protected a full-volume peer without its receipt");
+}
+
 void untagged_save_wakes_claimant() {
     std::binary_semaphore held{0}, resume{0};
     Scenario scenario([&](auto, unsigned) {
@@ -417,5 +462,5 @@ int main() {
         retry_sources(); bounded_pressure(); promoted_busy_saves_retry_under_pressure();
         window_and_full_table(); stop_during_loss_receipt(); recovery_at_loss_boundary(); receipt_belongs_to_turn();
         untagged_save_wakes_claimant();
-    });
+    }) | run([] { full_volume_peers(false); }) | run([] { full_volume_peers(true); });
 }
