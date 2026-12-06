@@ -13,6 +13,8 @@ using namespace durable_test;
 using State = rt::DurableExportState;
 using Import = rt::DurableImportState;
 
+namespace durable_test { void stop_ingress(std::shared_ptr<sv::SessionCheckpointService>); }
+
 namespace ninfer::runtime {
 std::shared_ptr<ContinuationCheckpointReadQueue> io_uring_checkpoint_test_queue(
     const io::DurableDirectory&, std::function<void(int, std::span<const ContinuationCheckpointReadRequest>)>);
@@ -2178,7 +2180,7 @@ void mixed_closure_trace(bool pending_first, bool stale_saved_peer) {
           "closure did not release both endpoints after both proofs became current");
 }
 
-void receipted_pressure_and_stop(bool stop) {
+void receipted_pressure_and_stop(bool stop, bool ingress = false) {
     Temp temp;
     sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
     Authority owner;
@@ -2218,12 +2220,17 @@ void receipted_pressure_and_stop(bool stop) {
         return;
     }
     bool no_new_loss = false, unused_revoked = false;
-    enumerating = [&] {
+    auto consume = [&] {
         rt::PressureCheckpointVictim victim{session, "resp-a"};
         service->save_before_eviction(std::span(&victim, 1));
         no_new_loss = victim.outcome == rt::PressureCheckpointOutcome::Settled && victim.reason == Reason::Cancelled;
         unused_revoked = endpoint.pending();
     };
+    if (ingress) {
+        stop_ingress(service);
+        consume(); // Before HTTP join, the Engine retire barrier, or final_save.
+        enumerating = [] {};
+    } else enumerating = consume;
     owner.refuse_export = [&](auto) {
         return endpoint.native.program.valid_checkpoint(endpoint.point) ? Reason::None : Reason::SessionNotIndexed;
     };
@@ -2231,6 +2238,44 @@ void receipted_pressure_and_stop(bool stop) {
     check(no_new_loss, "Stop exposed abandonment while enumerating its final saves");
     check(unused_revoked && saved && store.pin_recoverable(session, "resp-a"),
           "ready abandonment outlived Stop and lost the final native export");
+}
+
+void delete_named(bool replay) {
+    Temp tmp;
+    sv::SessionCheckpointStore store(store_options(tmp.path), identity(), std::make_shared<FileReadQueue>());
+    Authority owner;
+    auto b = owner.bind();
+    sv::OpenAIResponsesStore responses(4, 1U << 20);
+    responses.bind_checkpoints(b);
+    Fixture native{0};
+    auto gate = std::make_shared<rt::CheckpointGate>(session);
+    auto put = [&](const char* id, unsigned token) {
+        const auto point = native.program.add({token}, {}, Role::Continuation);
+        native.cache.finished_candidate(native.publish(point), gate, id);
+        native.cache.resolve_candidate(session,id,true);
+        responses.put(record(session,id,native.next_order));
+        return point;
+    };
+    owner.refuse_export = [](auto){ return Reason::TagMismatch; };
+    auto service = std::make_shared<sv::SessionCheckpointService>(store,std::move(b),
+        sv::SessionCheckpointServiceOptions{.principal_scope=principal}, [](const auto&){return true;});
+    if (replay) put("survivor",1);
+    const auto deleted = put("gone",2);
+    responses.begin_publication(session,"concurrent");
+    check(!service->erase_response(session,"gone").erased &&
+          native.cache.permit({&deleted,1}).access == rt::CheckpointAccess::Protected,
+          "failed DELETE cleared native ownership");
+    responses.end_publication(session,"concurrent");
+    check(service->erase_response(session,"gone").erased, "DELETE did not commit");
+    auto loaded = store.load(session);
+    check(replay ? loaded.checkpoint && loaded.checkpoint->responses.replay_only : !loaded.checkpoint,
+          "wrong DELETE replacement");
+    check(native.program.valid_checkpoint(deleted), "DELETE released ordinary cache reference");
+    // Demand the entire occupied allocation; releasing only an older unnamed
+    // owner cannot satisfy this admission.
+    const auto demand = native.program.physical_usage().occupied.device_bytes;
+    (void)native.cache.reclaim(native.program, native.program.pressure(demand));
+    check(!native.program.valid_checkpoint(deleted), "deleted native name blocks the next admission");
 }
 
 void exhausted_automatic_save_recovers_under_pressure() {
@@ -2524,6 +2569,8 @@ int main(int argc, char** argv) {
                     for (bool stale : {false, true}) mixed_closure_trace(first, stale);
             } else if (name == "abandoned") receipted_pressure_and_stop(false);
             else if (name == "stop") receipted_pressure_and_stop(true);
+            else if (name == "ingress_stop") receipted_pressure_and_stop(true,true);
+            else if (name == "delete_last_name" || name == "delete_replay_name") delete_named(name == "delete_replay_name");
             else if (name == "busy_promotion") exhausted_automatic_save_recovers_under_pressure();
             else throw std::invalid_argument("unknown pressure case");
             return;

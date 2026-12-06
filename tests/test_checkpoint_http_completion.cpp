@@ -1,0 +1,177 @@
+#include "fixtures/durable/store_test.h"
+#include "product/media_acquire/acquire.h"
+#include "serve/http_server.h"
+#include "serve/session_checkpoint_service.h"
+
+#include <spdlog/logger.h>
+#include <spdlog/sinks/null_sink.h>
+#include <sys/socket.h>
+
+using namespace durable_test;
+namespace durable_test {
+extern std::vector<ninfer::OwnedMedia> consumed;
+extern std::uint64_t completions;
+}
+namespace media = ninfer::product::media_acquire;
+
+// The production fetcher disallows private networks. Permit exactly the test
+// server's bound URL in this executable, without external DNS or egress.
+namespace { std::string fixture_url; }
+extern "C" std::vector<std::uint8_t> real_acquire(const media::Source&, const media::Policy&)
+    asm("__real__ZN6ninfer7product13media_acquire13acquire_bytesERKNS1_6SourceERKNS1_6PolicyE");
+extern "C" std::vector<std::uint8_t> local_acquire(const media::Source&, const media::Policy&)
+    asm("__wrap__ZN6ninfer7product13media_acquire13acquire_bytesERKNS1_6SourceERKNS1_6PolicyE");
+extern "C" std::vector<std::uint8_t> local_acquire(const media::Source& src, const media::Policy& policy) {
+    if (src.kind != media::SourceKind::Url) return real_acquire(src,policy);
+    check(src.value == fixture_url, "unexpected external URL");
+    auto local = policy;
+    local.allow_private_network = true;
+    return real_acquire(src,local);
+}
+
+namespace {
+ninfer::product::ServeOptions options() {
+    ninfer::product::ServeOptions o;
+    o.api_key = bearer;
+    o.launch.engine.enable_vision = true;
+    o.launch.engine.max_pending_requests = 2;
+    o.launch.engine.max_concurrency = 1;
+    return o;
+}
+struct Server {
+    Temp tmp;
+    sv::HttpServer http{options(), spdlog::null_logger_mt("completion")};
+    sv::GenerationService generation{options()};
+    sv::SessionCheckpointStore store{store_options(tmp.path/"store"),identity(),std::make_shared<FileReadQueue>()};
+    std::string endpoint;
+    std::atomic<unsigned> fetches{0};
+    int port;
+    std::jthread listener;
+    Server() {
+        auto& responses = http.openai_responses_store_;
+        sv::SessionCheckpointBindings b;
+        responses.bind_checkpoints(b);
+        b.session_epoch = [](auto){return rt::DurableSessionEpoch{1};};
+        b.export_session = [&](auto, auto tag, auto& w, const auto&, auto) {
+            if (endpoint != tag) return rt::DurableExportResult{.reason=Reason::TagMismatch};
+            return stream(w);
+        };
+        b.publish_export = [](auto,auto,auto epoch,const auto& f){return publish(epoch,f);};
+        b.prepare_import = [](const auto&,const auto&,const auto&,const auto&,const auto&){
+            return rt::DurablePrepareResult{};
+        };
+        b.response_stored = [&](auto,auto tag){endpoint = tag;};
+        b.notify_engine = []{};
+        b.engine_progress = []{return 0;};
+        auto service = std::make_shared<sv::SessionCheckpointService>(store,std::move(b),
+            sv::SessionCheckpointServiceOptions{.principal_scope=principal,.shutdown_report=tmp.path/"report",
+                .shutdown_launch_id="http-test",.autosave=false}, [](const auto&){return true;});
+        generation.checkpoints_ = std::make_unique<sv::ServingCheckpoints>(service,responses,[](auto){},[](auto){});
+        http.service_ = &generation;
+        http.public_model_id_ = "test";
+        sv::register_checkpoint_routes(http.server_,service.get());
+        port = http.server_.bind_to_any_port("127.0.0.1");
+        check(port > 0,"could not bind HTTP fixture");
+        listener = std::jthread([&]{http.server_.listen_after_bind();});
+        http.server_.wait_until_ready();
+    }
+    ~Server() { http.stop(); listener.join(); }
+    httplib::Client client() const {
+        httplib::Client c("127.0.0.1",port);
+        c.set_default_headers({{"Authorization","Bearer "+std::string(bearer)},{"X-NInfer-Session",session}});
+        return c;
+    }
+    std::string create(Json input, std::string parent = {}) {
+        Json body{{"model","test"},{"input",std::move(input)},{"store",true}};
+        if (!parent.empty()) body["previous_response_id"] = parent;
+        const auto r = client().Post("/v1/responses",body.dump(),"application/json");
+        if (!r || r->status != 200) throw std::runtime_error("create failed: "+(r ? r->body : "no response"));
+        return Json::parse(r->body).at("id");
+    }
+};
+
+void media_completion(bool url) {
+    Server server;
+    // Use a separate, credential-free, local image listener: public media
+    // acquisition must not forward the Responses bearer token.
+    httplib::Server images;
+    images.Get("/image",[&](const auto&,auto& res){
+        res.set_content(++server.fetches == 1 ? "ABC" : "XYZ","image/png");
+    });
+    const int port = images.bind_to_any_port("127.0.0.1");
+    std::jthread image_server([&](std::stop_token stop){
+        std::stop_callback shutdown(stop,[&]{images.stop();});
+        images.listen_after_bind();
+    });
+    images.wait_until_ready();
+    fixture_url = "http://127.0.0.1:"+std::to_string(port)+"/image";
+    const auto source = url ? fixture_url : "data:image/png;base64,QUJD";
+    Json image{{"type","input_image"},{"image_url",source},{"detail","auto"}};
+    const std::string parent = server.create(Json::array({Json{{"role","user"},{"content",Json::array({image})}}}));
+    check(consumed.size()==1 && consumed.front().bytes == std::vector<std::uint8_t>{65,66,67},
+          "production acquisition did not deliver the expected Engine bytes");
+    auto client = server.client();
+    const auto saved = client.Post("/v1/ninfer/checkpoints",Json{{"session_sha256",session}}.dump(),"application/json");
+    if (!saved || saved->status != 200) throw std::runtime_error("authenticated image save failed: "+(saved ? saved->body : "no response"));
+    const auto child = server.create("continue",parent);
+    check(consumed.size()==1 && consumed.front().bytes == std::vector<std::uint8_t>{65,66,67} &&
+          server.fetches == (url ? 1 : 0), "continuation did not use acquired media");
+    check(client.Delete("/v1/responses/"+child)->status == 200,"DELETE image replacement failed");
+    const auto loaded = server.store.load(session,parent);
+    check(loaded.checkpoint && loaded.checkpoint->origin_authenticated,"missing authenticated image replacement");
+    const auto& row = loaded.checkpoint->responses.records.front();
+    const auto turns = sv::flatten_openai_response_context(row.context);
+    const auto& part = turns.front().content.front();
+    check(part.source.kind==media::SourceKind::Bytes && part.source.bytes==consumed.front().bytes &&
+          part.source.media_type==consumed.front().media_type && part.image_resize_policy==consumed.front().image_resize_policy &&
+          row.input_items.front().at("content").front().at("image_url")==source,"durable image differs from Engine or public item");
+    server.create("last",parent);
+    server.http.stop();
+    check(server.generation.finish_serving(true)==0 && Json::parse(read(server.tmp.path/"report")).at("saved")==1,
+          "uncovered final image save failed");
+}
+
+void sse_disconnect() {
+    Server server;
+    const auto previous = server.create("first");
+    auto completed_before = completions;
+    bool barrier = false;
+    {
+        httplib::Request req;
+        req.is_connection_closed = []{return false;};
+        req.set_header("X-NInfer-Session",session);
+        req.body = R"({"model":"test","input":"next","store":true,"stream":true})";
+        httplib::Response res;
+        server.http.handle_responses(req,res);
+        check(bool(res.content_provider_), "stream was not admitted");
+        int sockets[2];
+        check(::socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0,"socketpair failed");
+        httplib::DataSink sink;
+        sink.is_writable = []{return true;};
+        sink.done = []{};
+        sink.write = [&](const char* data,std::size_t size) {
+            if (std::string_view(data,size).find("response.output_item.done") != std::string_view::npos) {
+                check(completions == completed_before+1,"pre-terminal barrier preceded Engine completion");
+                ::shutdown(sockets[1],SHUT_RDWR);
+                barrier = true;
+            }
+            return ::send(sockets[0],data,size,MSG_NOSIGNAL)==static_cast<ssize_t>(size);
+        };
+        const bool delivered = res.content_provider_(0,0,sink);
+        ::close(sockets[0]);
+        ::close(sockets[1]);
+        check(barrier && !delivered,"provider did not see pre-terminal transport failure");
+    }
+    check(server.endpoint==previous,"failed pre-terminal write superseded previous native endpoint");
+    check(server.generation.checkpoints()->save(session).at("committed") &&
+          server.store.load(session).checkpoint->responses.records.size()==1,"failed stream became durable");
+}
+}
+
+int main(int argc,char** argv) {
+    return run([&]{
+        const std::string_view name = argc>1 ? argv[1] : "media_data";
+        if (name=="sse_disconnect") sse_disconnect();
+        else media_completion(name=="media_url");
+    });
+}

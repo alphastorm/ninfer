@@ -106,9 +106,44 @@ ninfer_add_test(ninfer_serving_checkpoints_test BOUNDED_HOST
             ninfer_grammar ninfer::httplib)
 target_compile_options(ninfer_serving_checkpoints_test PRIVATE -ffunction-sections -fdata-sections)
 target_link_options(ninfer_serving_checkpoints_test PRIVATE "LINKER:--gc-sections")
-foreach(case IN ITEMS tags order latest eviction restore delete routes receipts stop neutral)
+foreach(case IN ITEMS tags order latest eviction restore delete replay_eviction routes receipts stop neutral)
   set(test ninfer_serving_checkpoint_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_serving_checkpoints_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 10)
   ninfer_bounded_host_test(${test} ninfer_serving_checkpoints_test)
+endforeach()
+
+# Exercise the production request and stream handlers; substitute only model
+# execution and the native checkpoint transfer in this no-device executable.
+get_target_property(serve_host_sources ninfer_serve SOURCES)
+list(REMOVE_ITEM serve_host_sources openai_responses_store.cpp)
+list(TRANSFORM serve_host_sources PREPEND "${PROJECT_SOURCE_DIR}/src/serve/")
+add_library(ninfer_checkpoint_http_host STATIC ${serve_host_sources}
+  "${CMAKE_CURRENT_LIST_DIR}/../fixtures/durable/host_generation.cpp")
+ninfer_test_includes(ninfer_checkpoint_http_host)
+target_compile_options(ninfer_checkpoint_http_host PRIVATE -ffunction-sections -fdata-sections)
+target_link_libraries(ninfer_checkpoint_http_host PUBLIC ninfer_durable_test_responses
+  ninfer_product_config ninfer_product_logging ninfer_media_acquire ninfer_runtime_support ninfer_grammar ninfer::httplib)
+set_source_files_properties(
+  "${CMAKE_CURRENT_LIST_DIR}/../test_checkpoint_http_completion.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/../fixtures/durable/host_generation.cpp"
+  PROPERTIES COMPILE_OPTIONS "-fno-access-control")
+ninfer_add_test(ninfer_checkpoint_http_completion_test BOUNDED_HOST
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_checkpoint_http_completion.cpp"
+  LIBRARIES ninfer_checkpoint_http_host ninfer_checkpoint_store)
+target_link_options(ninfer_checkpoint_http_completion_test PRIVATE "LINKER:--gc-sections"
+  "LINKER:--wrap=_ZN6ninfer7product13media_acquire13acquire_bytesERKNS1_6SourceERKNS1_6PolicyE")
+foreach(case IN ITEMS media_data media_url sse_disconnect)
+  set(test ninfer_checkpoint_http_${case}_test)
+  add_test(NAME ${test} COMMAND ninfer_checkpoint_http_completion_test ${case})
+  set_tests_properties(${test} PROPERTIES TIMEOUT 10)
+  ninfer_bounded_host_test(${test} ninfer_checkpoint_http_completion_test)
+endforeach()
+target_link_libraries(ninfer_session_checkpoint_service_test PRIVATE ninfer_checkpoint_http_host)
+target_link_options(ninfer_session_checkpoint_service_test PRIVATE "LINKER:--gc-sections")
+foreach(case IN ITEMS ingress_stop delete_last_name delete_replay_name)
+  set(test ninfer_checkpoint_${case}_test)
+  add_test(NAME ${test} COMMAND ninfer_session_checkpoint_service_test ${case})
+  set_tests_properties(${test} PROPERTIES TIMEOUT 8)
+  ninfer_bounded_host_test(${test} ninfer_session_checkpoint_service_test)
 endforeach()

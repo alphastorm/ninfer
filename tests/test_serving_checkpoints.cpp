@@ -209,6 +209,31 @@ struct Redirect {
     ~Redirect() { ::dup2(previous, STDERR_FILENO); ::close(previous); std::clearerr(stderr); }
 };
 
+void replay_eviction() {
+    Temp tmp;
+    {
+        Live live(tmp.path);
+        for (const auto& [id, order] : {std::pair{"a",1}, {"b",2}, {"removed",3}})
+            live.responses.put(record(session,id,order));
+        live.missing_native = "b";
+        check(live.service->erase_response(session,"removed").erased, "seed replay generation");
+    }
+    for (const bool newer : {false,true}) {
+        Live live(tmp.path,2);
+        check(live.responses.find_or_restore("b",session) && live.b.snapshot(session)->replay_only,
+              "reopen replay generation");
+        check(bool(live.responses.get_for_session("a",session)), "scoped GET failed");
+        auto other = record(foreign,"other");
+        other.client_session_sha256.reset();
+        live.responses.put(std::move(other));
+        check(!live.responses.get_for_session("b",session) && live.responses.get_for_session("a",session),
+              "ordinary eviction missed marker");
+        if (newer) live.responses.put(record(session,"new",99));
+        live.refuse = true;
+        check(live.service->final_save() == !newer, "incorrect final coverage after replay marker eviction");
+    }
+}
+
 void receipts() {
     Temp tmp;
     Live live(tmp.path);
@@ -303,6 +328,7 @@ int main(int argc,char** argv) {
         if (name == "registration" || name == "tags" || name == "order") registration_and_tags(name == "order");
         else if (name == "latest") simultaneous_latest();
         else if (name == "eviction") eviction();
+        else if (name == "replay_eviction") replay_eviction();
         else if (name == "restore" || name == "delete") reopens(name == "delete");
         else if (name == "receipts") receipts();
         else if (name == "stop") final_save();
