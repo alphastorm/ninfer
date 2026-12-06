@@ -60,7 +60,7 @@ private:
     using Names = std::vector<CheckpointVictim>;
     using ReadEpoch = std::pair<std::uint64_t, std::uint64_t>; // notification and published proof revisions
     using Proofs = std::vector<std::unique_ptr<ReclaimableSessionProof>>;
-    enum class State { Queued, Running, Pending, Unreadable, Protected, Ready };
+    enum class State { Queued, QueuedPending, Running, Pending, Unreadable, Protected, Ready };
     struct HeldProof {
         std::size_t victim;
         std::unique_ptr<ReclaimableSessionProof> proof;
@@ -239,13 +239,11 @@ public:
                 return result;
             }
             job.read_retry = epoch;
-            job.state = State::Queued;
-            cv_.notify_one();
+            requeue(job);
         } else if ((job.revision != revision_ &&
                     (job.state == State::Pending || (!admission_scan && job.state == State::Protected))) ||
                    (job.state == State::Protected && job.terminal_epoch != terminal_epoch_locked())) {
-            job.state = State::Queued;
-            cv_.notify_one();
+            requeue(job);
         }
         if (job.state == State::Protected) {
             CheckpointPermission result{CheckpointAccess::Protected};
@@ -284,8 +282,7 @@ public:
                     }
                 } else {
                     job.guard_retry = epoch;
-                    job.state = State::Queued;
-                    cv_.notify_one();
+                    requeue(job);
                 }
                 result.guards.clear();
                 result.access = result.unavailable.empty() ? CheckpointAccess::Pending : CheckpointAccess::Protected;
@@ -296,8 +293,7 @@ public:
         // Each victim contributed either a guarded generation or an abandonment.
         // An unused abandonment cannot survive the producer's no-loss latch.
         if (job.proofs.size() != job.names.size() && !handler_->allows_pressure_loss()) {
-            job.state = State::Queued;
-            cv_.notify_one();
+            requeue(job);
             return {CheckpointAccess::Pending};
         }
         result.pins = std::move(*it);
@@ -314,6 +310,13 @@ public:
     }
 
 private:
+    void requeue(Job& job) {
+        job.state = job.state == State::Pending ? State::QueuedPending : State::Queued;
+        cv_.notify_one();
+    }
+    static bool queued(State state) noexcept {
+        return state == State::Queued || state == State::QueuedPending;
+    }
     std::uint64_t terminal_revision_locked() const noexcept {
         const auto proof = handler_ ? handler_->terminal_revision() : std::nullopt;
         return proof.value_or(revision_);
@@ -425,7 +428,7 @@ private:
             cv_.wait(lock, [&] {
                 if (stopping_ || retired_) return true;
                 next = std::ranges::find_if(jobs_, [](const auto& j) {
-                    return j->state == State::Queued || (j->state == State::Unreadable && !j->proofs.empty());
+                    return queued(j->state) || (j->state == State::Unreadable && !j->proofs.empty());
                 });
                 return next != jobs_.end();
             });
@@ -440,14 +443,21 @@ private:
             auto job = *next;
             // A spent waiter can share running work, but cannot start a read.
             // Decide under the same lock as withdrawal and the Running transition.
-            const bool discard = job->state == State::Queued && only_spent_waiters(*job);
-            if (discard) jobs_.erase(next);
+            const bool discard = queued(job->state) && only_spent_waiters(*job);
+            if (discard) {
+                if (job->state == State::QueuedPending) {
+                    // The retry never ran. Keep the witnessed producer and let
+                    // a future unspent waiter fund the missing peer read.
+                    job->state = State::Pending;
+                    job->read_retry.reset();
+                } else jobs_.erase(next);
+            }
             auto proofs = std::move(job->proofs);
             if (discard || job->state == State::Unreadable) {
                 lock.unlock();
                 proofs.clear();
                 job.reset();
-                if (discard) wake_(); // replan against the retained spent exclusion
+                if (discard) wake_();
                 lock.lock();
                 continue;
             }
