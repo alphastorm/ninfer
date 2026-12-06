@@ -373,16 +373,22 @@ Other retryable pressure refusals use six rearms or 10 s of consecutive persiste
 Automatic alone has no window; exhaustion waits for a new turn, promotion, or (for capacity)
 a successful storage change. Promotion of a tagged automatic entry retains spent *persistent*
 rearms, not automatic busy rearms; an untagged first run remains pending. At the
-64-entry bound prune settled entries without outstanding work before refusing new work.
+64-producer bound, a settled turn has no slot: retain its answer and spent-receipt veto
+with the weak native turn, not with the producer. Retirement or supersession drops the
+old turn; a same-turn installation change preserves only its receipt charge, never a grant.
 If the table cannot admit a victim, or pressure saves are disabled, there is no pending
 producer: require exact current coverage or protect the victim.
 Never synchronously invoke a save on the Engine worker. A completion wakeup cannot count as
 observed progress or arm its own retry.
 
 The handler’s optional terminal revision changes on facts that can supersede a terminal
-refusal: storage commit, erase, quota/space progress, proof change, or Responses publication
-(including LRU eviction and restore). The adapter must signal observed changes, not a
-terminal automatic-save failure itself. Without a revision, use the notification epoch.
+refusal: a storage commit, erase or actual quota/space recovery; the first reusable slot
+in a previously full producer table (including retirement); reconciliation confirming an
+unacknowledged pointer after directory sync; or Responses publication (including LRU
+eviction and restore). Pointer confirmation is a proof event, not a storage retry credit.
+Neither an ordinary reader pin nor a terminal failure itself changes the revision. A
+settled capacity or I/O refusal gets one save probe per observed storage change, not per
+Engine lease return, notification or producer-slot release. Without a revision, use the notification epoch.
 Replacing the handler or oracle invalidates retained refusals regardless of revision.
 
 At the budget or window limit, try an already-signalled recovery before granting loss; do not
@@ -393,7 +399,8 @@ Stop and matching progress. A signal that overtakes the receipt withdraws it: ne
 on that stale receipt. A failed or unacknowledged delivery spends the turn's receipt but grants
 no loss. Later matching storage progress buys a bounded save opportunity, never a second receipt.
 An in-place same-tag native import inherits the turn, not a fresh receipt. An import with no
-live native predecessor for that turn can only save or provide exact proof. Under persistent
+live native predecessor for that turn, and any consultation without a native witness,
+can only save or provide exact proof; neither may issue or consume a loss receipt. Under persistent
 `io_unavailable` it stays resident until exact proof exists or it is natively retired; an
 admission needing its resources can return `Overloaded`. HTTP ordering is not a native promotion.
 Retain the turn's terminal/abandoned answer; never report abandonment as a saved copy.

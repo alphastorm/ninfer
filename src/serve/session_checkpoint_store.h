@@ -87,6 +87,7 @@ public:
     [[nodiscard]] const CheckpointIdentity& identity() const noexcept;
     [[nodiscard]] const runtime::DurableLimits& limits() const noexcept;
     [[nodiscard]] CheckpointQueueSignal& queue_signal() const noexcept;
+    [[nodiscard]] std::uint64_t proof_confirmations() const noexcept;
     // Replay-only saves require no exporter but still require the caller's publication guard.
     // All staging/quoting is finished before publish; the callback replaces and syncs current.
     // An expected version is mandatory for DELETE and distinguishes prior absence from no check.

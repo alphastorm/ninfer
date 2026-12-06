@@ -86,6 +86,7 @@ struct DurablePrepareResult {
 enum class PressureCheckpointOutcome : std::uint8_t { Pending, Settled, Abandoned };
 // A live native turn owns the witness, including across in-place adoption.
 // A consultation names one order of that turn; a verifier job is not a pin.
+// Without this witness the consultation is save/proof-only, never authority for loss.
 struct PressureEndpoint {
     std::uint64_t publication_order;
     std::weak_ptr<const std::atomic<std::uint64_t>> lifetime;
@@ -107,7 +108,8 @@ struct PressureCheckpointVictim {
 class PressureCheckpointHandler {
 public:
     virtual ~PressureCheckpointHandler() = default;
-    // Nonblocking epoch of changes that can supersede a terminal refusal, not producer completions.
+    // Nonblocking epoch of facts that can supersede a terminal refusal, including
+    // full -> reusable producer capacity and newly confirmed proof, not ordinary completions.
     [[nodiscard]] virtual std::optional<std::uint64_t> terminal_revision() const noexcept { return {}; }
     // Worker-only consumption check for Abandoned; no I/O, allocation or lock wait.
     [[nodiscard]] virtual bool allows_pressure_loss() const noexcept = 0;

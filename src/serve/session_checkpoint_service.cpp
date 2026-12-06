@@ -94,8 +94,9 @@ SessionCheckpointService::SessionCheckpointService(SessionCheckpointStore store,
       automatic_(
           store_.queue_signal(),
           [this](auto session, auto tag) { return automatic_save(session, tag); },
-          [this] { return CheckpointSaveProgress{bindings_.engine_progress(), publication_.load(), storage_.load()}; },
-          [this] { bindings_.notify_engine(); },
+          [this] { return CheckpointSaveProgress{bindings_.engine_progress(), publication_.load(), storage_.load(),
+                                                 store_.proof_confirmations()}; },
+          [this](CheckpointQueueWake cause) { notify_engine(cause); },
           [this](const auto& abandonment) { return pressure_abandoned(abandonment); }, std::move(now)) {
     if (!emit_) throw std::invalid_argument("checkpoint service requires a receipt sink");
     if (!options_.principal_scope.starts_with("principal:") ||
@@ -275,7 +276,23 @@ Json SessionCheckpointService::save(std::string_view session) {
     return value;
 }
 
-Json SessionCheckpointService::status(std::string_view session) const { return store_.status(session); }
+void SessionCheckpointService::notify_engine(CheckpointQueueWake cause) const noexcept {
+    if (cause == CheckpointQueueWake::ProofConfirmed) {
+        const auto confirmed = store_.proof_confirmations();
+        auto announced = announced_proofs_.load();
+        do {
+            if (announced >= confirmed) return;
+        } while (!announced_proofs_.compare_exchange_weak(announced, confirmed));
+    }
+    try { bindings_.notify_engine(); } catch (...) {}
+}
+
+Json SessionCheckpointService::status(std::string_view session) const {
+    auto result = store_.status(session);
+    // Do not wait for an unrelated producer's export or receipt to finish.
+    notify_engine(CheckpointQueueWake::ProofConfirmed);
+    return result;
+}
 
 SessionCheckpointEraseResult SessionCheckpointService::erase(std::string_view session) {
     if (automatic_.stopping()) return {false, Reason::Cancelled};
@@ -421,7 +438,9 @@ void SessionCheckpointService::invalidate_saved(std::string_view session, std::s
 
 std::unique_ptr<runtime::ReclaimableSessionProof>
 SessionCheckpointService::pin_recoverable(std::string_view session, std::string_view tag) const noexcept {
-    return store_.pin_recoverable(session, tag);
+    auto result = store_.pin_recoverable(session, tag);
+    notify_engine(CheckpointQueueWake::ProofConfirmed);
+    return result;
 }
 
 bool SessionCheckpointService::write_shutdown_report(const ShutdownCheckpointSummary& summary) const noexcept {

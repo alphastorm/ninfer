@@ -677,6 +677,7 @@ public:
         if (!current) {
             session.sync();
             sessions.sync();
+            uncertain_pointers.erase(digest);
             return {};
         }
         auto dir = session.directory("generations").directory(current->name);
@@ -691,6 +692,17 @@ public:
             sessions.sync();
             at = publications.insert_or_assign(key,
                 std::make_shared<Publication>(std::move(*current), directory)).first;
+        }
+        const auto uncertain = uncertain_pointers.find(digest);
+        if (uncertain != uncertain_pointers.end()) {
+            if (at->second->current.name == uncertain->second) {
+                // This exact rename previously lacked its directory-sync acknowledgement.
+                // Wake the coordinator, never call into Engine under the catalog lock.
+                std::lock_guard lock(queue_signal.mutex);
+                ++proof_confirmations;
+                queue_signal.changed.notify_all();
+            }
+            uncertain_pointers.erase(uncertain);
         }
         return Selection{at->second, std::move(dir)};
     }
@@ -913,6 +925,8 @@ public:
     const std::shared_ptr<runtime::ContinuationCheckpointReadQueue> queue;
     std::mutex catalog;
     CheckpointQueueSignal queue_signal;
+    std::atomic<std::uint64_t> proof_confirmations{0};
+    std::map<std::string, std::string> uncertain_pointers;
     std::unordered_map<std::string, std::shared_ptr<Publication>> publications;
     std::string writing_digest, writing_name;
     std::uint64_t revision = 0;
@@ -998,6 +1012,7 @@ catch (const std::system_error& error) {
 const CheckpointIdentity& SessionCheckpointStore::identity() const noexcept { return impl_->identity; }
 const runtime::DurableLimits& SessionCheckpointStore::limits() const noexcept { return impl_->options.limits; }
 CheckpointQueueSignal& SessionCheckpointStore::queue_signal() const noexcept { return impl_->queue_signal; }
+std::uint64_t SessionCheckpointStore::proof_confirmations() const noexcept { return impl_->proof_confirmations.load(); }
 
 SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseStoreSnapshot& responses,
     const ExportCheckpoint& exporter, const PublishExport& publish,
@@ -1130,8 +1145,9 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
             generations->sync();
             plan_revision = store.revision;
         }
-        // Preallocate the success result before entering the epoch gate.
+        // Preallocate success and uncertain-rename bookkeeping before the epoch gate.
         result.generation = name;
+        decltype(store.uncertain_pointers) uncertain{{digest, name}};
         bool invoked = false, ack = false;
         Reason failure = Reason::None;
         const auto publication = publish(std::move(exported.captured_epoch), [&] {
@@ -1177,6 +1193,7 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
                 ack = true;
             } catch (...) {
                 failure = active_reason();
+                if (pointer_attempted) store.uncertain_pointers.merge(uncertain);
                 store.failed_rename(prior, pointer_attempted);
             }
             return ack;

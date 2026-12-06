@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <future>
 #include <map>
+#include <random>
 #include <semaphore>
 
 using namespace durable_test;
@@ -299,9 +300,10 @@ struct PressureObserver {
     std::condition_variable changed;
     void notify() { std::lock_guard lock(mutex); changed.notify_all(); }
     void await(sv::SessionCheckpointService& service, rt::PressureCheckpointOutcome outcome, Reason reason,
-               std::string_view digest = session, std::string_view tag = "resp-a") {
+               std::string_view digest = session, std::string_view tag = "resp-a",
+               std::optional<rt::PressureEndpoint> endpoint = {}) {
         std::unique_lock lock(mutex);
-        rt::PressureCheckpointVictim victim{digest, tag};
+        rt::PressureCheckpointVictim victim{.session_sha256 = digest, .checkpoint_tag = tag, .endpoint = endpoint};
         check(changed.wait_for(lock, std::chrono::seconds(3), [&] {
             service.save_before_eviction(std::span(&victim, 1));
             return victim.outcome != rt::PressureCheckpointOutcome::Pending;
@@ -361,6 +363,26 @@ struct PressureEndpoint {
         };
     }
     rt::CheckpointAccess consult() { return native.cache.permit({&point, 1}).access; }
+    // Obtain the real weak turn without starting a service producer or retaining a
+    // verifier verdict. Tests can now place its first consultation at an exact boundary.
+    rt::PressureEndpoint witness(const std::shared_ptr<sv::SessionCheckpointService>& service) {
+        struct Capture final : rt::PressureCheckpointHandler {
+            rt::PressureEndpoint endpoint{};
+            std::binary_semaphore copied{0};
+            bool allows_pressure_loss() const noexcept override { return false; }
+            void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+            void save_before_eviction(std::span<rt::PressureCheckpointVictim> victims) noexcept override {
+                endpoint = victims.front().endpoint.value();
+                copied.release(); // victims remain Pending
+            }
+        };
+        auto capture = std::make_shared<Capture>();
+        pressure.handler(capture);
+        (void)consult();
+        check(capture->copied.try_acquire_for(std::chrono::seconds(2)), "no native turn witness");
+        pressure.handler(service);
+        return capture->endpoint;
+    }
     rt::ReclaimProgress reclaim(std::size_t demand = 1) {
         native.cache.waiting_for_checkpoint = false;
         return native.cache.reclaim(native.program, native.program.pressure(demand));
@@ -647,9 +669,12 @@ void pressure_model_trace(Reason refusal, Stimulus event, bool promote_first) {
         [&] { return Clock::time_point{} + std::chrono::milliseconds(ms.load()); });
     unsigned fences = 0, expected_attempts = 1;
     bool pressed = false, stopped = false, lost = false, saved = refusal == Reason::None;
+    PressureEndpoint model_endpoint(service);
+    const auto turn = model_endpoint.witness(service);
     const bool persistent = refusal == Reason::Capacity || refusal == Reason::IoUnavailable;
     const auto ask = [&] {
-        rt::PressureCheckpointVictim v{session, "resp-a"};
+        rt::PressureCheckpointVictim v{.session_sha256 = session, .checkpoint_tag = "resp-a",
+                                      .endpoint = turn};
         service->save_before_eviction(std::span(&v, 1));
         return v;
     };
@@ -689,15 +714,13 @@ void pressure_model_trace(Reason refusal, Stimulus event, bool promote_first) {
         inspect();
     };
     const auto stop = [&] {
-        std::unique_ptr<PressureEndpoint> ready;
         if (lost) {
-            ready = std::make_unique<PressureEndpoint>(service);
-            check(ready->pending(), "loss was not verified asynchronously");
-            ready->verify(observer); // verifier has installed Ready; worker has not consumed it
+            check(model_endpoint.pending(), "loss was not verified asynchronously");
+            model_endpoint.verify(observer); // verifier has installed Ready; worker has not consumed it
         }
         (void)service->final_save();
         stopped = true;
-        check(!service->allows_pressure_loss() && (!ready || ready->pending()), "Ready loss survived the Stop latch");
+        check(!service->allows_pressure_loss() && (!lost || model_endpoint.pending()), "Ready loss survived the Stop latch");
         inspect();
     };
     service->response_stored(session, "resp-a", 65);
@@ -833,7 +856,7 @@ void withdrawn_receipt_trace(Reason initial, Reason retry, bool signal_in_retry,
             return true;
         }, [] { return sv::AutomaticCheckpointQueue::Clock::time_point{}; });
     PressureEndpoint endpoint(service);
-    observer.await(*service, Outcome::Settled, retry);
+    observer.await(*service, Outcome::Settled, retry, session, "resp-a", endpoint.witness(service));
     check(attempts == exhausted + 1 && receipts == 1 && signals_ok,
           "progress across exhaustion and its receipt did not buy exactly one final retry");
     check(service->save(session).at("committed") == true && service->pin_recoverable(session, "resp-a"),
@@ -998,7 +1021,7 @@ void receipt_failure_model(DeliveryFault fault, Reason refusal = Reason::IoUnava
             return false;
         }, window_clock(ticks));
     PressureEndpoint endpoint(service);
-    observer.await(*service, rt::PressureCheckpointOutcome::Settled, refusal);
+    observer.await(*service, rt::PressureCheckpointOutcome::Settled, refusal, session, "resp-a", endpoint.witness(service));
     check(endpoint.pending(), "failed delivery bypassed verification");
     endpoint.verify(observer);
     check(endpoint.reclaim() == rt::ReclaimProgress::Protected && endpoint.native.program.valid_checkpoint(endpoint.point) &&
@@ -1030,7 +1053,11 @@ void same_tag_import_regression() {
     PressureEndpoint endpoint(service);
     (void)endpoint.consult();
     endpoint.verify(observer);
-    observer.await(*service, Outcome::Abandoned, Reason::IoUnavailable);
+    observer.await(*service, Outcome::Settled, Reason::IoUnavailable); // unversioned observation cannot take the grant
+    endpoint.pressure.notified();
+    (void)endpoint.consult();
+    endpoint.verify(observer);
+    check(endpoint.consult() == rt::CheckpointAccess::Granted, "original installation did not get its receipt");
     endpoint.pressure.withdraw(1);
     broken = false;
     check(service->save(session).at("committed") == true, "explicit save after cancellation failed");
@@ -1067,6 +1094,192 @@ void terminal_revision_tracks_progress() {
     advanced();
     service.response_stored(session, "resp-a", 65);
     advanced();
+}
+
+// Real staged manifests fail after dispatch returned the native export lease.
+void capacity_feedback() {
+    Temp temp;
+    Authority owner;
+    const std::array keys{session, std::string(64, 'c'), std::string(64, 'd')};
+    for (auto& key : keys) owner.live.emplace(key, snapshot(key));
+    owner.live.emplace(foreign, snapshot(foreign));
+    PressureObserver observer;
+    auto b = observer.bind(owner);
+    std::array<std::atomic<unsigned>, 3> calls{};
+    b.export_session = [&, original = std::move(b.export_session)](auto key, auto tag, auto& w, auto& lim, auto intent) {
+        auto result = original(key, tag, w, lim, intent);
+        if (key != foreign) {
+            ++calls[std::ranges::find(keys, key) - keys.begin()];
+            ++owner.epoch;
+        }
+        return result;
+    };
+    sv::SessionCheckpointService service(
+        sv::SessionCheckpointStore(store_options(temp.path), identity(), std::make_shared<FileReadQueue>()),
+        std::move(b), {.principal_scope = principal}, [](const Json&) { return false; },
+        [] { return sv::AutomaticCheckpointQueue::Clock::time_point{}; });
+    hook.store(+[](Fault op, std::string_view path) {
+        return op == Fault::Write && path.ends_with("/manifest.json") && path.find(foreign) == path.npos ? ENOSPC : 0;
+    });
+    std::array<std::shared_ptr<std::atomic<std::uint64_t>>, 3> turns;
+    std::array<rt::PressureCheckpointVictim, 3> victims;
+    for (unsigned i = 0; i < keys.size(); ++i) {
+        turns[i] = std::make_shared<std::atomic<std::uint64_t>>(1);
+        victims[i] = {.session_sha256 = keys[i], .checkpoint_tag = "resp-a", .endpoint = rt::PressureEndpoint{1, turns[i]}};
+    }
+    service.save_before_eviction(victims);
+    const auto fence = [&](std::string_view tag) {
+        observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing, "barrier", tag);
+    };
+    fence("initial");
+    std::array<unsigned, 3> before;
+    for (unsigned i = 0; i < keys.size(); ++i) before[i] = calls[i];
+    check(service.save(foreign).at("committed") == true, "missing real recovery commit");
+    fence("recovery");
+    hook.store(nullptr);
+    for (unsigned i = 0; i < keys.size(); ++i)
+        check(before[i] && calls[i] == before[i] + 1, "I6: one commit replayed settled capacity producers");
+}
+
+void settled_slot() {
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    PressureObserver observer;
+    auto b = observer.bind(owner);
+    b.publication = [original = std::move(b.publication)](auto digest, auto tag) {
+        return tag == "park" ? sv::CheckpointResponsePublication::Publishing : original(digest, tag);
+    };
+    std::atomic<bool> recover{false};
+    std::atomic<unsigned> receipts{0}, ticks{0};
+    owner.refuse_export = [&](auto) { return recover ? Reason::None : Reason::IoUnavailable; };
+    sv::SessionCheckpointService service(
+        sv::SessionCheckpointStore(store_options(temp.path), identity(), std::make_shared<FileReadQueue>()),
+        std::move(b), {.principal_scope = principal}, [&](const Json& r) {
+            if (r.at("state") == "abandoned") ++receipts;
+            return false;
+        }, window_clock(ticks));
+    auto turn = std::make_shared<std::atomic<std::uint64_t>>(1);
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::IoUnavailable, session, "resp-a",
+                   rt::PressureEndpoint{1, turn});
+    recover = true;
+    check(receipts == 1 && service.save(session).at("committed") == true, "did not save the spent live turn");
+    std::array<std::string, 64> keys;
+    std::array<rt::PressureCheckpointVictim, 64> waiting;
+    for (unsigned i = 0; i < keys.size(); ++i) {
+        keys[i] = "unrelated-" + std::to_string(i);
+        waiting[i] = {keys[i], "park"};
+    }
+    service.save_before_eviction(waiting);
+    for (const auto& v : waiting)
+        check(v.outcome == rt::PressureCheckpointOutcome::Pending, "I5: saved receipted owner still occupied a slot");
+}
+
+void slot_revision() {
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    owner.live.emplace(foreign, snapshot(foreign));
+    owner.refuse_export = [](auto) { return Reason::UnsupportedCodec; };
+    PressureObserver observer;
+    auto b = observer.bind(owner);
+    std::binary_semaphore entered{0}, release{0};
+    b.publication = [&, original = std::move(b.publication)](auto digest, auto tag) {
+        if (digest == session) { entered.release(); release.acquire(); }
+        if (tag == "park") return sv::CheckpointResponsePublication::Publishing;
+        return original(digest, tag);
+    };
+    sv::SessionCheckpointService service(
+        sv::SessionCheckpointStore(store_options(temp.path), identity(), std::make_shared<FileReadQueue>()),
+        std::move(b), {.principal_scope = principal}, [](const Json&) { return true; });
+    std::array<std::string, 63> keys;
+    std::vector<rt::PressureCheckpointVictim> victims{{session, "resp-a"}};
+    for (unsigned i = 0; i < keys.size(); ++i) {
+        keys[i] = "unrelated-" + std::to_string(i);
+        victims.push_back({keys[i], "park"});
+    }
+    service.save_before_eviction(victims);
+    const auto before = service.terminal_revision().value();
+    rt::PressureCheckpointVictim denied{foreign, "resp-a"};
+    service.save_before_eviction({&denied, 1});
+    const bool blocked = entered.try_acquire_for(std::chrono::seconds(2));
+    release.release();
+    check(blocked && denied.reason == Reason::Capacity, "expected an unprunable full table");
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::UnsupportedCodec);
+    check(service.terminal_revision() == before + 1, "I7: no revision for the first reusable producer slot");
+    // This is a second full -> reusable edge, not one revision per failure or consultation.
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::UnsupportedCodec, foreign);
+    const auto after = service.terminal_revision();
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::UnsupportedCodec, foreign);
+    check(after == before + 2 && service.terminal_revision() == after, "I7: repeated terminal failure announced progress");
+}
+
+void proof_revision() {
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    auto bindings = owner.bind();
+    std::atomic<unsigned> wakes{0};
+    std::binary_semaphore entered{0}, release{0};
+    bindings.notify_engine = [&] { ++wakes; };
+    bindings.publication = [&, original = std::move(bindings.publication)](auto key, auto tag) {
+        if (key == "held") { entered.release(); release.acquire(); }
+        return original(key, tag);
+    };
+    sv::SessionCheckpointService service(
+        sv::SessionCheckpointStore(store_options(temp.path), identity(), std::make_shared<FileReadQueue>()),
+        std::move(bindings), {.principal_scope = principal}, [](const Json&) { return true; });
+    hook.store(fail_published_sync);
+    const auto before = service.terminal_revision().value();
+    const bool failed = service.save(session).at("committed") == false && !service.pin_recoverable(session, "resp-a");
+    const auto uncertain = service.terminal_revision();
+    hook.store(nullptr);
+    check(failed && uncertain == before && std::filesystem::exists(current(temp.path)), "failed rename was called a commit");
+    rt::PressureCheckpointVictim held{"held", "pending"};
+    service.save_before_eviction({&held, 1});
+    check(entered.try_acquire_for(std::chrono::seconds(2)), "other producer did not start");
+    struct Resume { std::binary_semaphore& held; ~Resume() { held.release(); } } resume{release};
+    check(service.status(session).at("state") == "available" && service.terminal_revision() == before + 1 &&
+          wakes == 1, "I7: directory sync confirmed proof but did not reopen terminal refusals");
+    for (unsigned i = 0; i < 3; ++i) {
+        auto proof = service.pin_recoverable(session, "resp-a");
+        check(bool(proof), "confirmed pointer missing proof");
+        validate(*proof->reader());
+        check(proof->attest() && proof->try_guard_current() && service.terminal_revision() == before + 1 && wakes == 1,
+              "I7: reader pin changed the terminal revision");
+    }
+}
+
+void unwitnessed_proof_only() {
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    std::atomic<bool> broken{true};
+    owner.refuse_export = [&](auto) { return broken ? Reason::IoUnavailable : Reason::None; };
+    std::atomic<unsigned> receipts{0}, ticks{0};
+    PressureObserver observer;
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        sv::SessionCheckpointStore(store_options(temp.path), identity(), std::make_shared<FileReadQueue>()),
+        observer.bind(owner), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
+        [&](const Json& r) { if (r.at("state") == "abandoned") ++receipts; return true; }, window_clock(ticks));
+    observer.await(*service, rt::PressureCheckpointOutcome::Settled, Reason::IoUnavailable);
+    rt::CheckpointPressure p([](auto& proof, const auto&) { validate(*proof.reader()); return true; }, [] {});
+    p.handler(service);
+    p.oracle(service);
+    rt::CheckpointPressure::Selection selection(&p, 1, rt::CheckpointPressure::Purpose::Admission);
+    const auto verify = [&](const char* tag) {
+        (void)p.permit({{session, "resp-a"}});
+        (void)p.permit({{"fence", tag}});
+        check(observer.verifier_fence.try_acquire_for(std::chrono::seconds(2)), "missing verifier barrier");
+        return p.permit({{session, "resp-a"}});
+    };
+    check(verify("absent").access == rt::CheckpointAccess::Protected && !receipts, "unwitnessed loss was permitted");
+    broken = false;
+    check(service->save(session).at("committed") == true, "proof-only save refused");
+    p.notified();
+    const auto allowed = verify("present");
+    check(allowed.access == rt::CheckpointAccess::Granted && allowed.guards.size() == 1 && !receipts,
+          "unwitnessed exact proof did not grant guarded release");
 }
 
 void http_only_advance_regression() {
@@ -1170,6 +1383,10 @@ class Exploration {
     PressureObserver observer;
     sv::OpenAIResponsesStore lru{2, 64U << 10U};
     std::atomic<unsigned> ms{0}, automatic_attempts{0}, saving_turn{0};
+    const std::array<std::string, 2> peer_keys{std::string(64, '6'), std::string(64, '7')};
+    std::array<std::shared_ptr<std::atomic<std::uint64_t>>, 2> peer_turns;
+    std::array<std::atomic<unsigned>, 2> peer_attempts{};
+    std::atomic<unsigned> storage_events{0};
     std::array<std::atomic<unsigned>, 2> receipts{}, acks{};
     std::atomic<Reason> automatic_result;
     const unsigned delivery; // 0 = acknowledged, 1 = throw, 2 = false
@@ -1280,7 +1497,7 @@ class Exploration {
             check(slot_finishes.try_acquire_for(std::chrono::seconds(2)), "slot producer did not drain");
     }
 public:
-    Exploration(std::uint64_t quota, bool seeded, Reason reason, unsigned sink)
+    Exploration(std::uint64_t quota, bool seeded, Reason reason, unsigned sink, bool multi = false)
         : automatic_result(reason), delivery(sink) {
         auto options = store_options(temp.path);
         options.quota_bytes = quota;
@@ -1288,6 +1505,7 @@ public:
         owner.live.emplace(foreign, snapshot(foreign, "away-a"));
         lru.put(record(session, tags[0]));
         auto b = observer.bind(owner);
+        if (multi) for (auto& key : peer_keys) owner.live.emplace(key, snapshot(key));
         b.publication = [&, original = std::move(b.publication)](auto key, auto tag) {
             if (key == "queue-fence") {
                 queue_fences.release();
@@ -1309,6 +1527,12 @@ public:
         };
         b.export_session = [&, original = std::move(b.export_session)]
             (auto key, auto tag, auto& w, const auto& limits, auto intent) {
+            if (const auto at = std::ranges::find(peer_keys, key); at != peer_keys.end()) {
+                const auto i = at - peer_keys.begin();
+                ++peer_attempts[i];
+                if (i) ++owner.epoch; // returning a lease is not storage recovery
+                return rt::DurableExportResult{.reason = i ? Reason::Capacity : Reason::Quota};
+            }
             if (key == session) {
                 if (!resident || tag != native_tag()) return rt::DurableExportResult{.reason = Reason::TagMismatch};
                 if (intent == rt::DurableSaveIntent::Automatic) {
@@ -1322,6 +1546,7 @@ public:
             sv::SessionCheckpointStore(options, identity(), std::make_shared<FileReadQueue>()), std::move(b),
             sv::SessionCheckpointServiceOptions{.principal_scope = principal},
             [&](const Json& r) {
+                if (r.at("operation") == "save" && r.at("committed") == true) ++storage_events;
                 if (r.at("state") != "abandoned") return true;
                 ++receipts[saving_turn];
                 if (delivery == 1) throw std::runtime_error("receipt sink unavailable");
@@ -1331,8 +1556,19 @@ public:
             }, [&] { return sv::AutomaticCheckpointQueue::Clock::time_point{} + std::chrono::milliseconds(ms.load()); });
         engine = std::make_unique<PressureEndpoint>(service);
         tap = std::make_shared<WitnessTap>(*service);
-        engine->pressure.handler(tap);
         if (seeded) check(service->save(session).at("committed") == true, "initial publication failed");
+        if (multi) {
+            std::array<rt::PressureCheckpointVictim, 3> together;
+            for (unsigned i = 0; i < peer_keys.size(); ++i) {
+                peer_turns[i] = std::make_shared<std::atomic<std::uint64_t>>(1);
+                together[i] = {.session_sha256 = peer_keys[i], .checkpoint_tag = "resp-a",
+                               .endpoint = rt::PressureEndpoint{1, peer_turns[i]}};
+            }
+            together.back() = {.session_sha256 = session, .checkpoint_tag = tags[0], .endpoint = engine->witness(service)};
+            service->save_before_eviction(together);
+            for (auto& v : together) check(v.outcome == Outcome::Pending, "missing concurrent producer");
+        }
+        engine->pressure.handler(tap);
         check_prefix(); // the initial pressure request and selected save/receipt boundary result
     }
     bool enabled(Step s) const {
@@ -1362,6 +1598,9 @@ public:
     }
     void step(Step s) {
         auto& f = engine->native;
+        const auto before_storage = storage_events.load();
+        const auto before_revision = service->terminal_revision().value();
+        const std::array before_peers{peer_attempts[0].load(), peer_attempts[1].load()};
         switch (s) {
         case Step::Finish: case Step::Miss: {
             const auto h = f.program.add({43}, {}, Role::Continuation);
@@ -1418,7 +1657,10 @@ public:
             break;
         }
         case Step::Save: check(service->save(session).at("committed") == true, "own publication failed"); break;
-        case Step::Erase: check(service->erase(session).erased, "disk erase failed"); break;
+        case Step::Erase:
+            check(service->erase(session).erased, "disk erase failed");
+            ++storage_events;
+            break;
         case Step::Evict:
             check(service->save(foreign).at("committed") == true && !service->pin_recoverable(session, tags[http_turn]),
                   "quota did not replace the generation");
@@ -1438,10 +1680,93 @@ public:
         case Step::Cancel: engine->pressure.withdraw(1); active = false; break;
         }
         check_prefix();
+        if (peer_turns[0]) {
+            fence();
+            const auto events = storage_events.load() - before_storage;
+            for (unsigned i = 0; i < peer_keys.size(); ++i) {
+                const auto probes = peer_attempts[i].load() - before_peers[i];
+                check(probes <= events, "I6: a settled peer amplified a real event");
+                check(!events || probes, "I3: a resident peer missed every storage event");
+            }
+            const bool publication = s == Step::Lru || s == Step::Store || s == Step::Import || s == Step::Retire;
+            // Retire exercises exactly one full -> reusable slot edge in check_room().
+            check(service->terminal_revision() == before_revision + events + publication + (s == Step::Retire),
+                  "I7: revision did not match the real events in this prefix");
+        }
     }
 private:
     Handle next_point{};
 };
+
+// Same enabled alphabet as the single-owner exhaustive shards. Preserve one
+// representative per (depth, last action, repeated action present), not one per
+// abstract heap: hidden retry budgets and in-flight identity are not equivalent.
+void multi_producer_exploration(bool random) {
+    constexpr unsigned depth = 8;
+    Temp measure;
+    check(save(sv::SessionCheckpointStore(store_options(measure.path), identity(), std::make_shared<FileReadQueue>()),
+               snapshot()).committed(), "measure shared disk quota");
+    const auto quota = ninfer::io::DurableDirectory::open_root(measure.path, false).tree_bytes() +
+                       std::filesystem::file_size(current(measure.path));
+    const auto repeated = [](const Path& p) {
+        for (auto at = p.begin(); at != p.end(); ++at)
+            if (std::find(p.begin(), at, *at) != at) return true;
+        return false;
+    };
+    unsigned prefixes = 0;
+    auto describe = [](const Path& path) {
+        std::string text;
+        for (auto s : path) text += std::string(" ") + step_names.at(static_cast<unsigned>(s));
+        return text;
+    };
+    if (!random) {
+        std::vector<Path> frontier(1);
+        for (unsigned level = 0; level <= depth; ++level) {
+            std::map<std::pair<Step, bool>, Path> next;
+            for (const auto& path : frontier) {
+                try {
+                    Exploration e(quota, false, Reason::IoUnavailable, 2, true);
+                    for (auto s : path) e.step(s);
+                    ++prefixes;
+                    for (auto s : steps) if (e.enabled(s)) {
+                        auto p = path;
+                        p.push_back(s);
+                        next.try_emplace({s, repeated(p)}, std::move(p));
+                    }
+                } catch (const std::exception& ex) { throw std::runtime_error(describe(path) + ": " + ex.what()); }
+            }
+            check(!next.empty(), "empty multi-producer frontier");
+            frontier.clear();
+            for (auto& [unused, path] : next) frontier.push_back(std::move(path));
+        }
+        std::cout << "producers=3 suffix_depth=" << depth << " representative_prefixes=" << prefixes << '\n';
+        return;
+    }
+    for (unsigned seed : {152U, 162U, 7475U, 0x5eedU}) {
+        std::mt19937 rng(seed);
+        unsigned count = 0, longest = 0;
+        while (count < 256) {
+            Exploration e(quota, rng() % 2, Reason::IoUnavailable, 2, true);
+            Path path;
+            try {
+                for (; count < 256; ++count) {
+                    std::array<Step, steps.size()> enabled;
+                    unsigned n = 0;
+                    for (auto s : steps) if (e.enabled(s)) enabled[n++] = s;
+                    if (!n) break;
+                    auto s = enabled[rng() % n];
+                    path.push_back(s);
+                    e.step(s);
+                }
+            } catch (const std::exception& ex) {
+                throw std::runtime_error("seed=" + std::to_string(seed) + describe(path) + ": " + ex.what());
+            }
+            check(!path.empty(), "random exploration stalled at its root");
+            longest = std::max(longest, static_cast<unsigned>(path.size()));
+        }
+        std::cout << "producers=3 seed=" << seed << " steps=" << count << " longest=" << longest << '\n';
+    }
+}
 
 void exhaustive_pressure(unsigned variant, bool seeded) {
     constexpr std::array refusals{Reason::None, Reason::Quota, Reason::TransactionBusy,
@@ -1589,7 +1914,7 @@ void receipted_pressure_and_stop(bool stop) {
     remaining_signals = sv::kCheckpointRetryRearms - 1;
     ++owner.epoch;
     service->engine_progress_changed();
-    observer.await(*service, rt::PressureCheckpointOutcome::Abandoned, Reason::Capacity);
+    observer.await(*service, rt::PressureCheckpointOutcome::Settled, Reason::Capacity);
     endpoint.pressure.notified();
     check(endpoint.pending(), "abandonment skipped verifier");
     endpoint.verify(observer); // The verifier has accepted the loss; the worker has not consumed it.
@@ -1852,6 +2177,13 @@ int main(int argc, char** argv) {
             else if (name == "model_retired_receipts") retired_receipts_model();
             else if (name == "same_tag_import") same_tag_import_regression();
             else if (name == "terminal_revision") terminal_revision_tracks_progress();
+            else if (name == "capacity_feedback") capacity_feedback();
+            else if (name == "settled_slot") settled_slot();
+            else if (name == "slot_revision") slot_revision();
+            else if (name == "proof_revision") proof_revision();
+            else if (name == "unwitnessed_proof_only") unwitnessed_proof_only();
+            else if (name == "multi_prefix") multi_producer_exploration(false);
+            else if (name == "multi_stress") multi_producer_exploration(true);
             else if (name == "http_only_advance") http_only_advance_regression();
             else if (name == "delivery_recovery") {
                 for (auto reason : {Reason::IoUnavailable, Reason::Capacity})
