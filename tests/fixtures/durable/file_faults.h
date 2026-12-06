@@ -6,13 +6,15 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
+#include <fcntl.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace durable_test {
 
-enum class Fault { Write, Close, Sync, BeforeRename, AfterRename };
+enum class Fault { Write, Close, Sync, BeforeRename, AfterRename, OpenDirectory };
 using FaultHook = int (*)(Fault, std::string_view);
 inline std::atomic<FaultHook> hook = nullptr;
 
@@ -29,6 +31,24 @@ inline int file_fault(Fault fault, int fd) {
 }
 
 } // namespace durable_test
+
+#ifdef NINFER_TEST_WRAP_OPENAT
+extern "C" int __real_openat(int, const char*, int, ...);
+extern "C" int __wrap_openat(int fd, const char* name, int flags, ...) {
+    if (flags & O_DIRECTORY) {
+        const auto error = durable_test::file_fault(durable_test::Fault::OpenDirectory, fd);
+        if (error > 0) { errno = error; return -1; }
+    }
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list args;
+        va_start(args, flags);
+        const auto mode = va_arg(args, mode_t);
+        va_end(args);
+        return __real_openat(fd, name, flags, mode);
+    }
+    return __real_openat(fd, name, flags);
+}
+#endif
 
 extern "C" ssize_t __real_write(int, const void*, size_t);
 extern "C" ssize_t __wrap_write(int fd, const void* bytes, size_t count) {

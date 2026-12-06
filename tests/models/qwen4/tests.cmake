@@ -102,7 +102,8 @@ foreach(case IN ITEMS shared_tail_permit export_compaction import_compaction imp
                       settled_pressure_refusal settled_takeover_younger_waiter settled_mixed_exact_proof
                       unrelated_settlement_alternative terminal_scan_beyond_capacity live_revocation_before_pending
                       admission_wake_geometries resident_pause_before_permission untagged_resident_replay unused_grant service_handoff
-                      service_slot_reopens service_status_reopens service_invalidated_full service_restore_reopens)
+                      service_slot_reopens service_status_reopens service_invalidated_full service_restore_reopens
+                      service_explicit_settles service_mixed_pending)
   set(test ninfer_qwen4_durable_${case}_test)
   add_test(NAME ${test} COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
     $<TARGET_FILE:ninfer_qwen4_packed_prefill_test> ${case})

@@ -1,4 +1,4 @@
-"""Fail closed on unclassified store/service entry points, then run their reconciliation witness."""
+"""Classify public mutation entry points, then execute the cross-boundary fault histories."""
 from collections import Counter
 from pathlib import Path
 import re
@@ -28,7 +28,7 @@ def public_methods(header, cls):
             continue
         decl = body[start:i + 1].strip()
         start = i + 1
-        if not public or decl.startswith(("using ", "class ", "struct ")) or decl == ";":
+        if not public or decl.startswith(("using ", "class ", "struct ", "enum class ")) or decl == ";":
             continue
         match = re.search(r"(~?\w+)\s*\(", decl)
         if not match:
@@ -40,6 +40,17 @@ def public_methods(header, cls):
 # Read-only getters cannot change a verdict. Pin/attest/quarantine and load are
 # NOT getters for this purpose. The other groups name the behavioural witnesses.
 surfaces = {
+    "CheckpointTerminalSignal": ("session_checkpoint_store", {
+        "lifecycle and getters": "listen disconnect revision storage publication",
+        "confirmation_surface and explicit_handoff": "publish",
+    }),
+    "AutomaticCheckpointQueue": ("automatic_checkpoint_queue", {
+        "lifecycle and getters": "AutomaticCheckpointQueue ~AutomaticCheckpointQueue stopping allows_pressure_loss",
+        "explicit_handoff": "published",
+        "mixed_pinned_refusal": "save_before_eviction invalidate_saved",
+        "orphan_retry and partial_unlink": "progress_changed",
+        "publication, supersession and drain": "completed_turn request_stop drain",
+    }),
     "SessionCheckpointStore": ("session_checkpoint_store", {
         "lifecycle and getters": "SessionCheckpointStore identity limits terminal may_hold",
         "confirmation_surface": "load status pin_recoverable",
@@ -62,4 +73,17 @@ for cls, (stem, groups) in surfaces.items():
     classified = Counter(name for group in groups.values() for name in group.split())
     if observed != classified:
         sys.exit(f"{cls}: unclassified={observed-classified}, missing={classified-observed}")
-subprocess.run([sys.argv[1], "confirmation_surface"], check=True)
+fact_histories = {
+    "Proof": ("confirmation_surface",),
+    "Answer": ("explicit_handoff",),
+    "Slot": ("mixed_pinned_refusal",),
+    "Storage": ("orphan_retry", "partial_unlink"),
+    "Publication": ("terminal_revision",),
+}
+signal = (root / "src/serve/session_checkpoint_store.h").read_text()
+facts = re.search(r"enum class Fact\s*\{([^}]*)\}", signal)[1]
+if {name.strip() for name in facts.split(",") if name.strip()} != fact_histories.keys():
+    sys.exit("checkpoint terminal fact has no classified history")
+for histories in fact_histories.values():
+    for history in histories:
+        subprocess.run([sys.argv[1], history], check=True)

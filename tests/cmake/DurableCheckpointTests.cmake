@@ -25,7 +25,8 @@ foreach(part IN ITEMS session_checkpoint_store session_checkpoint_export session
   set_tests_properties(ninfer_${part}_test PROPERTIES TIMEOUT 8)
 endforeach()
 target_link_libraries(ninfer_session_checkpoint_service_test PRIVATE ninfer_resource_manager_test_support)
-target_link_options(ninfer_session_checkpoint_service_test PRIVATE "LINKER:--wrap=_Znwm")
+target_link_options(ninfer_session_checkpoint_service_test PRIVATE "LINKER:--wrap=_Znwm,--wrap=openat")
+target_compile_definitions(ninfer_session_checkpoint_service_test PRIVATE NINFER_TEST_WRAP_OPENAT=1)
 target_sources(ninfer_session_checkpoint_service_test PRIVATE
   "${PROJECT_SOURCE_DIR}/src/runtime/platform/linux/io_uring_checkpoint_backend.cpp")
 target_compile_definitions(ninfer_session_checkpoint_service_test PRIVATE NINFER_IO_URING_TESTING=1)
@@ -38,7 +39,7 @@ foreach(case IN ITEMS pinned_quota explicit_coverage full_pin_blocked disabled a
                       model_retired_receipts model_delayed_turn model_receipt_failure
                       same_tag_import delivery_recovery http_only_advance terminal_revision
                       capacity_feedback settled_slot slot_revision proof_revision unwitnessed_proof_only
-                      gc_refusal invalidate_full restore_confirmation)
+                      gc_refusal invalidate_full restore_confirmation explicit_handoff mixed_pinned_refusal orphan_retry partial_unlink)
   set(test ninfer_checkpoint_pressure_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_session_checkpoint_service_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 8)
@@ -47,7 +48,7 @@ endforeach()
 ninfer_bounded_host_test(ninfer_automatic_checkpoint_queue_test ninfer_automatic_checkpoint_queue_test)
 add_test(NAME ninfer_checkpoint_mutation_surface_test COMMAND ${Python3_EXECUTABLE} -B
   "${CMAKE_CURRENT_LIST_DIR}/../test_checkpoint_mutation_surface.py" $<TARGET_FILE:ninfer_session_checkpoint_service_test>)
-set_tests_properties(ninfer_checkpoint_mutation_surface_test PROPERTIES TIMEOUT 8)
+set_tests_properties(ninfer_checkpoint_mutation_surface_test PROPERTIES TIMEOUT 30 ENVIRONMENT "TMPDIR=/dev/shm")
 ninfer_bounded_host_test(ninfer_checkpoint_mutation_surface_test ninfer_session_checkpoint_service_test)
 foreach(mode IN ITEMS multi_prefix multi_stress mutation_orders)
   set(test ninfer_checkpoint_explore_${mode}_test)

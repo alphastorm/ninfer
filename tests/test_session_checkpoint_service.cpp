@@ -491,6 +491,42 @@ void explicit_save_supersedes_pressure_refusal() {
     observer.await_saved(*service);
 }
 
+void explicit_handoff(bool running) {
+    using namespace std::chrono_literals;
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    const auto held = running ? session : foreign;
+    std::binary_semaphore entered{0}, resume{0};
+    auto b = owner.bind();
+    b.publication = [&, original = std::move(b.publication)](auto key, auto tag) {
+        if (key == held) { entered.release(); resume.acquire(); }
+        return original(key, tag);
+    };
+    std::function<void()> inspect;
+    b.notify_engine = [&, writer = std::this_thread::get_id()] {
+        if (writer == std::this_thread::get_id() && inspect) inspect();
+    };
+    sv::SessionCheckpointService service(store, std::move(b), {.principal_scope = principal}, [](const Json&) { return false; });
+    struct Release { std::binary_semaphore& s; ~Release() { s.release(); } } release{resume};
+    rt::PressureCheckpointVictim blocker{held, "resp-a"}, victim{session, "resp-a"};
+    service.save_before_eviction({&blocker, 1});
+    check(entered.try_acquire_for(2s), "coordinator did not enter held producer");
+    service.save_before_eviction({&victim, 1});
+    std::vector<rt::PressureCheckpointOutcome> observed;
+    const auto before = store.terminal().storage();
+    inspect = [&] {
+        service.save_before_eviction({&victim, 1});
+        if (store.terminal().storage() == before + 1) observed.push_back(victim.outcome);
+    };
+    const auto saved = service.save(session);
+    inspect = {};
+    check(saved.at("committed") == true && observed == std::vector{rt::PressureCheckpointOutcome::Pending,
+          rt::PressureCheckpointOutcome::Settled} && victim.reason == Reason::None &&
+          service.pin_recoverable(session, "resp-a"), "N1: queued answer lost its post-publication wake");
+}
+
 // Two ordinary generations fit. With the foreign one pinned, a larger response
 // cannot fit even after reclaiming every unpinned byte, but an ordinary save can.
 auto seed_reader(const Temp& temp, const std::shared_ptr<rt::ContinuationCheckpointReadQueue>& queue) {
@@ -540,7 +576,7 @@ void with_full_table(const Temp& temp, const std::shared_ptr<rt::ContinuationChe
     std::vector<rt::PressureCheckpointVictim> blocked;
     constexpr std::string_view hex = "0123456789abcdef";
     for (unsigned i = 0; i < 64; ++i) {
-        auto key = std::string(62, '0') + hex[i / 16] + hex[i % 16];
+        auto key = std::string(62, i == 63 ? 'f' : '0') + hex[i / 16] + hex[i % 16];
         auto at = owner.live.emplace(key, large_snapshot(key)).first;
         blocked.push_back({at->first, "resp-a"});
     }
@@ -579,6 +615,36 @@ void full_pin_blocked_table(bool invalidate = false, bool erase_after_fill = fal
         check(endpoint.pending() && verdicts.try_acquire_for(std::chrono::seconds(2)) &&
               endpoint.reclaim() == rt::ReclaimProgress::Protected && !endpoint.native.cache.waiting_for_checkpoint,
               "F2: invalidated coverage waited without a producer slot");
+    });
+}
+
+void mixed_pinned_refusal(bool pending_first, bool erase_after_fill) {
+    using namespace std::chrono_literals;
+    Temp temp;
+    with_full_table(temp, std::make_shared<FileReadQueue>(), [&](const auto& service, auto& observer, const auto& fill) {
+        std::counting_semaphore<> verdicts{0};
+        PressureEndpoint endpoint(service, [&] { verdicts.release(); });
+        const auto turn = endpoint.witness(service);
+        observer.await(*service, rt::PressureCheckpointOutcome::Settled, Reason::None, session, "resp-a", turn);
+        const auto key = pending_first ? std::string(64, '0') : std::string(62, 'f') + "3f";
+        const std::array closure{endpoint.point, endpoint.publish(key, 43)};
+        if (!erase_after_fill) check(service->erase(session).erased, "could not invalidate saved owner");
+        fill();
+        if (erase_after_fill) check(service->erase(session).erased, "could not invalidate saved owner at capacity");
+        auto permit = [&] { return endpoint.native.cache.permit(closure, true); };
+        check(permit().access == rt::CheckpointAccess::Pending && verdicts.try_acquire_for(2s),
+              "N2: stale saved owner parked on its pinned peer");
+        const auto result = permit();
+        check(result.access == rt::CheckpointAccess::Protected && result.denied.size() == 1 &&
+              result.denied.front().digest == session && result.denied.front().tag == "resp-a" &&
+              result.denied.front().endpoint && result.denied.front().endpoint->current() &&
+              result.denied.front().endpoint->publication_order == turn.publication_order &&
+              !result.denied.front().endpoint->lifetime.owner_before(turn.lifetime) &&
+              !turn.lifetime.owner_before(result.denied.front().endpoint->lifetime) &&
+              endpoint.native.program.released.empty(), "N2: mixed closure denied the wrong native installation");
+        rt::PressureCheckpointVictim peer{key, "resp-a"};
+        service->save_before_eviction({&peer, 1});
+        check(peer.outcome == rt::PressureCheckpointOutcome::Pending, "mixed denial settled a pinned peer");
     });
 }
 
@@ -1359,6 +1425,110 @@ void reclaimed_on_refusal(CleanupBy via = CleanupBy::SmallerSave) {
     check(!std::filesystem::exists(stale), "old generation was not reclaimed");
     observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing, "fence", "gc");
     check(bool(service.pin_recoverable(session, "resp-a")), "F1: freed bytes did not recover settled capacity");
+}
+
+void orphan_retry(bool larger_first) {
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, larger_first ? large_snapshot(session) : snapshot());
+    owner.live.emplace(foreign, larger_first ? snapshot(foreign) : large_snapshot(foreign));
+    PressureObserver observer;
+    auto bindings = observer.bind(owner);
+    std::atomic<unsigned> opportunities{0};
+    std::atomic<unsigned> calls[2]{}, ticks{0};
+    bindings.export_session = [&, original = std::move(bindings.export_session)](
+            auto key, auto tag, auto& writer, const auto& limits, auto intent) {
+        if (intent == rt::DurableSaveIntent::Automatic) {
+            if (!opportunities) return rt::DurableExportResult{.reason = Reason::IoUnavailable};
+            // Stop a broken retry loop at its first extra attempt, rather than hanging this test.
+            if (++calls[key == foreign] > opportunities) return rt::DurableExportResult{.reason = Reason::UnsupportedCodec};
+        }
+        return original(key, tag, writer, limits, intent);
+    };
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    sv::SessionCheckpointService service(store, std::move(bindings), {.principal_scope = principal},
+                                        [](const Json&) { return false; }, window_clock(ticks));
+    for (const auto& key : {session, foreign})
+        observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::IoUnavailable, key);
+    hook.store(+[](Fault op, std::string_view target) {
+        return op == Fault::BeforeRename && target == "current" ? EIO : 0;
+    });
+    struct Clear { ~Clear() { hook.store(nullptr); } } clear;
+    check(service.save(session).at("reason") == "io_unavailable" && !store.may_hold(session) &&
+          !std::filesystem::is_empty(generations(temp.path)), "failed rename did not leave an unselected candidate");
+    opportunities = 1;
+    const auto before = store.terminal().storage();
+    service.storage_changed(); // one externally reported recovery for both settled producers
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing, "fence", "after");
+    check(calls[0] == 1 && calls[1] == 1 && store.terminal().storage() == before + 1 &&
+          !store.may_hold(session) && !store.may_hold(foreign), "N3: refused pointer renames funded another producer probe");
+    opportunities = 2;
+    store.collect_garbage(); // an independent collector really frees the final orphan
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing, "fence", "collected");
+    check(calls[0] == 2 && calls[1] == 2 && store.terminal().storage() == before + 2,
+          "independent orphan collection did not buy exactly one new probe per producer");
+}
+
+void orphan_with_independent_gc() {
+    Temp temp;
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    check(save(store, snapshot(foreign)).committed(), "could not seed smaller old generation");
+    const auto large = large_snapshot(session);
+    hook.store(+[](Fault op, std::string_view target) {
+        return op == Fault::BeforeRename && target == "current" ? EIO : 0;
+    });
+    struct Clear { ~Clear() { hook.store(nullptr); } } clear;
+    check(save(store, large).reason == Reason::IoUnavailable &&
+          store.erase(foreign, store.load(foreign).checkpoint->version).erased, "could not seed mixed GC");
+    const auto before = store.terminal().storage();
+    check(save(store, large).reason == Reason::IoUnavailable && store.terminal().storage() == before + 1,
+          "rolling orphan masked independent bytes reclaimed by a refused publication");
+    check(save(store, large).reason == Reason::IoUnavailable && store.terminal().storage() == before + 1,
+          "repeat refused publication recycled the same credit");
+}
+
+void partial_unlink() {
+    Temp temp;
+    const std::string old_key(64, 'c');
+    const auto queue = std::make_shared<FileReadQueue>();
+    auto options = store_options(temp.path);
+    check(save(sv::SessionCheckpointStore(options, identity(), queue), large_snapshot(old_key)).committed(),
+          "could not seed old bytes");
+    options.quota_bytes = ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes() + 512;
+    sv::SessionCheckpointStore store(options, identity(), queue);
+    {
+        auto pin = store.load(old_key).checkpoint;
+        check(pin && store.erase(old_key, pin->version).erased, "could not erase old current");
+        store.collect_garbage(); // leave only the pinned generation, no pointer tombstone to earn credit
+    }
+    static std::atomic<bool> removed;
+    static thread_local bool deny_walk;
+    removed = deny_walk = false;
+    hook.store(+[](Fault op, std::string_view path) {
+        if (!removed && op == Fault::Write && path.find(session) != path.npos && path.ends_with("/manifest.json"))
+            return ENOSPC;
+        if (path.find("/.tombstones") != path.npos) {
+            if (op == Fault::Sync && path.ends_with("/engine/state") && !removed.exchange(true)) {
+                deny_walk = true; // fsync after unlinking non-empty state/0.bin
+                return EIO;
+            }
+            if (op == Fault::OpenDirectory && deny_walk) return EMFILE;
+        }
+        return 0;
+    });
+    struct Clear { ~Clear() { hook.store(nullptr); } } clear;
+    Authority owner;
+    owner.live.emplace(session, large_snapshot(session));
+    owner.live.emplace(foreign, snapshot(foreign));
+    PressureObserver observer;
+    std::atomic<unsigned> ticks{0};
+    sv::SessionCheckpointService service(store, observer.bind(owner), {.principal_scope = principal},
+                                        [](const Json&) { return false; }, window_clock(ticks));
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::Capacity);
+    check(service.save(foreign).at("reason") == "io_unavailable" && removed && deny_walk,
+          "smaller writer did not refuse after partial old-byte reclamation");
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing, "fence", "partial");
+    check(bool(service.pin_recoverable(session, "resp-a")), "N4: credited no old bytes after unlink and failed walk");
 }
 
 void unwitnessed_proof_only() {
@@ -2283,6 +2453,7 @@ int main(int argc, char** argv) {
                 reader_queue_retry(true);
             }
             else if (name == "explicit_coverage") explicit_save_supersedes_pressure_refusal();
+            else if (name == "explicit_handoff") explicit_handoff(false);
             else if (name == "full_pin_blocked") full_pin_blocked_table();
             else if (name == "disabled") disabled_pressure();
             else if (name == "model_saved") pressure_model(Reason::None);
@@ -2300,6 +2471,13 @@ int main(int argc, char** argv) {
             else if (name == "slot_revision") slot_revision();
             else if (name == "proof_revision") proof_revision();
             else if (name == "gc_refusal") reclaimed_on_refusal();
+            else if (name == "mixed_pinned_refusal")
+                for (bool first : {false, true}) mixed_pinned_refusal(first, false);
+            else if (name == "orphan_retry") {
+                orphan_retry(true);
+                orphan_with_independent_gc();
+            }
+            else if (name == "partial_unlink") partial_unlink();
             else if (name == "invalidate_full") full_pin_blocked_table(true);
             else if (name == "restore_confirmation") proof_revision(ConfirmBy::RestoreMissing);
             else if (name == "confirmation_surface") {
@@ -2313,9 +2491,15 @@ int main(int argc, char** argv) {
                 for (auto op : {CleanupBy::SmallerSave, CleanupBy::StandaloneGc, CleanupBy::SurvivorSave})
                     reclaimed_on_refusal(op);
                 for (bool late : {false, true}) {
+                    explicit_handoff(late); // explicit writer supersedes queued / running save
                     full_pin_blocked_table(true, late);  // erase before / after saturation
+                    mixed_pinned_refusal(false, late);
+                    mixed_pinned_refusal(true, late);
+                    orphan_retry(late); // unequal output sizes, older/larger and younger/larger
                     proof_revision(late ? ConfirmBy::RestoreMissing : ConfirmBy::Status);
                 }
+                partial_unlink();
+                orphan_with_independent_gc();
             }
             else if (name == "multi_stress") multi_producer_exploration(true);
             else if (name == "http_only_advance") http_only_advance_regression();
