@@ -303,6 +303,10 @@ void merge_layer(StartupPatch& merged, StartupPatch layer, EntryPoint entry) {
     if (assignment(layer, Field::SpecCostTable) || assignment(layer, Field::SpecSaveCostTable)) {
         clear_import();
         assignment(merged, Field::SpecSaveCostTable).reset();
+    } else if (const auto& digest = assignment(layer, Field::SpecCostTableSha256)) {
+        const auto& previous = assignment(merged, Field::SpecCostTableSha256);
+        if (!previous || std::get<std::string>(previous->value) != std::get<std::string>(digest->value))
+            assignment(merged, Field::SpecCostTableOnRefusal).reset();
     }
     if (entry == EntryPoint::Serve) {
         if (assignment(layer, Field::ApiKey)) assignment(merged, Field::ApiKeyFile).reset();

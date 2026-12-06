@@ -278,6 +278,21 @@ void test_speculative_cost_table_options(const Files& files) {
                 other_pin.on_refusal == SpeculativeCostTablePolicy::Error,
             "replacement table inherited another table's controls");
     const auto changed_digest = std::string(64, 'b');
+    for (const auto& [sha256, policy] :
+         {std::pair{changed_digest, SpeculativeCostTablePolicy::Error},
+          {digest, SpeculativeCostTablePolicy::Adaptive}}) {
+        const auto override = from({"--spec-cost-table-sha256", sha256});
+        const auto& selected = override.launch.engine.speculative_cost_table;
+        require(selected.path == pin.path && selected.sha256 == sha256 &&
+                    selected.on_refusal == policy,
+                "digest-only override did not scope refusal policy to the selected bytes");
+    }
+    const auto opted_in = from({"--spec-cost-table-sha256", changed_digest,
+                                "--spec-cost-table-on-refusal=adaptive"});
+    const auto& rotated = opted_in.launch.engine.speculative_cost_table;
+    require(rotated.path == pin.path && rotated.sha256 == changed_digest &&
+                rotated.on_refusal == SpeculativeCostTablePolicy::Adaptive,
+            "explicit policy was not applied to a digest-only rotation");
     const auto replaced = from({"--spec-cost-table=other.json", "--spec-cost-table-sha256",
                                 changed_digest, "--spec-cost-table-on-refusal=adaptive"});
     require(replaced.launch.engine.speculative_cost_table.sha256 == changed_digest &&

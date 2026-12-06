@@ -1,5 +1,6 @@
 #include "models/common/speculative/cost_model.h"
 
+#include "core/price_attestation_io.h"
 #include "core/price_refusal.h"
 #include "models/common/speculative/price_profile.h"
 #include "models/common/speculative/calibration.h"
@@ -59,7 +60,7 @@ std::size_t read_table(const std::filesystem::path& path, std::span<char> bytes)
     } input{::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
     struct stat metadata{};
     if (input.fd < 0 || ::fstat(input.fd, &metadata) != 0) {
-        if (errno == ENOMEM) throw std::bad_alloc();
+        price_profile::check_probe_errno(errno, "open or stat speculative cost table");
         throw price_profile::Refusal(Refusal::TableUnavailable, "expected a readable regular file");
     }
     if (!S_ISREG(metadata.st_mode))
@@ -69,8 +70,9 @@ std::size_t read_table(const std::filesystem::path& path, std::span<char> bytes)
         const auto count = ::read(input.fd, bytes.data() + size, bytes.size() - size);
         if (count == 0) return size;
         if (count < 0) {
-            if (errno == EINTR) continue;
-            if (errno == ENOMEM) throw std::bad_alloc();
+            const int error = errno;
+            if (error == EINTR) continue;
+            price_profile::check_probe_errno(error, "read speculative cost table");
             throw price_profile::Refusal(Refusal::TableUnavailable, "failed to read the table");
         }
         size += static_cast<std::size_t>(count);

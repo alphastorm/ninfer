@@ -1,9 +1,13 @@
 #include "fixtures/durable/posix_test.h"
 #include "models/common/speculative/loaded_build.h"
 #include "models/qwen4/ple/disk/price_backing.h"
+#include "runtime/engine/speculative_cost_startup.h"
 
+#include <cerrno>
 #include <cstdarg>
 #include <cstring>
+#include <new>
+#include <system_error>
 
 namespace {
 namespace spec = ninfer::models::speculative;
@@ -12,12 +16,42 @@ using durable_test::check;
 using durable_test::write;
 constexpr disk::VolumeUuid uuid{0x31, 0x82, 0x1c, 0x08, 0xa9, 0xff, 0x19, 0x88,
                                 0x41, 0x56, 0x39, 0xed, 0x21, 0x2b, 0x19, 0xc1};
+int build_fstat_error = 0;
+
+void build_io_failure_stays_fatal() {
+    using namespace ninfer;
+    EngineOptions options;
+    options.speculative_cost_table = {"table.json", {}, SpeculativeCostTablePolicy::Adaptive};
+    for (const int code : {ENOMEM, ENFILE, EMFILE, ENOBUFS, EIO}) {
+        SpeculativeStartupSummary summary;
+        bool fatal = false, calibrated = false;
+        build_fstat_error = code;
+        try {
+            const auto refusal = runtime::collect_price_attestation([] { (void)spec::loaded_build(); });
+            runtime::prepare_speculative_costs(
+                options, refusal, summary,
+                []() -> std::string { throw std::logic_error("unattested build reached pin loading"); },
+                [&](runtime::CalibrationMode) { calibrated = true; });
+        } catch (const std::bad_alloc&) {
+            fatal = code == ENOMEM;
+        } catch (const std::system_error& error) {
+            fatal = error.code() == std::error_code(code, std::generic_category());
+        }
+        build_fstat_error = 0;
+        check(!calibrated, "build fstat failure invoked adaptive calibration");
+        check(fatal, "build fstat failure was not preserved");
+    }
+}
 }
 
 // Model the old kernel's two different identity spaces without needing a
 // particular filesystem under the test runner. The VM mappings remain real.
 extern "C" int __real_fstat(int, struct stat*);
 extern "C" int __wrap_fstat(int fd, struct stat* st) {
+    if (build_fstat_error) {
+        errno = build_fstat_error;
+        return -1;
+    }
     const int rc = __real_fstat(fd, st);
     if (!rc && S_ISREG(st->st_mode)) st->st_dev ^= 1;
     return rc;
@@ -51,6 +85,7 @@ int main() {
         const auto expected = ninfer::crypto::sha256_hex(
             ninfer::crypto::sha256(std::as_bytes(std::span(exe))));
         check(spec::loaded_build().executable == expected, "unchanged mapped executable was not identified");
+        build_io_failure_stays_fatal();
         for (auto type : {EXT4_SUPER_MAGIC, XFS_SUPER_MAGIC})
             check(disk::descriptor_uuid(0, type) == uuid, "failed to resolve legacy filesystem UUID");
 

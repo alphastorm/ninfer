@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -41,6 +42,10 @@ _SERVE_COMMAND = "/usr/local/bin/ninfer-serve"
 _SPEC_COST_MOUNT_TARGET = "/run/ninfer/spec-cost"
 _SPEC_COST_FILENAME = "table.json"
 _SPEC_COST_LIMIT = 8192
+_SPEC_COST_FILE_UNAVAILABLE = {
+    errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ENAMETOOLONG, errno.ELOOP,
+    errno.EACCES, errno.EPERM, errno.ENODEV, errno.ENXIO, errno.ENOTSUP, errno.ENOSYS,
+}
 _SPEC_COST_REFUSALS = {
     "table_unavailable",
     "digest_mismatch",
@@ -507,26 +512,30 @@ def validate_bind_path(path: Path, field: str, *, directory: bool) -> None:
 def prepare_private_bind_directory(path: Path, field: str) -> None:
     if path.exists() or path.is_symlink():
         validate_bind_path(path, field, directory=True)
+        try:
+            descriptor = os.open(
+                path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            )
+            try:
+                os.fchmod(descriptor, 0o700)
+            finally:
+                os.close(descriptor)
+        except OSError as error:
+            raise LifecycleError(f"failed to prepare {field}") from error
     else:
+        missing = [path]
         ancestor = path.parent
         while not ancestor.exists() and not ancestor.is_symlink():
+            missing.append(ancestor)
             ancestor = ancestor.parent
         validate_bind_path(ancestor, f"{field} ancestor", directory=True)
         try:
-            path.mkdir(mode=0o700, parents=True)
+            for component in reversed(missing):
+                component.mkdir(mode=0o700)
+                # A restrictive umask can also remove owner permissions.
+                component.chmod(0o700)
         except OSError as error:
             raise LifecycleError(f"failed to create {field}") from error
-        validate_bind_path(path, field, directory=True)
-    try:
-        descriptor = os.open(
-            path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-        )
-        try:
-            os.fchmod(descriptor, 0o700)
-        finally:
-            os.close(descriptor)
-    except OSError as error:
-        raise LifecycleError(f"failed to prepare {field}") from error
     validate_bind_path(path, field, directory=True)
     if path.lstat().st_uid != os.geteuid():
         fail(f"{field} must be owned by the lifecycle user")
@@ -588,7 +597,9 @@ def verify_spec_cost_table(config: RuntimeConfig, *, prepare: bool = False) -> N
                     reason = "digest_mismatch"
         finally:
             os.close(descriptor)
-    except OSError:
+    except OSError as error:
+        if error.errno not in _SPEC_COST_FILE_UNAVAILABLE:
+            raise LifecycleError(f"failed to verify spec_cost_table file: {error.strerror}") from error
         reason = "table_unavailable"
     if reason is not None and table.on_refusal == "error":
         fail(f"spec_cost_table refused: {reason}")

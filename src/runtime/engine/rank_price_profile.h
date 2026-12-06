@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/cpu/system.h"
+#include "core/price_attestation_io.h"
 #include "models/common/speculative/loaded_build.h"
 #include "models/common/speculative/price_profile.h"
 #include "ninfer/build_info.h"
@@ -39,7 +40,7 @@ std::string rank_price_profile(const DeviceContext& device, const Plan& plan,
         try {
             return CpuTopology();
         } catch (const std::system_error& error) {
-            if (error.code() == std::errc::not_enough_memory) throw;
+            if (!price_profile::unavailable_probe(error.code())) throw;
             throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedRank,
                                          "cannot identify rank CPU placement");
         }

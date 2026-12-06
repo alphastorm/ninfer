@@ -1,4 +1,5 @@
 import dataclasses
+import errno
 import hashlib
 import io
 import json
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -340,7 +342,13 @@ class LifecycleCostTable(unittest.TestCase):
         config = self.config(adaptive=True)
         identity = self.identity(config)
         self.assertEqual(identity, self.identity(strict))
-        lifecycle.verify_spec_cost_table(config, prepare=True)
+        previous_umask = os.umask(0o002)
+        try:
+            lifecycle.verify_spec_cost_table(config, prepare=True)
+        finally:
+            os.umask(previous_umask)
+        for directory in (self.table.parent.parent, self.table.parent):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
         directory = self.table.parent.stat().st_ino
         self.assertEqual(list(self.table.parent.iterdir()), [])
         with self.assertRaisesRegex(LifecycleError, "table_unavailable"):
@@ -366,6 +374,28 @@ class LifecycleCostTable(unittest.TestCase):
         (self.table.parent / "unexpected-file").touch()
         with self.assertRaisesRegex(LifecycleError, "must contain only the table"):
             lifecycle.verify_spec_cost_table(config)
+
+    def test_adaptive_pin_rejects_an_existing_writable_ancestor(self):
+        config = self.config(adaptive=True)
+        ancestor = self.table.parent.parent
+        ancestor.mkdir()
+        ancestor.chmod(0o770)
+        with self.assertRaisesRegex(LifecycleError, "externally writable"):
+            lifecycle.verify_spec_cost_table(config, prepare=True)
+        self.assertFalse(self.table.parent.exists())
+        self.assertEqual(stat.S_IMODE(ancestor.stat().st_mode), 0o770)
+
+    def test_adaptive_pin_does_not_mask_host_io_failure(self):
+        self.stage()
+        config = self.config(adaptive=True)
+        for code in (errno.ENOMEM, errno.ENFILE, errno.EMFILE, errno.ENOBUFS, errno.EIO):
+            with self.subTest(code=code):
+                with (
+                    mock.patch.object(lifecycle.os, "open", side_effect=OSError(code, os.strerror(code))),
+                    self.assertRaises(LifecycleError) as failure,
+                ):
+                    lifecycle.verify_spec_cost_table(config)
+                self.assertEqual(failure.exception.__cause__.errno, code)
 
     def test_status_never_qualifies_degraded_or_unrequested_prices_as_strict(self):
         config = self.config()
