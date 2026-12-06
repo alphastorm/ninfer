@@ -605,11 +605,6 @@ template <class Instance>
         }();
         call.finish();
         if (!event) break;
-        if (copy.candidate()) {
-            const auto* ctx = std::get_if<typename ModelContract::ContextProgress>(&event->result);
-            copy.event(ctx && ctx->complete && ctx->kind == decltype(ctx->kind)::Maintenance,
-                       !instance_.session->has_context_operation());
-        }
         progressed = true;
         if (auto* decision = std::get_if<DecisionRequest>(&event->result)) {
             supply_decision(event->ticket, *decision);
@@ -620,6 +615,10 @@ template <class Instance>
             continue;
         }
         if (auto* context = std::get_if<typename ModelContract::ContextProgress>(&event->result)) {
+            if (copy.candidate())
+                copy.context_event(context->complete && context->published &&
+                                   context->kind == decltype(context->kind)::Maintenance,
+                                   !instance_.session->has_context_operation());
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
             const auto previous_work = active_exposure_set();
             set_host_work_class(HostWorkClass::Control);

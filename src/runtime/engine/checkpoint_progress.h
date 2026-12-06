@@ -7,7 +7,7 @@ namespace ninfer::runtime {
 
 // One raw context edge represents an entire Engine poll, not a frame submission.
 // Attribute only a poll that starts with the coordinator's copy alone, retires
-// that one operation, then reaches idle without observing other work.
+// that one operation, then reaches context idle. Compute events do not share this edge.
 class CheckpointCopyPoll {
 public:
     explicit CheckpointCopyPoll(bool only_copy) : candidate_(only_copy) {}
@@ -15,8 +15,8 @@ public:
     void before_poll(bool pending, bool only_copy) noexcept {
         candidate_ &= completed_ ? !pending : only_copy;
     }
-    void event(bool completed_maintenance, bool idle) noexcept {
-        candidate_ &= !completed_ && completed_maintenance && idle;
+    void context_event(bool published_maintenance, bool idle) noexcept {
+        candidate_ &= !completed_ && published_maintenance && idle;
         completed_ = true;
     }
     bool sole_retirement() const noexcept { return candidate_ && completed_; }

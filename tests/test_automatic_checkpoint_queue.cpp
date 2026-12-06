@@ -407,7 +407,7 @@ void full_volume_peers(bool one_host_slot) {
         if (copied) {
             ninfer::runtime::CheckpointCopyPoll copy(true);
             copy.before_poll(true, true);
-            copy.event(true, true);
+            copy.context_event(true, true);
             copy.before_poll(false, false);
             native.retired_context(copy);
         }
