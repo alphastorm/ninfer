@@ -16,6 +16,13 @@ int serving_exit_status(bool listening_ok, SessionCheckpointService* service, co
     return listening_ok ? 0 : 1;
 }
 
+void GenerationService::request_stop() noexcept {
+    if (auto* service = checkpoints()) {
+        service->request_stop();
+        draining_.store(true);
+    } else engine_->request_stop();
+}
+
 bool emit_checkpoint_receipt(const nlohmann::json& receipt) {
     auto line = receipt.dump();
     line.push_back('\n');
@@ -106,6 +113,7 @@ std::shared_ptr<SessionCheckpointService> GenerationService::build_checkpoint_se
         return Access::prepare_import(engine, t, r, f, s, l);
     };
     bindings.response_stored = [&engine](auto s, auto t) { Access::response_stored(engine, s, t); };
+    bindings.response_deleted = [&engine](auto s, auto t) { Access::response_deleted(engine, s, t); };
     bindings.engine_progress = [&engine] { return Access::checkpoint_progress(engine); };
     bindings.notify_engine = [&engine] { Access::notify_checkpoint_progress(engine); };
     responses.bind_checkpoints(bindings);

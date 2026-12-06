@@ -153,6 +153,18 @@ void CheckpointEngineAccess::response_stored(Engine& e, std::string_view s, std:
 void CheckpointEngineAccess::response_abandoned(Engine& e, std::string_view s, std::string_view t) noexcept {
     settle_response(e, s, t, false);
 }
+void CheckpointEngineAccess::response_deleted(Engine& engine, std::string_view digest, std::string_view tag) {
+    auto& core = engine.impl_->durable_core();
+    if (auto gate = core.sessions_.find(digest)) {
+        // Only the caller may wait for a pointer fsync. Worker publication
+        // commands try-lock this latch; none block the queued control command.
+        std::lock_guard publishing(gate->publication);
+        using Call = Engine::Impl::DurableCore::CheckpointCall;
+        core.checkpoint_call(Call::Control, [&] {
+            if (core.resources_.retire_name(*gate, tag)) core.checkpoint_wake();
+        });
+    }
+}
 
 DurablePublicationResult CheckpointEngineAccess::publish_export(Engine& engine,
     std::string_view digest, std::string_view tag, DurableSessionEpoch epoch,

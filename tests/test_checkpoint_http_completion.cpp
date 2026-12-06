@@ -16,7 +16,12 @@ namespace media = ninfer::product::media_acquire;
 
 // The production fetcher disallows private networks. Permit exactly the test
 // server's bound URL in this executable, without external DNS or egress.
-namespace { std::string fixture_url; }
+namespace {
+std::string fixture_url;
+constexpr std::string_view image_data =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4"
+    "DwABAQEAsTj2FAAAAABJRU5ErkJggg==";
+}
 extern "C" std::vector<std::uint8_t> real_acquire(const media::Source&, const media::Policy&)
     asm("__real__ZN6ninfer7product13media_acquire13acquire_bytesERKNS1_6SourceERKNS1_6PolicyE");
 extern "C" std::vector<std::uint8_t> local_acquire(const media::Source&, const media::Policy&)
@@ -39,15 +44,14 @@ ninfer::product::ServeOptions options() {
     return o;
 }
 struct Server {
-    Temp tmp;
-    sv::HttpServer http{options(), spdlog::null_logger_mt("completion")};
+    sv::HttpServer http{options(), std::make_shared<spdlog::logger>("completion",std::make_shared<spdlog::sinks::null_sink_mt>())};
     sv::GenerationService generation{options()};
-    sv::SessionCheckpointStore store{store_options(tmp.path/"store"),identity(),std::make_shared<FileReadQueue>()};
+    sv::SessionCheckpointStore store;
     std::string endpoint;
-    std::atomic<unsigned> fetches{0};
     int port;
     std::jthread listener;
-    Server() {
+    explicit Server(const std::filesystem::path& root)
+        : store(store_options(root/"store"),identity(),std::make_shared<FileReadQueue>()) {
         auto& responses = http.openai_responses_store_;
         sv::SessionCheckpointBindings b;
         responses.bind_checkpoints(b);
@@ -61,12 +65,14 @@ struct Server {
             return rt::DurablePrepareResult{};
         };
         b.response_stored = [&](auto,auto tag){endpoint = tag;};
+        b.response_deleted = [&](auto,auto tag){if (endpoint==tag) endpoint.clear();};
         b.notify_engine = []{};
         b.engine_progress = []{return 0;};
         auto service = std::make_shared<sv::SessionCheckpointService>(store,std::move(b),
-            sv::SessionCheckpointServiceOptions{.principal_scope=principal,.shutdown_report=tmp.path/"report",
+            sv::SessionCheckpointServiceOptions{.principal_scope=principal,.shutdown_report=root/"report",
                 .shutdown_launch_id="http-test",.autosave=false}, [](const auto&){return true;});
         generation.checkpoints_ = std::make_unique<sv::ServingCheckpoints>(service,responses,[](auto){},[](auto){});
+        responses.on_miss([service](auto s,auto id){ (void)service->restore(s,id,principal,true,true); });
         http.service_ = &generation;
         http.public_model_id_ = "test";
         sv::register_checkpoint_routes(http.server_,service.get());
@@ -91,12 +97,16 @@ struct Server {
 };
 
 void media_completion(bool url) {
-    Server server;
+    Temp tmp;
+    auto server = std::make_unique<Server>(tmp.path);
     // Use a separate, credential-free, local image listener: public media
     // acquisition must not forward the Responses bearer token.
     httplib::Server images;
+    images.new_task_queue = []{return new httplib::ThreadPool(1);};
+    const auto png = real_acquire({.kind=media::SourceKind::Data,.value=std::string(image_data)},{});
+    std::atomic<unsigned> fetches{0};
     images.Get("/image",[&](const auto&,auto& res){
-        res.set_content(++server.fetches == 1 ? "ABC" : "XYZ","image/png");
+        res.set_content(++fetches == 1 ? std::string(png.begin(),png.end()) : "changed","image/png");
     });
     const int port = images.bind_to_any_port("127.0.0.1");
     std::jthread image_server([&](std::stop_token stop){
@@ -105,34 +115,40 @@ void media_completion(bool url) {
     });
     images.wait_until_ready();
     fixture_url = "http://127.0.0.1:"+std::to_string(port)+"/image";
-    const auto source = url ? fixture_url : "data:image/png;base64,QUJD";
+    const auto source = url ? fixture_url : std::string(image_data);
     Json image{{"type","input_image"},{"image_url",source},{"detail","auto"}};
-    const std::string parent = server.create(Json::array({Json{{"role","user"},{"content",Json::array({image})}}}));
-    check(consumed.size()==1 && consumed.front().bytes == std::vector<std::uint8_t>{65,66,67},
+    const std::string parent = server->create(Json::array({Json{{"role","user"},{"content",Json::array({image})}}}));
+    check(consumed.size()==1 && consumed.front().bytes == png,
           "production acquisition did not deliver the expected Engine bytes");
-    auto client = server.client();
+    auto client = server->client();
     const auto saved = client.Post("/v1/ninfer/checkpoints",Json{{"session_sha256",session}}.dump(),"application/json");
     if (!saved || saved->status != 200) throw std::runtime_error("authenticated image save failed: "+(saved ? saved->body : "no response"));
-    const auto child = server.create("continue",parent);
-    check(consumed.size()==1 && consumed.front().bytes == std::vector<std::uint8_t>{65,66,67} &&
-          server.fetches == (url ? 1 : 0), "continuation did not use acquired media");
-    check(client.Delete("/v1/responses/"+child)->status == 200,"DELETE image replacement failed");
-    const auto loaded = server.store.load(session,parent);
-    check(loaded.checkpoint && loaded.checkpoint->origin_authenticated,"missing authenticated image replacement");
-    const auto& row = loaded.checkpoint->responses.records.front();
-    const auto turns = sv::flatten_openai_response_context(row.context);
-    const auto& part = turns.front().content.front();
-    check(part.source.kind==media::SourceKind::Bytes && part.source.bytes==consumed.front().bytes &&
-          part.source.media_type==consumed.front().media_type && part.image_resize_policy==consumed.front().image_resize_policy &&
-          row.input_items.front().at("content").front().at("image_url")==source,"durable image differs from Engine or public item");
-    server.create("last",parent);
-    server.http.stop();
-    check(server.generation.finish_serving(true)==0 && Json::parse(read(server.tmp.path/"report")).at("saved")==1,
+    const auto child = server->create("continue",parent);
+    const auto removed = client.Delete("/v1/responses/"+child);
+    check(removed && removed->status == 200,"DELETE image replacement failed");
+    {
+        const auto loaded = server->store.load(session,parent);
+        check(loaded.checkpoint && loaded.checkpoint->origin_authenticated,"missing authenticated image replacement");
+        const auto& row = loaded.checkpoint->responses.records.front();
+        const auto turns = sv::flatten_openai_response_context(row.context);
+        const auto& part = turns.front().content.front();
+        check(part.source.kind==media::SourceKind::Bytes && part.source.bytes==consumed.front().bytes &&
+              part.source.media_type==consumed.front().media_type && part.image_resize_policy==consumed.front().image_resize_policy &&
+              row.input_items.front().at("content").front().at("image_url")==source,"durable image differs from Engine or public item");
+    }
+    server.reset();
+    Server cold(tmp.path);
+    cold.create("last",parent); // First request resolves the replay-only parent from disk.
+    check(consumed.size()==1 && consumed.front().bytes==png && fetches==(url ? 1 : 0),
+          "cold continuation did not use the original acquired image");
+    cold.http.stop();
+    check(cold.generation.finish_serving(true)==0 && Json::parse(read(tmp.path/"report")).at("saved")==1,
           "uncovered final image save failed");
 }
 
 void sse_disconnect() {
-    Server server;
+    Temp tmp;
+    Server server(tmp.path);
     const auto previous = server.create("first");
     auto completed_before = completions;
     bool barrier = false;

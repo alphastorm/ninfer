@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace ninfer::serve {
@@ -261,6 +262,30 @@ ninfer::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point dead
     return media;
 }
 
+// The newly supplied turns form a suffix of the resolved prompt. Tool results
+// in one group may be reordered by call ID. Match those by ID, never by URL:
+// two visits to the same source can have delivered different bytes.
+void retain_input_media(std::span<ChatTurn> turns, const PromptInput& input) {
+    const auto submitted = std::span(input.messages).last(turns.size());
+    std::unordered_map<std::string_view, const ChatMessage*> results;
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+        const auto* message = &submitted[i];
+        for (std::size_t j = 0; j < turns[i].content.size(); ++j) {
+            auto& part = turns[i].content[j];
+            if (part.kind == ContentKind::Text) continue;
+            if (message->tool_call_id != turns[i].tool_call_id) {
+                if (results.empty())
+                    for (const auto& m : submitted)
+                        if (m.role == ChatRole::Tool) results.emplace(m.tool_call_id, &m);
+                message = results.at(turns[i].tool_call_id);
+            }
+            const auto& media = message->parts.at(j).media;
+            part.source = {.kind = product::media_acquire::SourceKind::Bytes,
+                           .media_type = media.media_type, .bytes = media.bytes};
+        }
+    }
+}
+
 [[noreturn]] void
 throw_request_error(const ninfer::RequestError& exception,
                     std::string_view constraint_param               = "structured_outputs.grammar",
@@ -389,14 +414,15 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
                                            ninfer::GenerationObservationOptions observation,
                                            std::function<bool()> is_cancelled,
                                            ContextCacheHints context_cache,
-                                           std::unique_ptr<ResponsePublication> publication) const {
+                                           std::unique_ptr<ResponsePublication> publication,
+                                           std::span<ChatTurn> retained_input) const {
     apply_client_identity_cache_hints(request, !options_.api_key.empty(), context_cache);
     context_cache.shared_reuse_scope = principal_reuse_scope_;
     return prepare_impl(request, consumer_mode, std::move(observation), std::move(is_cancelled),
                         std::move(context_cache),
                         options_.launch.engine.context_cache.enabled ? CacheParticipation::ReadWrite
                                                                      : CacheParticipation::Disabled,
-                        DeadlinePolicy::ClientPendingTimeout, std::move(publication));
+                        DeadlinePolicy::ClientPendingTimeout, std::move(publication), retained_input);
 }
 
 PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request,
@@ -406,7 +432,8 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                                                 ContextCacheHints context_cache,
                                                 CacheParticipation cache_participation,
                                                 DeadlinePolicy deadline_policy,
-                                                std::unique_ptr<ResponsePublication> publication) const {
+                                                std::unique_ptr<ResponsePublication> publication,
+                                                std::span<ChatTurn> retained_input) const {
     is_cancelled = preparation_cancellation(std::move(is_cancelled));
     PreparedRequest prepared;
     prepared.publication = std::move(publication);
@@ -435,6 +462,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                 return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
                                      remaining_media_bytes);
             });
+        if (prepared.publication && request_has_media) retain_input_media(retained_input, input);
         std::vector<PromptCacheMarker> protocol_markers = std::move(input.context_cache.markers);
         const bool protocol_allows_engine_automatic =
             input.context_cache.allow_engine_automatic_shared_prefixes;

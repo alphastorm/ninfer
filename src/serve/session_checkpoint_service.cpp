@@ -17,8 +17,8 @@ using Json = nlohmann::json;
 
 SessionCheckpointBindings require_bindings(SessionCheckpointBindings b) {
     if (!b.session_epoch || !b.export_session || !b.publish_export || !b.prepare_import ||
-        !b.response_stored || !b.engine_progress || !b.notify_engine || !b.snapshot || !b.latest_tag ||
-        !b.session_digests || !b.publication || !b.begin_restore || !b.begin_delete)
+        !b.response_stored || !b.response_deleted || !b.engine_progress || !b.notify_engine ||
+        !b.snapshot || !b.latest_tag || !b.session_digests || !b.publication || !b.begin_restore || !b.begin_delete)
         throw std::invalid_argument("incomplete checkpoint service bindings");
     return b;
 }
@@ -74,9 +74,18 @@ Json operation(std::string_view kind, std::string_view state, Reason reason, boo
         {"pages", stats.pages}};
 }
 
-bool same_records(const OpenAIResponseStoreSnapshot& live, const OpenAIResponseStoreSnapshot& disk) {
+bool covers_records(const OpenAIResponseStoreSnapshot& live, const OpenAIResponseStoreSnapshot& disk) {
     // Records are immutable by public ID. Disk and live publication orders are incomparable.
-    return live.replay_only == disk.replay_only && live.latest_response_id == disk.latest_response_id &&
+    if (live.replay_only != disk.replay_only) return false;
+    if (live.replay_only) {
+        // Plain RAM eviction preserves the order of the survivors. This is
+        // Responses coverage only; replay data never proves a native victim.
+        auto i = live.records.begin();
+        for (const auto& saved : disk.records)
+            if (i != live.records.end() && saved.id == i->id) ++i;
+        return i == live.records.end();
+    }
+    return live.latest_response_id == disk.latest_response_id &&
            std::ranges::equal(live.records, disk.records, {}, &StoredOpenAIResponse::id, &StoredOpenAIResponse::id);
 }
 
@@ -233,7 +242,7 @@ SessionCheckpointService::Save SessionCheckpointService::save_session(
         if (allow_covered && store_.may_hold(session)) {
             auto disk = store_.load(session, outcome.tag);
             if (disk.checkpoint && disk.checkpoint->origin_authenticated &&
-                same_records(*snapshot, disk.checkpoint->responses)) {
+                covers_records(*snapshot, disk.checkpoint->responses)) {
                 outcome.covered = true;
                 outcome.result.generation = std::move(disk.checkpoint->generation);
                 return outcome;
@@ -346,6 +355,7 @@ SessionCheckpointEraseResult SessionCheckpointService::erase_response(std::strin
             try { receipt(save_receipt(outcome)); } catch (...) {}
             if (!outcome.result.committed()) return {false, outcome.result.reason};
         }
+        bindings_.response_deleted(session, id);
         publication_changed();
         return {true, Reason::None};
     } catch (...) { return {false, caught_reason()}; }

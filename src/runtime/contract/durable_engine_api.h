@@ -182,6 +182,8 @@ public:
     static void set_checkpoint_tag(PreparedPrompt&, std::string_view tag);
     static void response_stored(Engine&, std::string_view session, std::string_view tag) noexcept;
     static void response_abandoned(Engine&, std::string_view session, std::string_view tag) noexcept;
+    // Retire only the exact acknowledged name; leave ordinary cache ownership intact.
+    static void response_deleted(Engine&, std::string_view session, std::string_view tag);
 
     // Convert transfer exceptions to a refusal retaining the actual reclaim work done.
     // Exported alone does not acknowledge publication.

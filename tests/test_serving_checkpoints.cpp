@@ -52,6 +52,7 @@ struct Live {
             if (responses.get_for_session(std::string(t), std::string(s))) stored.emplace_back(t);
         };
         b.engine_progress = [] { return 0; };
+        b.response_deleted = [](auto,auto) {};
         b.notify_engine = [] {};
         service = std::make_shared<sv::SessionCheckpointService>(
             sv::SessionCheckpointStore(store_options(root / "store"), identity(), std::make_shared<FileReadQueue>()), b,

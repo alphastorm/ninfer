@@ -48,6 +48,7 @@ struct SessionCheckpointBindings {
         const runtime::ContinuationCheckpointReader&, const runtime::RuntimeFingerprintV2&,
         const runtime::DurableCheckpointStats&, const runtime::DurableLimits&)> prepare_import;
     std::function<void(std::string_view, std::string_view)> response_stored;
+    std::function<void(std::string_view, std::string_view)> response_deleted;
     std::function<std::uint64_t()> engine_progress;
     std::function<void()> notify_engine;
 
@@ -101,6 +102,7 @@ public:
     void publication_changed() noexcept;
     void storage_changed() noexcept;
     void engine_progress_changed() noexcept;
+    void request_stop() noexcept { automatic_.request_stop(); }
     [[nodiscard]] bool final_save() noexcept;
 
     [[nodiscard]] std::optional<std::uint64_t> terminal_revision() const noexcept override {

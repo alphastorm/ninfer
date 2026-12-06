@@ -52,6 +52,12 @@ struct CheckpointGate {
 
 class CheckpointSessions {
 public:
+    std::shared_ptr<CheckpointGate> find(std::string_view digest) {
+        std::lock_guard lock(mutex_);
+        const auto i = gates_.find(digest);
+        return i == gates_.end() ? nullptr : i->second.lock();
+    }
+
     std::shared_ptr<CheckpointGate> get(std::string_view digest) {
         if (!session_digest(digest)) throw std::invalid_argument("invalid session digest");
         std::lock_guard lock(mutex_);

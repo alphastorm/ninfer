@@ -122,7 +122,8 @@ public:
                                           ninfer::GenerationObservationOptions observation = {},
                                           std::function<bool()> is_cancelled               = {},
                                           ContextCacheHints context_cache = {},
-                                          std::unique_ptr<ResponsePublication> publication = {}) const;
+                                          std::unique_ptr<ResponsePublication> publication = {},
+                                          std::span<ChatTurn> retained_input = {}) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
 
@@ -139,10 +140,8 @@ public:
     void attach_checkpoints(OpenAIResponsesStore&, const std::string& model, const std::string& instance);
     SessionCheckpointService* checkpoints() const { return checkpoints_ ? &checkpoints_->service() : nullptr; }
     std::unique_ptr<ResponsePublication> publication(bool, const std::optional<std::string>&, const std::string&);
-    void request_stop() noexcept {
-        if (checkpoints_) draining_.store(true);
-        else engine_->request_stop();
-    }
+    void request_stop() noexcept;
+    bool draining() const noexcept { return draining_.load(); }
     int finish_serving(bool listening_ok) {
         // HTTP producers are joined. Retire their remaining device work at the
         // same synchronous Engine boundary used after warmup; keep its control
@@ -171,7 +170,8 @@ private:
                  ninfer::GenerationObservationOptions observation,
                  std::function<bool()> is_cancelled, ContextCacheHints context_cache,
                  CacheParticipation cache_participation, DeadlinePolicy deadline_policy,
-                 std::unique_ptr<ResponsePublication> publication = {}) const;
+                 std::unique_ptr<ResponsePublication> publication = {},
+                 std::span<ChatTurn> retained_input = {}) const;
     [[nodiscard]] std::shared_ptr<RequestLifetime>
     acquire_request_lifetime(DeadlinePolicy deadline_policy) const;
 

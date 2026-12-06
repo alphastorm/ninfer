@@ -276,7 +276,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
              .scheduling         = scheduling_observer(req_id, metadata.http_request_id),
              .first_token        = first_token_observer(req_id)},
             [&req] { return client_disconnected(req); }, std::move(resolved.cache_hints),
-            service_->publication(request.store, request.prompt.generation.client_session_sha256, id));
+            service_->publication(request.store, request.prompt.generation.client_session_sha256, id),
+            request.prompt.input_turns);
     } catch (const ApiException& exception) {
         const ApiError error = responses_error(exception.error());
         record_request_rejected(make_request_rejection_log_context(
@@ -476,8 +477,19 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     return false;
                 }
                 std::optional<OpenAIResponsesStreamFinish> finished;
+                const bool durable = bool(stream->prepared.publication);
+                std::string terminal;
                 try {
                     finished.emplace(stream->encoder->finish(outcome));
+                    if (durable) {
+                        transport.write(finished->events_before_terminal);
+                        terminal = stream->encoder->terminal_candidate(finished->response);
+                        if (service_->draining() || transport.poll()) throw ClientDisconnected();
+                    }
+                } catch (const ClientDisconnected&) {
+                    lifecycle->response_failure(
+                        make_client_disconnected_failure(RequestFailurePhase::Transport));
+                    return false;
                 } catch (const ApiException& exception) {
                     const ApiError error = responses_error(exception.error());
                     lifecycle->response_failure(
@@ -507,17 +519,19 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     return send_failed(error);
                 }
 
-                std::string terminal;
-                try {
-                    terminal = stream->encoder->terminal(finished->response);
-                } catch (const std::exception& exception) {
-                    const ApiError error = internal_error(exception);
-                    lifecycle->response_failure(make_internal_request_failure(
-                        RequestFailurePhase::ResponseRender, exception.what()));
-                    return send_failed(error);
+                if (!durable) {
+                    try {
+                        terminal = stream->encoder->terminal(finished->response);
+                    } catch (const std::exception& exception) {
+                        const ApiError error = internal_error(exception);
+                        lifecycle->response_failure(make_internal_request_failure(
+                            RequestFailurePhase::ResponseRender, exception.what()));
+                        return send_failed(error);
+                    }
                 }
                 try {
-                    transport.write(finished->events_before_terminal);
+                    if (!durable) transport.write(finished->events_before_terminal);
+                    // A terminal transport failure cannot roll back a retained response.
                     transport.write(terminal);
                     sink.done();
                     return true;

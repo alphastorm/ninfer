@@ -368,7 +368,6 @@ class CheckpointDAG final : public CheckpointResponsesRestore, public Checkpoint
     const std::string session_, id_;
     std::uint64_t version_;
     OpenAIResponsesStore target_;
-    std::string endpoint_;
 
     Reason check_locked() const {
         const auto& revision = store_.revisions_.at(session_);
@@ -390,7 +389,6 @@ class CheckpointDAG final : public CheckpointResponsesRestore, public Checkpoint
             target_.insert_locked(std::make_shared<const StoredOpenAIResponse>(std::move(r)),
                                   bytes, false, false, engine_order);
         }
-        endpoint_ = std::move(snapshot.latest_response_id);
         return Reason::None;
     }
 
@@ -408,7 +406,7 @@ class CheckpointDAG final : public CheckpointResponsesRestore, public Checkpoint
             }
         }
         for (auto i = target_.lru_.rbegin(); i != target_.lru_.rend(); ++i)
-            copy(target_.records_.at(*i), replay && *i == endpoint_);
+            copy(target_.records_.at(*i), replay);
         return next.current_bytes_ > next.max_bytes_ || next.records_.size() > next.max_records_
             ? Reason::Capacity : Reason::None;
     }

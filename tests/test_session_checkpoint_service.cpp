@@ -75,6 +75,7 @@ public:
                 return rt::DurablePrepareResult{rt::DurablePrepareState::Prepared, Reason::None, std::move(prepared)};
             },
             .response_stored = [&](auto, auto) { ++epoch; },
+            .response_deleted = [](auto, auto) {},
             .engine_progress = [&] { return epoch.load(); },
             .notify_engine = [] {},
             .snapshot = [&](std::string_view session) -> std::optional<sv::OpenAIResponseStoreSnapshot> {
@@ -2248,7 +2249,8 @@ void delete_named(bool replay) {
     sv::OpenAIResponsesStore responses(4, 1U << 20);
     responses.bind_checkpoints(b);
     Fixture native{0};
-    auto gate = std::make_shared<rt::CheckpointGate>(session);
+    rt::CheckpointSessions sessions;
+    auto gate = sessions.get(session);
     auto put = [&](const char* id, unsigned token) {
         const auto point = native.program.add({token}, {}, Role::Continuation);
         native.cache.finished_candidate(native.publish(point), gate, id);
@@ -2256,11 +2258,19 @@ void delete_named(bool replay) {
         responses.put(record(session,id,native.next_order));
         return point;
     };
-    owner.refuse_export = [](auto){ return Reason::TagMismatch; };
+    b.export_session = [&](auto,auto id,auto& writer,const auto&,auto) {
+        if (gate->tag != id || native.cache.export_points(*gate).empty())
+            return rt::DurableExportResult{.reason=Reason::TagMismatch};
+        return stream(writer);
+    };
+    b.response_deleted = [&](auto digest, auto id) {
+        if (auto target = sessions.find(digest)) native.cache.retire_name(*target,id);
+    };
     auto service = std::make_shared<sv::SessionCheckpointService>(store,std::move(b),
         sv::SessionCheckpointServiceOptions{.principal_scope=principal}, [](const auto&){return true;});
     if (replay) put("survivor",1);
     const auto deleted = put("gone",2);
+    const auto captured = sessions.epoch(session);
     responses.begin_publication(session,"concurrent");
     check(!service->erase_response(session,"gone").erased &&
           native.cache.permit({&deleted,1}).access == rt::CheckpointAccess::Protected,
@@ -2271,11 +2281,21 @@ void delete_named(bool replay) {
     check(replay ? loaded.checkpoint && loaded.checkpoint->responses.replay_only : !loaded.checkpoint,
           "wrong DELETE replacement");
     check(native.program.valid_checkpoint(deleted), "DELETE released ordinary cache reference");
+    check(sessions.publish(session,"gone",captured,[]{return true;})
+              .reason == Reason::StalePublication, "DELETE did not invalidate an in-flight export");
     // Demand the entire occupied allocation; releasing only an older unnamed
     // owner cannot satisfy this admission.
     const auto demand = native.program.physical_usage().occupied.device_bytes;
-    (void)native.cache.reclaim(native.program, native.program.pressure(demand));
-    check(!native.program.valid_checkpoint(deleted), "deleted native name blocks the next admission");
+    const auto request = native.program.pressure(demand).demand;
+    auto cursor = native.cache.begin_reclaim(native.program,{}, {rt::ReclaimPurpose::FreshAdmission,3});
+    while (!native.program.assess(request).ready() &&
+           native.cache.reclaim(native.program,native.program.assess(request),{},cursor) == rt::ReclaimProgress::Changed) {}
+    check(!native.program.valid_checkpoint(deleted) && native.program.assess(request).ready(),
+          "deleted native name blocks the next admission");
+    const auto next = put("newer",3);
+    check(!native.cache.retire_name(*gate,"gone") && gate->tag == "newer" &&
+          native.cache.permit({&next,1}).access == rt::CheckpointAccess::Protected,
+          "delayed retirement cleared a different acknowledged name");
 }
 
 void exhausted_automatic_save_recovers_under_pressure() {
