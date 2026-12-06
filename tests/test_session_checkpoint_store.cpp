@@ -300,6 +300,19 @@ void retained_marker_credit() {
     check(failed.reason == Reason::IoUnavailable && !store.may_hold(session) && root.tree_bytes() == bytes,
           "failed replacement did not retain exactly the independently reclaimed footprint");
     check(store.terminal().storage() == before, "surviving marker funded a storage retry without freeing space");
+
+    // Repeat with the same footprint, but fail just after the pointer move.
+    // The marker now replaces the prior current pointer; those bytes really left.
+    store.collect_garbage();
+    check(save(store, snapshot(foreign)).committed() && save(store, snapshot()).committed() &&
+          store.erase(session, store.load(session).checkpoint->version).erased, "could not reseed reclaimed bytes");
+    const auto occupied = root.tree_bytes();
+    const auto prior = store.terminal().storage();
+    hook.store(+[](Fault op, std::string_view name) { return op == Fault::AfterRename && name == "current" ? EIO : 0; });
+    const auto moved = save(store, snapshot(foreign));
+    hook.store(nullptr);
+    check(moved.reason == Reason::IoUnavailable && root.tree_bytes() == occupied - read(current(temp.path, foreign)).size() &&
+          store.terminal().storage() == prior + 1, "displaced current pointer hid real net reclamation");
 }
 
 void durable_marker_cleanup() {

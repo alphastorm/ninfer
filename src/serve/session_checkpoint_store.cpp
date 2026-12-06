@@ -994,20 +994,27 @@ public:
                     bool previous_pinned, bool& pinned_quota, StorageMutation& mutation) {
         auto scan = inventory(saving, true);
         bool healthy = true;
+        std::uint64_t unconfirmed = 0;
         for (const auto& candidate : scan.candidates) {
             if (candidate.kind >= Kind::ShortCurrent) break; // no authority withdrawn before ack
-            if (!reclaim(candidate, scan.bytes, mutation, false)) healthy = false;
+            const auto before = scan.bytes;
+            if (!reclaim(candidate, scan.bytes, mutation, false)) {
+                healthy = false;
+                unconfirmed += before - scan.bytes;
+            }
         }
-        if (scan.bytes <= options.quota_bytes) return true;
+        // Partial unlinks move the physical balance and can wake a retry; a
+        // losing cleanup cannot establish a durable fit for this publication.
+        if (scan.bytes <= options.quota_bytes && unconfirmed <= options.quota_bytes - scan.bytes) return true;
         // Only one incoming set may be transiently over quota; failed reclamation
         // never successively loses more victims or repeatedly grows physical usage.
-        auto excess = scan.bytes - options.quota_bytes;
         if (scan.unavailable != Reason::None) refuse(scan.unavailable, "checkpoint space could not be confirmed");
         if (!healthy) refuse(Reason::IoUnavailable, "checkpoint space could not be reclaimed");
         // A verifier can still own its rejected generation when invalidation wakes the retry.
         // Never spend another current or settle quota loss on that temporary obstruction.
         if (scan.rejected_pin) refuse(Reason::TransactionBusy, "rejected checkpoint still has a reader");
         pinned_quota = scan.pinned;
+        auto excess = scan.bytes - options.quota_bytes;
         if (excess > incoming) return false;
         if (excess <= superseded) return true;
         // Unrelated authority is not a reserve for a still-live reader of the replaced bytes.
@@ -1333,7 +1340,19 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
                 ack = true;
             } catch (...) {
                 failure = active_reason();
-                if (pointer_attempted) store.scratch_generations.merge(scratch);
+                if (pointer_attempted) {
+                    store.scratch_generations.merge(scratch);
+                    if (previous) {
+                        // A failed replace can still have consumed the marker
+                        // and unlinked the predecessor's pointer. Credit only
+                        // the observed displacement, never publication itself.
+                        try {
+                            const auto current = session->entry("current");
+                            if (current && io::same_file(*current, *staged_current))
+                                add_bytes(mutation.reclaimed, size_of(previous->current.entry));
+                        } catch (...) {} // Unknown displacement earns no credit.
+                    }
+                }
                 store.failed_rename(*session, previous, prior, pointer_attempted);
             }
             return ack;
