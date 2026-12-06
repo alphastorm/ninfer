@@ -1258,19 +1258,6 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
                 require(service->save(disk::foreign).at("committed") == true, "could not save the independently covered peer");
             }
         }
-        if (uncertain) {
-            disk::hook.store(+[](disk::Fault op, std::string_view name) {
-                if (op == disk::Fault::AfterRename && name == "current")
-                    disk::hook.store(+[](disk::Fault op, std::string_view path) {
-                        return op == disk::Fault::Sync && path.ends_with(disk::session) ? EIO : 0;
-                    });
-                return 0;
-            });
-            const auto revision = service->terminal_revision();
-            require(service->save(disk::session).at("committed") == false &&
-                    fs::exists(disk::current(f.root / "store")) && service->terminal_revision() == revision,
-                    "expected a visible but unconfirmed pointer");
-        }
         std::array<std::string, 64> keys;
         std::array<runtime::PressureCheckpointVictim, 64> table;
         for (unsigned i = 0; i < table.size(); ++i) {
@@ -1352,6 +1339,22 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
                 "refusal did not reach the pending or isolated-capacity admission outcome");
         if (mixed) return;
 
+        if (uncertain) {
+            // The retained cut above was authoritative: no slot and no current.
+            // A failed fsync during proof acquisition is not such a cut.
+            disk::hook.store(+[](disk::Fault op, std::string_view name) {
+                if (op == disk::Fault::AfterRename && name == "current")
+                    disk::hook.store(+[](disk::Fault op, std::string_view path) {
+                        return op == disk::Fault::Sync && path.ends_with(disk::session) ? EIO : 0;
+                    });
+                return 0;
+            });
+            const auto revision = service->terminal_revision();
+            require(service->save(disk::session).at("committed") == false &&
+                    fs::exists(disk::current(f.root / "store")) && service->terminal_revision() == revision &&
+                    !Access::scan(core) && cache.waiting_for_checkpoint && f.s.valid_checkpoint(a),
+                    "unconfirmed pointer reopened the retained absence");
+        }
         // No retry is injected here: the real service callback must wake the Engine
         // and invalidate its retained refusal while the other closure is still pending.
         Access::clear_wake(core);
