@@ -45,6 +45,8 @@ struct DurableExportResult {
     DurableExportReclaim reclaim;
     // Store retains these through both quota passes, even when publication fails.
     std::vector<std::shared_ptr<const ContinuationCheckpointReader>> proof_pins;
+    // This export contributed exactly one lease retirement to checkpoint_progress().
+    bool returned_lease = false;
 };
 
 struct DurablePublicationResult {

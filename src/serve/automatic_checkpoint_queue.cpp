@@ -324,9 +324,17 @@ void AutomaticCheckpointQueue::drain() noexcept {
 
 void AutomaticCheckpointQueue::run() {
     Lock lock(*this);
+    // Only this thread compares Engine samples. Between saves the raw epoch includes
+    // all our synchronous returns; none relieved contention for another coordinator save.
+    std::uint64_t returned_leases = 0;
+    const auto sample = [&] {
+        auto progress = progress_();
+        progress.engine -= returned_leases;
+        return progress;
+    };
     while (!stopping_) {
         const auto now = now_();
-        const auto progress = progress_();
+        const auto progress = sample();
         std::erase_if(entries_, [](const auto& row) { return row.second.retired(); });
         observe_slots();
         const auto pin_releases = signal_.pin_releases;
@@ -400,7 +408,7 @@ void AutomaticCheckpointQueue::run() {
                 const auto live = entries_.find(key);
                 if (stopping_ || live == entries_.end() || live->second.revision != revision) continue;
                 auto& current = live->second;
-                if (current.retry_at_limit(progress_())) {
+                if (current.retry_at_limit(sample())) {
                     if (current.phase == Phase::Ready) continue;
                 } else {
                     current.abandoned = delivered;
@@ -415,6 +423,7 @@ void AutomaticCheckpointQueue::run() {
             try { result = save_(key, tag.empty() ? std::nullopt : std::optional<std::string_view>(tag)); }
             catch (...) {}
             lock.lock();
+            returned_leases += result.returned_lease; // even a superseded attempt returned its lease
             const auto live = entries_.find(key);
             if (stopping_ || live == entries_.end() || live->second.revision != revision) continue;
             auto& entry = live->second;

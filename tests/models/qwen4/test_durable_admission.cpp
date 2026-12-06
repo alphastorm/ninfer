@@ -35,6 +35,15 @@ struct AdmissionTestAccess {
     }
     static void clear_wake(auto& core) { (void)core.consume_admission_check(); }
     static void expire_pending(auto& core) { (void)core.expire_pending_requests(); }
+    static void retire_context(auto& core) {
+        auto boundary = core.begin_host_phase();
+        while (core.instance_.session->has_context_operation()) (void)core.poll_execution(boundary);
+    }
+    static bool start_prefill(auto& core) { return core.schedule_prefill(); }
+    static bool poll_once_to_idle(auto& core) {
+        auto boundary = core.begin_host_phase();
+        return core.poll_execution(boundary) && !core.execution_outstanding();
+    }
     static void prefill_residents(auto& core) {
         auto boundary = core.begin_host_phase();
         for (unsigned i = 0; i < 2; ++i) {
@@ -761,6 +770,64 @@ struct AdmissionInstance {
     runtime::Executor<q4::ExecutionTypes>* executor;
     q4::Session* session;
 };
+
+enum class CopyPoll { Automatic, Explicit, Prefill, SharedRelease, FoldedRelease, Cancelled };
+
+void export_copy_progress(CopyPoll poll, Fixture& f, std::shared_ptr<const q4::ModelDefinition> model,
+                          const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
+    using Access = runtime::AdmissionTestAccess;
+    const auto point = f.seed(19);
+    AdmissionInstance instance{{model->resources().text.tokenizer}, &executor, &f.s};
+    EngineOptions options;
+    options.max_context = spec.shape.max_context;
+    options.max_concurrency = spec.shape.max_concurrency;
+    options.context_cache.enabled = true;
+    runtime::EngineCore<AdmissionInstance> core(instance, options, {});
+    std::optional<decltype(core)::Submission> row;
+    require(core.checkpoint_call(decltype(core)::CheckpointCall::Prepare, [&] {
+        const bool generating = poll == CopyPoll::Prefill || poll == CopyPoll::SharedRelease;
+        if (generating) {
+            auto input = prepared({42, 42, 42}, false);
+            auto summary = input.summary();
+            runtime::ResolvedRequestOptions request;
+            request.execution.requested_output_tokens = 1;
+            request.execution.allow_prefix_reuse = false;
+            request.output.raw = true;
+            row.emplace(core.submit(std::move(input), summary, 0, request, OutputConsumerMode::Aggregate, {}));
+            require(Access::scan(core), "companion request did not start binding");
+            Access::retire_context(core);
+        }
+        std::optional<q4::SequenceHandle> peer;
+        if (poll == CopyPoll::SharedRelease || poll == CopyPoll::FoldedRelease)
+            peer = f.bind(3, 31, 1);
+        const auto release_peer = [&] {
+            require(f.s.abort(*peer).status == runtime::ConsumeStatus::Consumed,
+                    "peer residency did not queue its release");
+        };
+        const auto raw = core.durable_progress_.load(), visible = core.coordinator_progress_.load();
+        if (poll == CopyPoll::FoldedRelease) release_peer();
+        require(f.s.start_checkpoint_export_host_copy({&point, 1}, poll != CopyPoll::Explicit) ==
+                runtime::ContextStart::Started, "missing native Host copy");
+        if (poll == CopyPoll::SharedRelease) release_peer();
+        if (poll == CopyPoll::Cancelled) f.s.cancel_context();
+        if (generating) require(Access::start_prefill(core), "companion prefill did not submit beside the copy");
+        require(Access::poll_once_to_idle(core) && core.durable_progress_.load() == raw + 1,
+                "copy and companion work did not retire on one raw poll edge");
+        require(f.s.checkpoint_export_host_requirements({&point, 1}).empty() == (poll != CopyPoll::Cancelled),
+                "Host replica publication did not match copy disposition");
+        const auto delta = core.coordinator_progress_.load() - visible;
+        switch (poll) {
+        case CopyPoll::Automatic: require(delta == 0, "isolated coordinator copy advanced the epoch"); break;
+        case CopyPoll::Explicit: require(delta == 1, "explicit copy retirement was hidden"); break;
+        case CopyPoll::Prefill: require(delta == 0, "generation made the coordinator's own copy look like relief"); break;
+        case CopyPoll::SharedRelease: require(delta == 1, "busy copy hid a separate residency release"); break;
+        case CopyPoll::FoldedRelease: require(delta == 1, "copy hid the release carried by its own context frame"); break;
+        case CopyPoll::Cancelled: require(delta == 1, "cancelled copy was counted as a published coordinator copy"); break;
+        }
+    }), "native Host copy did not reach the worker");
+    if (row) require(row->wait(nullptr, {}).generated_token_ids == std::vector<TokenId>{11},
+                     "companion generation lost its token");
+}
 
 enum class Alternative { Unnamed, PinnedQuota, Callback, Exact };
 enum class Progress { None, Store, Retire, Proof, ReplaceOracle };
@@ -1562,7 +1629,7 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
             },
             .response_stored = [](auto, auto) { throw std::logic_error("unexpected response publication"); },
             .response_deleted = [](auto, auto) { throw std::logic_error("unexpected response deletion"); },
-            .engine_progress = [&] { return core.durable_progress_.load(); },
+            .engine_progress = [&] { return core.coordinator_progress_.load(); },
             .notify_engine = [&] {
                 {
                     std::lock_guard lock(notify_mutex);
@@ -2123,7 +2190,7 @@ void protected_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const 
 void shared_tail_permit(Fixture& f, Memory route) {
     auto point=f.seed(19);
     if (route == Memory::Host) {
-        require(f.s.start_checkpoint_export_host_copy({&point,1}) == runtime::ContextStart::Started,
+        require(f.s.start_checkpoint_export_host_copy({&point,1}, false) == runtime::ContextStart::Started,
                 "could not stage Host route");
         while (f.s.has_context_operation()) (void)f.s.poll();
     }
@@ -2423,6 +2490,24 @@ void import_cancel(Fixture& f,bool common) {
 void durable_admission(std::string_view name,const char* root,std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec,runtime::Executor<q4::ExecutionTypes>& executor) {
     constexpr unsigned jobs = runtime::kDurableMaxPoints;
+    if (name == "export_copy_progress") {
+        for (auto poll : {CopyPoll::Automatic, CopyPoll::Explicit}) {
+            Fixture f(root, model, spec, executor);
+            export_copy_progress(poll, f, model, spec, executor);
+        }
+        return;
+    }
+    for (const auto& [test, poll] : std::array{
+             std::pair{"export_copy_prefill", CopyPoll::Prefill},
+             std::pair{"export_copy_shared_release", CopyPoll::SharedRelease},
+             std::pair{"export_copy_folded_release", CopyPoll::FoldedRelease},
+             std::pair{"export_copy_cancelled", CopyPoll::Cancelled}}) {
+        if (name == test) {
+            Fixture f(root, model, spec, executor);
+            export_copy_progress(poll, f, model, spec, executor);
+            return;
+        }
+    }
     for (const auto& [test, event] : std::array{
              std::pair{"service_slot_reopens", ServiceEdge::Slot},
              std::pair{"service_explicit_settles", ServiceEdge::Explicit},

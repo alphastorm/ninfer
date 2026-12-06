@@ -405,7 +405,8 @@ public:
     checkpoint_export_host_requirements(std::span<const CheckpointHandle>) const;
     // Copy missing replicas only. No device eviction, victim selection or compaction.
     [[nodiscard]] runtime::ContextStart
-    start_checkpoint_export_host_copy(std::span<const CheckpointHandle>);
+    start_checkpoint_export_host_copy(std::span<const CheckpointHandle>, bool coordinator_export);
+    [[nodiscard]] bool only_coordinator_export_copy() const noexcept;
     [[nodiscard]] runtime::PauseCostQuote
     pause_cost(SequenceHandle, const PauseOption&, std::span<const CheckpointHandle> sources,
                std::span<const CheckpointHandle> victims = {}) const;

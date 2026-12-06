@@ -582,6 +582,12 @@ void EngineCore<Instance>::record_decision_upload(const DecisionConsumed& consum
 template <class Instance>
 [[nodiscard]] bool EngineCore<Instance>::poll_execution(HostPhaseMeasurement& boundary) {
     const bool context_was_pending = instance_.session->has_context_operation();
+    const auto only_copy = [&] {
+        if constexpr (requires { instance_.session->only_coordinator_export_copy(); })
+            return instance_.session->only_coordinator_export_copy();
+        else return false;
+    };
+    CheckpointCopyPoll copy(context_was_pending && only_copy());
     const auto owner               = materializing_ ? materializing_->request : context_owner_;
     if (owner && owner->cancelled.load(std::memory_order_acquire) &&
         instance_.session->has_context_operation()) {
@@ -591,6 +597,7 @@ template <class Instance>
     for (;;) {
         ExecutionCallScope call(*this, CoordinatorCall::Poll);
         const bool held = checkpoint_boundary();
+        if (copy.candidate()) copy.before_poll(instance_.session->has_context_operation(), only_copy());
         auto event = [&] {
             if constexpr (requires { instance_.session->poll(!held); })
                 return instance_.session->poll(!held);
@@ -608,6 +615,10 @@ template <class Instance>
             continue;
         }
         if (auto* context = std::get_if<typename ModelContract::ContextProgress>(&event->result)) {
+            if (copy.candidate())
+                copy.context_event(context->complete && context->published &&
+                                   context->kind == decltype(context->kind)::Maintenance,
+                                   !instance_.session->has_context_operation());
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
             const auto previous_work = active_exposure_set();
             set_host_work_class(HostWorkClass::Control);
@@ -690,6 +701,7 @@ template <class Instance>
     }
     if (context_was_pending && !instance_.session->has_context_operation()) {
         ++durable_progress_;
+        coordinator_progress_.retired_context(copy);
         request_admission_check();
         progressed = true;
     }

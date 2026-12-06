@@ -41,6 +41,7 @@ struct AutomaticCheckpointResult {
     bool awaiting_publication = false;
     bool pinned_capacity = false;
     bool pinned_quota = false;
+    bool returned_lease = false;
 };
 
 // One bounded asynchronous coordinator. The worker consults only in-memory answers;

@@ -233,7 +233,7 @@ int main(int argc, char** argv) try {
                 require(lease.write(out).points == points.size(), "export dropped private points");
             }
             require(!s.checkpoint_export_host_requirements(points).empty(), "expected missing Host replicas");
-            require(s.start_checkpoint_export_host_copy(points) == runtime::ContextStart::Started,
+            require(s.start_checkpoint_export_host_copy(points, false) == runtime::ContextStart::Started,
                     "Host checkpoint copy not admitted");
             const auto deadline = Clock::now() + std::chrono::minutes(3);
             while (s.has_context_operation()) {
