@@ -10,9 +10,25 @@ ninfer_add_test(ninfer_qwen3_5_runtime_mechanisms_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_runtime_mechanisms.cpp"
   LIBRARIES ninfer_engine ninfer_core)
 
+if(NINFER_ENABLE_DISTRIBUTED)
+  set(q35_packed_libraries ninfer_model_control ninfer_model_execution ninfer_model_loading)
+else()
+  # Reuse the bounded native directories/frontend; the executor supplies the rank.
+  set(q35_packed_libraries ninfer_qwen4_checkpoint_host)
+endif()
 ninfer_add_test(ninfer_qwen3_5_packed_prefill_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.cpp"
-  LIBRARIES ninfer_model_control ninfer_model_execution ninfer_model_loading)
+  LIBRARIES ${q35_packed_libraries})
+if(NOT NINFER_ENABLE_DISTRIBUTED)
+  get_target_property(q35_session_sources ninfer_model_control SOURCES)
+  list(FILTER q35_session_sources INCLUDE REGEX "/qwen3_5/(session/.*|work)\\.cpp$")
+  target_sources(ninfer_qwen3_5_packed_prefill_test PRIVATE ${q35_session_sources}
+    "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/program/program.cpp")
+  target_compile_options(ninfer_qwen3_5_packed_prefill_test PRIVATE -ffunction-sections -fdata-sections)
+  target_link_options(ninfer_qwen3_5_packed_prefill_test PRIVATE "LINKER:--gc-sections")
+endif()
+add_test(NAME ninfer_qwen3_5_untagged_lease_retry_test COMMAND ninfer_qwen3_5_packed_prefill_test lease-retry)
+ninfer_bounded_host_test(ninfer_qwen3_5_untagged_lease_retry_test ninfer_qwen3_5_packed_prefill_test)
 
 ninfer_add_test(ninfer_qwen3_5_state_image_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state_image.cpp"

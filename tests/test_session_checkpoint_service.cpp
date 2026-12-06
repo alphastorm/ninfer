@@ -3,6 +3,7 @@
 #include "runtime/resource_manager_fixture.h"
 #include "serve/session_checkpoint_service.h"
 
+#include <fcntl.h>
 #include <future>
 #include <map>
 #include <semaphore>
@@ -10,6 +11,11 @@
 using namespace durable_test;
 using State = rt::DurableExportState;
 using Import = rt::DurableImportState;
+
+namespace ninfer::runtime {
+std::shared_ptr<ContinuationCheckpointReadQueue> io_uring_checkpoint_test_queue(
+    const io::DurableDirectory&, std::function<void(int, std::span<const ContinuationCheckpointReadRequest>)>);
+}
 
 // Arm on the coordinator thread after its save refusal, for the next JSON object
 // allocation (the loss receipt). No other thread's allocations are affected.
@@ -457,7 +463,7 @@ void explicit_save_supersedes_pressure_refusal() {
 
 // Two ordinary generations fit. With the foreign one pinned, a larger response
 // cannot fit even after reclaiming every unpinned byte, but an ordinary save can.
-auto seed_reader(const Temp& temp, const std::shared_ptr<FileReadQueue>& queue) {
+auto seed_reader(const Temp& temp, const std::shared_ptr<rt::ContinuationCheckpointReadQueue>& queue) {
     auto options = store_options(temp.path);
     check(save(sv::SessionCheckpointStore(options, identity(), queue), snapshot(foreign)).committed(),
           "seed foreign reader");
@@ -493,9 +499,9 @@ void disabled_pressure() {
         [](const Json&) { return true; }));
 }
 
-void full_pin_blocked_table() {
-    Temp temp;
-    const auto queue = std::make_shared<FileReadQueue>();
+template<class Verify>
+void with_full_table(const Temp& temp, const std::shared_ptr<rt::ContinuationCheckpointReadQueue>& queue,
+                     Verify verify) {
     sv::SessionCheckpointStore store(seed_reader(temp, queue), identity(), queue);
     const auto pin = store.load(foreign).checkpoint;
     check(bool(pin), "foreign reader missing");
@@ -517,10 +523,83 @@ void full_pin_blocked_table() {
         check(refusals.try_acquire_for(std::chrono::seconds(2)), "missing pinned quota refusal");
         check(v.outcome == rt::PressureCheckpointOutcome::Pending, "save was not admitted");
     }
-    expect_explicit_without_producer(service);
+    verify(service);
     service->save_before_eviction(blocked);
     for (auto& v : blocked)
         check(v.outcome == rt::PressureCheckpointOutcome::Pending, "full table discarded a waiting producer");
+}
+
+void full_pin_blocked_table() {
+    Temp temp;
+    with_full_table(temp, std::make_shared<FileReadQueue>(), expect_explicit_without_producer);
+}
+
+void reader_queue_retry(bool exhaust_immediate_retry) {
+    using namespace std::chrono_literals;
+    Temp temp;
+    std::atomic<bool> hold{false};
+    std::binary_semaphore reading{0}, resume{0};
+    const auto root = ninfer::io::DurableDirectory::open_root(temp.path, false);
+    auto queue = rt::io_uring_checkpoint_test_queue(root, [&](int fd, auto requests) {
+        if (hold.exchange(false)) {
+            reading.release();
+            check(resume.try_acquire_for(2s), "reader worker was never released");
+        }
+        // The production queue owns/pins fd and the borrowed destinations. Only
+        // the device dispatch is substituted; read the same inode using pread.
+        auto buffered = ::open(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_RDONLY | O_CLOEXEC);
+        check(buffered >= 0, "could not open accepted queue file");
+        auto completion = FileReadQueue{}.submit(buffered, requests);
+        ::close(buffered);
+        completion->wait();
+    });
+    with_full_table(temp, queue, [&](const auto& service) {
+        check(service->save(session).at("committed") == true, "exact save could not commit");
+        const auto revision = service->terminal_revision();
+        std::counting_semaphore<> verdict{0};
+        PressureEndpoint endpoint(service, [&] { verdict.release(); });
+        const auto scan = [&] {
+            auto& f = endpoint.native;
+            auto cursor = f.cache.begin_reclaim(f.program, {}, {rt::ReclaimPurpose::FreshAdmission, 1});
+            return f.cache.reclaim(f.program, f.program.pressure(1), {}, cursor, 1, {
+                [&](const auto&, const auto&) { return f.program.pressure(1); }});
+        };
+        // Park the first accepted read in dispatch, then fill the real pending
+        // queue. A further submit and the verifier's DirectoryReader see EAGAIN.
+        root.create_file("current-probe").write_exact(durable_test::bytes("x"));
+        auto current_fd = root.open_read("current-probe");
+        std::array<std::byte,17> bytes{};
+        std::vector<std::unique_ptr<rt::ContinuationCheckpointReadCompletion>> jobs;
+        auto submit = [&](std::byte& out) {
+            const rt::ContinuationCheckpointReadRequest read{0,{&out,1}};
+            return queue->submit(current_fd.fd(), {&read,1});
+        };
+        hold = true;
+        jobs.push_back(submit(bytes[0]));
+        check(reading.try_acquire_for(2s), "reader worker did not accept work");
+        for (unsigned i = 1; i < bytes.size(); ++i) jobs.push_back(submit(bytes[i]));
+        bool full = false;
+        std::byte extra;
+        try { (void)submit(extra); }
+        catch (const std::system_error& e) { full = e.code() == std::errc::resource_unavailable_try_again; }
+        check(full && scan() == rt::ReclaimProgress::Deferred && verdict.try_acquire_for(2s),
+              "full queue did not produce a proof-read verdict");
+        if (exhaust_immediate_retry) {
+            check(scan() == rt::ReclaimProgress::Deferred && verdict.try_acquire_for(2s) &&
+                  scan() == rt::ReclaimProgress::Protected && scan() == rt::ReclaimProgress::Protected &&
+                  endpoint.native.program.valid_checkpoint(endpoint.point),
+                  "persistent reader contention spun or authorized release");
+        }
+        resume.release();
+        for (auto& job : jobs) job->wait();
+        check(std::ranges::all_of(bytes, [](auto b) { return b == std::byte{'x'}; }) &&
+              revision == service->terminal_revision(), "draining readers changed the proof epoch");
+        endpoint.pressure.notified();
+        check(scan() == rt::ReclaimProgress::Deferred, "transient read became an epoch-stable admission cut");
+        check(verdict.try_acquire_for(2s) && scan() == rt::ReclaimProgress::Changed &&
+              endpoint.native.program.released == std::vector{endpoint.point},
+              "recovered queue failed to authorize just the covered victim");
+    });
 }
 
 enum class Stimulus { Acquire, Release, Storage, Explicit, Budget, Window, Stop, StorageAtBudget, StorageAtWindow };
@@ -1756,6 +1835,10 @@ int main(int argc, char** argv) {
         if (argc == 2) {
             const std::string_view name = argv[1];
             if (name == "pinned_quota") pinned_pressure_requires_exact_generation();
+            else if (name == "reader_queue_retry") {
+                reader_queue_retry(false);
+                reader_queue_retry(true);
+            }
             else if (name == "explicit_coverage") explicit_save_supersedes_pressure_refusal();
             else if (name == "full_pin_blocked") full_pin_blocked_table();
             else if (name == "disabled") disabled_pressure();

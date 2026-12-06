@@ -399,7 +399,8 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
                                               const typename ResourceManagement::BindingReplan& replan) {
     if (assessment.ready()) return ReclaimProgress::Retry;
     if (assessment.waiting()) return ReclaimProgress::Deferred;
-    if (assessment.impossible() && (!replan.assess || excluded.empty())) return ReclaimProgress::Blocked;
+    if (assessment.impossible() && (!replan.assess || !resources_.named_binding_source(excluded)))
+        return ReclaimProgress::Blocked;
     if (checkpoint_boundary()) return ReclaimProgress::Deferred;
     if (!assessment.impossible() && instance_.session->reclaim_capture_reservation(assessment)) {
         request_admission_check();

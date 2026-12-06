@@ -4,6 +4,7 @@
 
 #include <array>
 #include <condition_variable>
+#include <system_error>
 #include <thread>
 #include <tuple>
 
@@ -56,7 +57,7 @@ private:
     };
     using Names = std::vector<CheckpointVictim>;
     using Proofs = std::vector<std::unique_ptr<ReclaimableSessionProof>>;
-    enum class State { Queued, Running, Pending, Protected, Ready };
+    enum class State { Queued, Running, Pending, Unreadable, Protected, Ready };
     struct Job : CheckpointProofPins {
         explicit Job(Names targets) : names(std::move(targets)) {}
         const Names names;
@@ -64,6 +65,7 @@ private:
         std::uint64_t revision = 0;
         ScanEpoch terminal_epoch{};
         std::optional<std::uint64_t> guard_retry;
+        std::optional<std::uint64_t> read_retry;
         Proofs proofs;
         Names denied;
         std::vector<Demand> waiters;
@@ -146,7 +148,7 @@ public:
         if (!oracle) return false;
         for (const auto& name : names) {
             auto proof = oracle->pin_recoverable(name.digest, name.tag);
-            if (!proof || !verified(*proof, limits)) return false;
+            if (!proof || verify(*proof, limits) != Verification::Covered) return false;
             out.push_back(std::move(proof));
         }
         return true;
@@ -184,9 +186,17 @@ public:
         // Only a participating admission scan coalesces terminal completion
         // notifications. A direct permission probe must retry on its notification
         // even during publication, before the producer updates its epoch.
-        if ((job.revision != revision_ && (job.state == State::Pending ||
-                                           (!admission_scan && job.state == State::Protected))) ||
-            (job.state == State::Protected && job.terminal_epoch != terminal_epoch_locked())) {
+        if (job.state == State::Unreadable) {
+            // One fresh reader per notification epoch, including one immediate
+            // retry. Persistent I/O failure grants nothing, but is not a fact to
+            // retain in the request's terminal scan or a producer to wait on.
+            if (job.read_retry == revision_) return {CheckpointAccess::Protected};
+            job.read_retry = revision_;
+            job.state = State::Queued;
+            cv_.notify_one();
+        } else if ((job.revision != revision_ &&
+                    (job.state == State::Pending || (!admission_scan && job.state == State::Protected))) ||
+                   (job.state == State::Protected && job.terminal_epoch != terminal_epoch_locked())) {
             job.state = State::Queued;
             cv_.notify_one();
         }
@@ -275,11 +285,19 @@ private:
         ++revision_;
         cv_.notify_one();
     }
-    bool verified(ReclaimableSessionProof& proof, const DurableLimits& limits) const noexcept {
+    enum class Verification { Covered, Rejected, Unreadable };
+    Verification verify(ReclaimableSessionProof& proof, const DurableLimits& limits) const noexcept {
         // Reader/codec exceptions describe the victim's generation, not the incoming
         // import or export. A corrupt victim must never quarantine a healthy target.
-        try { return validate_(proof, limits) && proof.attest(); }
-        catch (...) { return false; }
+        try {
+            if (validate_(proof, limits) && proof.attest()) return Verification::Covered;
+        } catch (const std::system_error& error) {
+            if (error.code() == std::errc::resource_unavailable_try_again)
+                return Verification::Unreadable;
+        } catch (...) {}
+        const auto reader = proof.reader();
+        return reader && reader->failure_reason() == DurableReason::IoUnavailable
+            ? Verification::Unreadable : Verification::Rejected;
     }
     static bool settled(const PressureCheckpointVictim& v) noexcept {
         return v.outcome == PressureCheckpointOutcome::Settled ||
@@ -295,29 +313,34 @@ private:
         if (handler) handler->save_before_eviction(victims);
         else for (auto& victim : victims) victim.outcome = PressureCheckpointOutcome::Settled;
         bool pending = !std::ranges::all_of(victims, settled);
+        bool unreadable = false;
         for (std::size_t i = 0; i < victims.size(); ++i) {
             if (victims[i].outcome != PressureCheckpointOutcome::Settled) continue;
             const bool terminal = !handler || !oracle || victims[i].reason != DurableReason::None;
             if ((pending || !denied.empty()) && !terminal) continue;
             auto proof = oracle ? oracle->pin_recoverable(names[i].digest, names[i].tag) : nullptr;
-            if (!proof || !verified(*proof, proof->limits())) {
+            const auto verification = proof ? verify(*proof, proof->limits()) : Verification::Rejected;
+            if (verification != Verification::Covered) {
                 // Invalidation can start a quota-limited replacement before it returns.
                 proof.reset();
                 out.clear();
                 // A terminal refusal is not permission, nor a promise of a later save.
                 // Independently proved current bytes can supersede it; otherwise reject
                 // this plan rather than parking resident work on a nonexistent producer.
-                if (terminal) {
+                if (verification == Verification::Unreadable) {
+                    unreadable = true;
+                } else if (terminal) {
                     denied.push_back(names[i]);
                 } else {
                     handler->invalidate_saved(names[i].digest, names[i].tag);
                     pending = true;
                 }
-            } else if (!pending && denied.empty()) {
+            } else if (!pending && !unreadable && denied.empty()) {
                 out.push_back(std::move(proof));
             }
         }
-        return !denied.empty() ? State::Protected : pending ? State::Pending : State::Ready;
+        return !denied.empty() ? State::Protected : unreadable ? State::Unreadable :
+               pending ? State::Pending : State::Ready;
     }
     void run() noexcept {
         std::unique_lock lock(mutex_);

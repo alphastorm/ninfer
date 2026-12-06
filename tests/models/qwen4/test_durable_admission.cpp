@@ -30,6 +30,26 @@ struct AdmissionTestAccess {
         (void)core.try_admit_one(false);
         return core.materializing_.has_value();
     }
+    static void prefill_residents(auto& core) {
+        auto boundary = core.begin_host_phase();
+        for (unsigned i = 0; i < 2; ++i) {
+            if (!scan(core)) throw std::runtime_error("resident admission did not start");
+            while (core.materializing_) (void)core.poll_execution(boundary);
+            if (!core.schedule_prefill()) throw std::runtime_error("resident prefill did not start");
+            while (core.compute_pending()) (void)core.poll_execution(boundary);
+            if (!core.slots_[i]->is_decode_ready()) throw std::runtime_error("resident not decode-ready");
+        }
+    }
+    static void install(auto& core, std::unique_ptr<CheckpointPressure> pressure) {
+        core.checkpoint_pressure_ = std::move(pressure);
+        core.resources_.pressure = core.checkpoint_pressure_.get();
+    }
+    static void reserve_decode(auto& core) {
+        (void)core.reserve_resident_unit(0, core.execution_unit(*core.slots_[0]), true);
+    }
+    static bool paused_other(auto& core) {
+        return core.slots_[1] && core.slots_[1]->model_state == EngineRequestState::Pausing;
+    }
 };
 }
 
@@ -716,8 +736,84 @@ struct ObservedSession : q4::Session {
 };
 struct ObservedModel : q4::RuntimeTypes { using Session = ObservedSession; };
 
+struct AdmissionInstance {
+    using ModelContract = q4::RuntimeTypes;
+    RawFrontend frontend;
+    runtime::Executor<q4::ExecutionTypes>* executor;
+    q4::Session* session;
+};
+
 enum class Alternative { Unnamed, PinnedQuota, Callback, Exact };
 enum class Progress { None, Store, Retire, Proof, ReplaceOracle };
+
+void resident_pause_before_permission(bool named, const char* root, std::shared_ptr<const q4::ModelDefinition> model,
+    const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
+    using Access = runtime::AdmissionTestAccess;
+    Fixture f(root, model, spec, executor, 16, 0, false, (named ? 5 : 3) * page_bytes);
+    AdmissionInstance instance{{model->resources().text.tokenizer}, &executor, &f.s};
+    struct Handler : runtime::PressureCheckpointHandler {
+        std::atomic<unsigned> denied{0}, pending{0};
+        bool allows_pressure_loss() const noexcept override { return false; }
+        void save_before_eviction(std::span<runtime::PressureCheckpointVictim> victims) noexcept override {
+            for (auto& v : victims) {
+                if (v.checkpoint_tag == "A") {
+                    ++denied;
+                    v.outcome = runtime::PressureCheckpointOutcome::Settled;
+                    v.reason = DurableReason::Quota;
+                } else ++pending;
+            }
+        }
+        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+    };
+    auto handler = std::make_shared<Handler>();
+    std::counting_semaphore<> verdict{0};
+    EngineOptions options;
+    options.max_context = spec.shape.max_context;
+    options.max_concurrency = 2;
+    options.context_cache.enabled = true;
+    runtime::EngineCore<AdmissionInstance> core(instance, options, {.prefill={.token_ns_q32=runtime::kContextCostQ32One}});
+    using Core = decltype(core);
+    std::vector<Core::Submission> rows;
+    require(core.checkpoint_call(Core::CheckpointCall::Control, [&] {
+        auto& cache = Access::catalog(core);
+        std::optional<q4::CheckpointHandle> a, b;
+        if (named) {
+            auto pressure = std::make_unique<runtime::CheckpointPressure>([](auto&, const auto&) { return false; },
+                [&] { core.checkpoint_wake(); verdict.release(); });
+            pressure->handler(handler);
+            Access::install(core, std::move(pressure));
+            a = f.seed(40);
+            b = f.seed(41);
+            publish_endpoint(f, cache, {*a}, f.prompt(3,40), 1, std::make_shared<runtime::CheckpointGate>("a"), "A", true);
+            publish_endpoint(f, cache, {*b}, f.prompt(3,41), 2, std::make_shared<runtime::CheckpointGate>("b"), "B", true);
+        }
+        for (TokenId token : {42,43}) {
+            auto input = prepared(std::vector<TokenId>(64, token), false);
+            auto summary = input.summary();
+            runtime::ResolvedRequestOptions request;
+            request.execution.requested_output_tokens = 2;
+            request.execution.allow_prefix_reuse = false;
+            request.output.raw = true;
+            rows.emplace_back(core.submit(std::move(input),summary,0,request,OutputConsumerMode::Aggregate,{}));
+        }
+        Access::prefill_residents(core);
+        if (named) {
+            Access::reserve_decode(core);
+            require(verdict.try_acquire_for(std::chrono::seconds(2)) && handler->denied == 1,
+                    "resident did not consult terminal victim A");
+        }
+        Access::reserve_decode(core);
+        require(Access::paused_other(core), "resident waited for B instead of pausing the other decode row");
+        require(!named || (f.s.valid_checkpoint(*a) && f.s.valid_checkpoint(*b) && !handler->pending),
+                "permission-free pause consulted or spent a named endpoint");
+    }), "could not drive resident turn");
+    for (unsigned i = 0; i < rows.size(); ++i) {
+        const auto result = rows[i].wait(nullptr, {});
+        require(result.generated_token_ids == std::vector<TokenId>(2,11) &&
+                result.stats.scheduling.preemptions == i && result.stats.scheduling.replayed_tokens == 64*i,
+                "resident pause/replay changed the committed history");
+    }
+}
 
 // The engine, placement and verifier are real. Scripted providers control the
 // save verdict and either supply the terminal epoch or use notification fallback.
@@ -730,12 +826,7 @@ void admission_history(const char* root, std::shared_ptr<const q4::ModelDefiniti
     const unsigned owners = refusals + 1 + bool(waiter) + (event == Progress::Retire);
     Fixture f(root, model, spec, executor, owners, 0, false,
               (owners + (owners + 3) / 4) * page_bytes);
-    struct Instance {
-        using ModelContract = q4::RuntimeTypes;
-        RawFrontend frontend;
-        runtime::Executor<q4::ExecutionTypes>* executor;
-        q4::Session* session;
-    } instance{{model->resources().text.tokenizer}, &executor, &f.s};
+    AdmissionInstance instance{{model->resources().text.tokenizer}, &executor, &f.s};
     struct Handler : runtime::PressureCheckpointHandler {
         std::counting_semaphore<> pending{0};
         std::mutex mutex;
@@ -781,7 +872,7 @@ void admission_history(const char* root, std::shared_ptr<const q4::ModelDefiniti
     options.max_context = spec.shape.max_context;
     options.max_concurrency = spec.shape.max_concurrency;
     options.context_cache.enabled = true;
-    runtime::EngineCore<Instance> core(instance, options, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
+    runtime::EngineCore<AdmissionInstance> core(instance, options, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
     using Core = decltype(core);
     std::optional<Core::Submission> row;
     std::optional<q4::CheckpointHandle> source;
@@ -1538,6 +1629,10 @@ void import_cancel(Fixture& f,bool common) {
 void durable_admission(std::string_view name,const char* root,std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec,runtime::Executor<q4::ExecutionTypes>& executor) {
     constexpr unsigned jobs = runtime::kDurableMaxPoints;
+    if (name == "resident_pause_before_permission" || name == "untagged_resident_replay") {
+        resident_pause_before_permission(name == "resident_pause_before_permission", root, model, spec, executor);
+        return;
+    }
     if (name == "terminal_scan_beyond_capacity") {
         admission_history(root, model, spec, executor, jobs+1, Alternative::Unnamed, 0, Progress::None);
         return;

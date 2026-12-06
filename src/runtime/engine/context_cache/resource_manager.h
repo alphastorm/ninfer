@@ -465,6 +465,7 @@ public:
                         {.source            = Source{.checkpoint = handle},
                          .owner             = owner.token,
                          .takeover_eligible = take,
+                         .take_over         = take,
                          .resume_owner      = own_resume,
                          .session_hint      = owner.session && owner.session == advice.session_key,
                          .publication_order = owner.publication_order,
@@ -489,6 +490,7 @@ public:
                 result.push_back({.source            = Source{.checkpoint = handle},
                                   .owner             = *own_resume,
                                   .takeover_eligible = true,
+                                  .take_over         = true,
                                   .resume_owner      = own_resume,
                                   .publication_order = find_owner(*own_resume)->publication_order,
                                   .ordinal           = *own_resume});
@@ -669,7 +671,9 @@ private:
         if (owner && !owner->visible(base.context_cache())) return {};
         if (const auto* shared = find_shared(choice.shared_entry);
             shared && shared->scope != base.context_cache().shared_reuse_scope) return {};
-        take_over = choice.takeover_eligible && owner &&
+        // A live choice can lose rights, never reacquire them on retry. Only
+        // the counterfactual quote starts from the unmasked request eligibility.
+        take_over = (settlement ? choice.takeover_eligible : choice.take_over) && owner &&
                     (!owner->gate || (settlement && settlement->clears(*owner))) &&
                     owner->publication_order == choice.publication_order &&
                     (!owner->active || choice.resume_owner == choice.owner);
@@ -702,12 +706,13 @@ private:
             std::erase_if(carried, [&](auto point) { return !contains(waiting->held, point); });
         }
         const auto private_owner = choice.resume_owner.value_or(take_over ? choice.owner : 0);
-        private_snapshot = resume && selected && resume->snapshot_handle() == selected;
-        const bool consume = selected && (private_snapshot || consumable(*selected, private_owner,
-                                                                         request, revocation, settlement));
+        const bool own_snapshot = resume && selected && resume->snapshot_handle() == selected;
+        const bool consume = selected && (own_snapshot || consumable(*selected, private_owner,
+                                                                     request, revocation, settlement));
         auto inspected     = session.inspect_source(base, selected, consume, carried, retired,
                                                     choice.source.placement, resume);
         if (!inspected) return {};
+        private_snapshot = own_snapshot;
         inspected->take_private =
             std::all_of(inspected->private_points.begin(), inspected->private_points.end(),
                         [&](auto point) { return consumable(point, private_owner, request, {}, settlement); });
@@ -1725,6 +1730,8 @@ public:
         std::function<bool()> try_revocation;
     };
 
+    bool named_binding_source(std::span<const Handle> excluded) const { return touches_named(excluded); }
+
     [[nodiscard]] ReclaimProgress reclaim(Session& session, const ContextAssessment& assessment,
                                           std::span<const Handle> excluded, ReclaimCursor& cursor,
                                           std::uint32_t active_lanes = 1,
@@ -1737,7 +1744,7 @@ public:
         if (current.waiting()) return ReclaimProgress::Deferred;
         // The selected checkpoint is excluded from victim selection. Clearing its
         // name can still change the demand itself (a Fork can become a Move).
-        const bool named_source = replan.assess && touches_named(excluded);
+        const bool named_source = replan.assess && named_binding_source(excluded);
         if (current.impossible() && !named_source) return ReclaimProgress::Blocked;
         prune(session);
         std::vector<Handle> allowed, all_host_allowed;
@@ -1804,7 +1811,7 @@ public:
         const auto authorize = [&](std::span<const Handle> handles) {
             auto permission = permit(handles, remember_denials);
             permission_pending = permission.access == CheckpointAccess::Pending;
-            if (!permission.denied.empty()) {
+            if (replan.assess && !permission.denied.empty()) {
                 if (remember_denials && denials == &local_denials)
                     denials = &denied_scans_[cursor.rights.request];
                 // Use the live catalog's verifier identity, including any native
@@ -2302,7 +2309,10 @@ public:
                 settling = actual.settling_named;
                 protected_named = actual.protected_named;
                 if (!progress) break;
-                if (replan.assess && (permission_pending || *progress == ReclaimProgress::Protected)) {
+                // A resident has a paused-snapshot / preemption fallback in the
+                // Engine. Don't park it on a second victim before it gets there.
+                if (!replan.assess) return *progress;
+                if (permission_pending || *progress == ReclaimProgress::Protected) {
                     if (!excluded.empty() && !waiting_.empty() && replan.try_revocation && replan.try_revocation())
                         return ReclaimProgress::Transferring;
                     if (permission_pending) {
