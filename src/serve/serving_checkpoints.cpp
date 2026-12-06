@@ -77,8 +77,7 @@ std::unique_ptr<ResponsePublication> ServingCheckpoints::publication(bool store,
     return std::make_unique<ResponsePublication>(responses_, *service_, std::move(abandon), *session, tag);
 }
 
-std::shared_ptr<SessionCheckpointService> GenerationService::build_checkpoint_service(
-    OpenAIResponsesStore& responses, const std::string& model, const std::string& instance) {
+CheckpointIdentity GenerationService::checkpoint_identity(const std::string& model) const {
     auto& engine = *engine_;
     if (!std::ranges::any_of(engine.description().context_pools, [](const auto& pool) {
         return pool.domain == ContextMemoryDomain::Host && pool.rank == 0 && pool.capacity_bytes > 0;
@@ -94,13 +93,19 @@ std::shared_ptr<SessionCheckpointService> GenerationService::build_checkpoint_se
     fp.native_layout = Access::checkpoint_layout(engine);
     fp.engine = Access::engine_identity(engine);
     fp.deployment.profile = options_.deployment_profile;
+    return CheckpointIdentity(std::move(fp));
+}
+
+std::shared_ptr<SessionCheckpointService> GenerationService::build_checkpoint_service(
+    OpenAIResponsesStore& responses, const std::string& model, const std::string& instance) {
+    auto& engine = *engine_;
     SessionCheckpointStore store({.root = options_.checkpoint_directory, .quota_bytes = options_.checkpoint_quota,
         .short_session_tokens = options_.checkpoint_min_tokens,
         .limits = {.staging_bytes = options_.checkpoint_staging_capacity,
                    .write_buffer_bytes = options_.checkpoint_write_buffer_capacity},
         .max_response_records = options_.response_store_max_records,
         .origin_key = derive_checkpoint_origin_key(options_.api_key),
-        .require_origin_auth = options_.checkpoint_require_origin_auth}, CheckpointIdentity(std::move(fp)));
+        .require_origin_auth = options_.checkpoint_require_origin_auth}, checkpoint_identity(model));
     SessionCheckpointBindings bindings;
     bindings.session_epoch = [&engine](auto s) { return Access::session_epoch(engine, s); };
     bindings.export_session = [&engine](auto s, auto t, auto& w, const auto& l, auto i) {

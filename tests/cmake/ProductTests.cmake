@@ -94,6 +94,27 @@ ninfer_add_test(ninfer_tool_streaming_test
 
 include("${CMAKE_CURRENT_LIST_DIR}/DurableCheckpointTests.cmake")
 
+# Real Qwen4 tokenizer, template, frontend identity, registry and serving attach
+# projection without loading a GPU model or linking device operators.
+set(identity_sources models/registry.cpp models/common/frontend/chat_template.cpp
+  models/common/frontend/resources.cpp models/common/frontend/digest.cpp models/common/frontend/media_cache.cpp
+  models/common/frontend/output_resources.cpp models/common/frontend/output_session.cpp
+  models/common/qwen/frontend/frontend.cpp models/common/qwen/frontend/output.cpp
+  models/common/qwen/frontend/prompt_layout.cpp
+  models/common/qwen/frontend/resources.cpp models/common/qwen/frontend/chat_template.cpp
+  models/common/qwen/frontend/tool_contract.cpp serve/serving_checkpoints.cpp serve/generation_service.cpp
+  serve/client_identity.cpp)
+list(TRANSFORM identity_sources PREPEND "${PROJECT_SOURCE_DIR}/src/")
+ninfer_add_test(ninfer_checkpoint_attach_identity_test BOUNDED_HOST NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_checkpoint_attach_identity.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/../models/common/qwen/test_qwen4_frontend.cpp" ${identity_sources}
+  LIBRARIES ninfer_checkpoint_store ninfer_durable_test_responses ninfer_product_config
+            ninfer_runtime_support ninfer_jinja ninfer_grammar ninfer_media_decode ninfer_artifact ninfer::httplib)
+target_compile_options(ninfer_checkpoint_attach_identity_test PRIVATE -ffunction-sections -fdata-sections)
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/../test_checkpoint_attach_identity.cpp"
+  PROPERTIES COMPILE_OPTIONS "-fno-access-control")
+target_link_options(ninfer_checkpoint_attach_identity_test PRIVATE "LINKER:--gc-sections")
+
 # Use the real HTTP, Responses and durable-store adapters without pulling GPU
 # operators into the host lane. Discard unrelated HTTP/Engine entry points.
 set(checkpoint_http_sources serving_checkpoints.cpp http_server.cpp client_identity.cpp

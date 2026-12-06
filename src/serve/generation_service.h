@@ -23,6 +23,7 @@
 
 namespace ninfer::serve {
 
+class CheckpointIdentity;
 struct RequestLifetime;
 struct RequestCapacity;
 
@@ -150,6 +151,7 @@ public:
     }
 
 private:
+    CheckpointIdentity checkpoint_identity(const std::string& model) const;
     std::shared_ptr<SessionCheckpointService> build_checkpoint_service(OpenAIResponsesStore&,
         const std::string& model, const std::string& instance);
     [[nodiscard]] std::function<bool()>

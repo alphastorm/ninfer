@@ -22,6 +22,27 @@ inline std::span<const std::byte> bytes(std::string_view value) {
     return std::as_bytes(std::span(value));
 }
 
+inline rt::DurableNativeLayout native_layout() {
+    rt::DurableNativeLayout result{.continuation_codec = "qwen4-checkpoint-set/1", .state_bytes = 16, .state_alignment = 2,
+        .state_fields = {{.role = "sample_hidden", .dtype = "bf16", .shape = {8, 1, 1, 1},
+                          .layers = 1, .offset = 0, .layer_stride = 16, .bytes = 16, .alignment = 2}},
+        .pools = {{.pool_id = 0, .name = "main", .storage_type = "bf16", .layers = 1,
+            .tokens_per_page = 64, .kv_heads = 1, .head_dim = 2,
+            .page_bytes = 512, .host_serialization_stride = 512, .alignment = 2,
+            .planes = {{.role = "key", .dtype = "bf16", .leading_extent = 2, .head_extent = 1, .tokens_per_row = 1,
+                        .offset = 0, .row_stride = 4, .head_stride = 256, .alignment = 2},
+                       {.role = "value", .dtype = "bf16", .leading_extent = 2, .head_extent = 1, .tokens_per_row = 1,
+                        .offset = 256, .row_stride = 4, .head_stride = 256, .alignment = 2}}}}};
+    const auto layout = Json(result);
+    auto native = layout.at("pools").front();
+    native.erase("layout_sha256");
+    result.pools.front().layout_sha256 = sv::checkpoint_sha256(bytes(native.dump()));
+    const Json state{{"state_bytes", layout.at("state_bytes")}, {"state_alignment", layout.at("state_alignment")},
+                     {"state_fields", layout.at("state_fields")}, {"draft_ring", layout.at("draft_ring")}};
+    result.state_layout_sha256 = sv::checkpoint_sha256(bytes(state.dump()));
+    return result;
+}
+
 inline sv::CheckpointIdentity identity(std::string linear_dtype = "bf16") {
     rt::RuntimeFingerprintV2 v;
     v.build = {std::string(40, 'a'), std::string(40, 'b'), false, "rtx5090", "Release",
@@ -34,23 +55,7 @@ inline sv::CheckpointIdentity identity(std::string linear_dtype = "bf16") {
         .prefill_chunk = 256, .speculative_backend = "none", .length_policy = "adaptive",
         .proposal_head = "full"};
     v.deployment.profile = "fixture";
-    v.native_layout = {.continuation_codec = "qwen4-checkpoint-set/1", .state_bytes = 16, .state_alignment = 2,
-        .state_fields = {{.role = "sample_hidden", .dtype = "bf16", .shape = {8, 1, 1, 1},
-                          .layers = 1, .offset = 0, .layer_stride = 16, .bytes = 16, .alignment = 2}},
-        .pools = {{.pool_id = 0, .name = "main", .storage_type = "bf16", .layers = 1,
-            .tokens_per_page = 64, .kv_heads = 1, .head_dim = 2,
-            .page_bytes = 512, .host_serialization_stride = 512, .alignment = 2,
-            .planes = {{.role = "key", .dtype = "bf16", .leading_extent = 2, .head_extent = 1, .tokens_per_row = 1,
-                        .offset = 0, .row_stride = 4, .head_stride = 256, .alignment = 2},
-                       {.role = "value", .dtype = "bf16", .leading_extent = 2, .head_extent = 1, .tokens_per_row = 1,
-                        .offset = 256, .row_stride = 4, .head_stride = 256, .alignment = 2}}}}};
-    const auto layout = Json(v.native_layout);
-    auto native = layout.at("pools").front();
-    native.erase("layout_sha256");
-    v.native_layout.pools.front().layout_sha256 = sv::checkpoint_sha256(bytes(native.dump()));
-    const Json state{{"state_bytes", layout.at("state_bytes")}, {"state_alignment", layout.at("state_alignment")},
-                     {"state_fields", layout.at("state_fields")}, {"draft_ring", layout.at("draft_ring")}};
-    v.native_layout.state_layout_sha256 = sv::checkpoint_sha256(bytes(state.dump()));
+    v.native_layout = native_layout();
     return sv::CheckpointIdentity(std::move(v));
 }
 
