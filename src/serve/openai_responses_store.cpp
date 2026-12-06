@@ -111,7 +111,7 @@ std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::get_for_sessio
     return found->second.response;
 }
 
-void OpenAIResponsesStore::put(StoredOpenAIResponse response, const std::function<void()>& before_insert) {
+void OpenAIResponsesStore::put(StoredOpenAIResponse response, const GuardInsert& guard_insert) {
     if (response.id.empty() || response.session_key.empty() ||
         response.session_key.size() > kMaximumContextCacheSessionKeyBytes ||
         !response.response.is_object()) {
@@ -129,9 +129,11 @@ void OpenAIResponsesStore::put(StoredOpenAIResponse response, const std::functio
     if (records_.contains(owned->id)) {
         throw std::logic_error("duplicate response id in response store");
     }
-    if (before_insert) before_insert();
-    insert_locked(owned, envelope_bytes);
-    changed_locked(*owned);
+    {
+        auto guard = guard_insert ? guard_insert() : std::unique_lock<std::mutex>{};
+        insert_locked(owned, envelope_bytes);
+        changed_locked(*owned);
+    }
     while (records_.size() > max_records_ || current_bytes_ > max_bytes_) {
         // The new entry fits alone and is at the front.
         erase_locked(lru_.back(), true);

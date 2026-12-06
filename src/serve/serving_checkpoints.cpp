@@ -52,7 +52,14 @@ void ResponsePublication::put(StoredOpenAIResponse response, std::uint32_t front
                               const std::function<void()>& check_connection) {
     if (!order_) throw std::runtime_error("stored response has no Engine publication order");
     response.publication_order = order_;
-    store_.put(std::move(response), check_connection);
+    if (check_connection) {
+        store_.put(std::move(response), [&] {
+            check_connection();
+            auto guard = service_.guard_response_insert();
+            if (!guard) throw ClientDisconnected();
+            return guard;
+        });
+    } else store_.put(std::move(response));
     service_.response_stored(session_, tag_, frontier);
     store_.end_publication(session_, tag_);
     pending_ = false;

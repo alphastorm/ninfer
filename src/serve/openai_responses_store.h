@@ -58,7 +58,8 @@ public:
     // another request evicts or deletes their public store entry.
     std::shared_ptr<const StoredOpenAIResponse>
     get_for_session(const std::string& id, const std::optional<std::string>& session);
-    void put(StoredOpenAIResponse response, const std::function<void()>& before_insert = {});
+    using GuardInsert = std::function<std::unique_lock<std::mutex>()>;
+    void put(StoredOpenAIResponse response, const GuardInsert& guard_insert = {});
     bool erase_for_session(const std::string& id, const std::optional<std::string>& session);
 
     // Installed before HTTP admission. Progress notifications run outside the

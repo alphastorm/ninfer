@@ -481,7 +481,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 std::optional<OpenAIResponsesStreamFinish> finished;
                 const bool durable = bool(stream->prepared.publication);
                 const auto check_connection = [&] {
-                    if (service_->checkpoints()->stopping() || transport.disconnected()) throw ClientDisconnected();
+                    if (transport.disconnected()) throw ClientDisconnected();
                 };
                 std::string terminal;
                 try {
@@ -489,6 +489,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     if (durable) {
                         transport.write(finished->events_before_terminal);
                         terminal = stream->encoder->terminal_candidate(finished->response);
+                        if (service_->checkpoints()->stopping()) throw ClientDisconnected();
                         check_connection();
                     }
                 } catch (const ClientDisconnected&) {
