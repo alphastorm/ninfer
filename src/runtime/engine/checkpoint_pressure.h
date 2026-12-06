@@ -268,6 +268,20 @@ public:
                     cv_.notify_one(); // drop this unspendable pin off-worker
                 } else if (exhausted) {
                     result.unavailable = {job.names[victim]};
+                    // Only an unspent waiter can use the guard retry. Detach
+                    // spent waiters now so later withdrawal of the last
+                    // unspent one also returns the observed pin to the verifier.
+                    std::erase_if(job.waiters, [&](const Demand& d) {
+                        const auto prior = spent_for(d, job.names);
+                        if (prior == spent_.end()) return false;
+                        prior->unavailable = result.unavailable;
+                        return true;
+                    });
+                    if (job.waiters.empty()) {
+                        retire_locked(std::move(*it));
+                        jobs_.erase(it);
+                        cv_.notify_one();
+                    }
                 } else {
                     job.guard_retry = epoch;
                     job.state = State::Queued;

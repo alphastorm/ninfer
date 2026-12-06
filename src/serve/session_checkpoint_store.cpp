@@ -943,7 +943,8 @@ public:
         return out;
     }
 
-    bool cleanup(const Candidate& candidate, std::uint64_t& removed, bool& withdrew_current) {
+    bool cleanup(const Candidate& candidate, std::uint64_t& removed, bool& withdrew_current,
+                 std::optional<std::uint64_t>& failed_marker) {
         try {
             if (candidate.kind == Kind::Tombstone)
                 return tombstones.remove_tree(candidate.name, &removed);
@@ -972,22 +973,28 @@ public:
             ++revision;
             generations.sync();
             tombstones.sync();
-            // The tombstone name now carries the scratch provenance.
-            if (scratch && generation_name(candidate.name))
-                (void)session.remove_tree(".current-" + candidate.name, &removed);
+            // The synced tombstone carries scratch provenance independently of
+            // the marker. Its disposal need not wait for the marker's unlink.
+            if (scratch && generation_name(candidate.name)) {
+                try { (void)session.remove_tree(".current-" + candidate.name, &removed); }
+                catch (...) { failed_marker = removed; } // no current was withdrawn for scratch
+            }
             return tombstones.remove_tree(tomb_name, &removed);
         } catch (...) { return false; }
     }
 
-    bool reclaim(const Candidate& candidate, std::uint64_t& balance, StorageMutation& mutation, bool collecting) {
+    bool reclaim(const Candidate& candidate, std::uint64_t& balance, StorageMutation& mutation, bool collecting,
+                 std::uint64_t* unconfirmed = nullptr) {
         std::uint64_t removed = 0;
-        const bool complete = cleanup(candidate, removed, mutation.withdrew_current);
+        std::optional<std::uint64_t> failed_marker;
+        const bool complete = cleanup(candidate, removed, mutation.withdrew_current, failed_marker);
         // Debit even a partial unlink, never a rename or an estimated footprint.
         balance -= removed;
         const bool scratch = candidate.kind == Kind::Staging || candidate.kind == Kind::TemporaryPointer ||
                              (candidate.kind == Kind::Tombstone && candidate.name.starts_with(".staging-"));
         add_bytes(scratch && !collecting ? mutation.recycled : mutation.reclaimed, removed);
-        return complete;
+        if (unconfirmed) *unconfirmed += complete ? failed_marker.value_or(0) : removed;
+        return complete && !failed_marker;
     }
 
     bool make_space(const std::string& saving, std::uint64_t incoming, std::uint64_t superseded,
@@ -997,11 +1004,7 @@ public:
         std::uint64_t unconfirmed = 0;
         for (const auto& candidate : scan.candidates) {
             if (candidate.kind >= Kind::ShortCurrent) break; // no authority withdrawn before ack
-            const auto before = scan.bytes;
-            if (!reclaim(candidate, scan.bytes, mutation, false)) {
-                healthy = false;
-                unconfirmed += before - scan.bytes;
-            }
+            if (!reclaim(candidate, scan.bytes, mutation, false, &unconfirmed)) healthy = false;
         }
         // Partial unlinks move the physical balance and can wake a retry; a
         // losing cleanup cannot establish a durable fit for this publication.
