@@ -46,12 +46,12 @@ bool AutomaticCheckpointQueue::Entry::rearm_if_signalled(
     return false;
 }
 
-bool AutomaticCheckpointQueue::Entry::retry_at_limit(CheckpointSaveProgress now, FinalRetry why) noexcept {
+bool AutomaticCheckpointQueue::Entry::retry_at_limit(CheckpointSaveProgress now) noexcept {
     if (!advanced(progress, observed, now)) return false;
     // Try the signalled opportunity without resetting the budget. If progress
     // keeps overtaking failed saves, protect the victim instead of spinning or losing it.
-    phase = final_retry == FinalRetry::Unused ? Phase::Ready : Phase::Settled;
-    final_retry = why;
+    phase = final_retry_used ? Phase::Settled : Phase::Ready;
+    final_retry_used = true;
     return true;
 }
 
@@ -59,7 +59,9 @@ bool AutomaticCheckpointQueue::make_room() {
     constexpr std::size_t limit = 64;
     if (entries_.size() < limit) return true;
     for (auto at = entries_.begin(); at != entries_.end(); ++at) {
-        if (at->second.phase == Phase::Settled || at->second.phase == Phase::Exhausted) {
+        // A receipt is still a spent loss budget even after its disk proof disappears.
+        if (!at->second.receipt_emitted &&
+            (at->second.phase == Phase::Settled || at->second.phase == Phase::Exhausted)) {
             entries_.erase(at);
             return true;
         }
@@ -73,8 +75,12 @@ void AutomaticCheckpointQueue::completed_turn(std::string_view session, std::str
         std::lock_guard lock(signal_.mutex);
         if (stopping_) return;
         const auto old = entries_.find(session);
+        if (old != entries_.end() && old->second.receipt_emitted && old->second.tag == tag) return;
         if (!worthwhile && (old == entries_.end() || old->second.phase == Phase::Settled ||
-                                                     old->second.phase == Phase::Exhausted)) return;
+                                                     old->second.phase == Phase::Exhausted)) {
+            if (old != entries_.end() && old->second.receipt_emitted) entries_.erase(old);
+            return;
+        }
         if (old == entries_.end() && !make_room()) return;
         Entry entry{.tag = std::string(tag), .revision = next_revision_++};
         if (old == entries_.end()) entries_.emplace(session, std::move(entry));
@@ -125,6 +131,15 @@ void AutomaticCheckpointQueue::save_before_eviction(
                 entry.window_from = now;
             if (entry.phase == Phase::Deferred || entry.phase == Phase::RecordLoss)
                 signal_.changed.notify_all();
+            continue;
+        }
+        // A pressure consultation is not a new completed turn. A stale plan
+        // must not displace another tag's receipt.
+        if (at != entries_.end() && at->second.receipt_emitted) {
+            if (!stopping_) {
+                victim.outcome = Outcome::Settled;
+                victim.reason = Reason::TagMismatch;
+            }
             continue;
         }
         // An untagged initial save cannot be claimed by a particular Engine victim.
@@ -231,11 +246,14 @@ void AutomaticCheckpointQueue::run() {
         const auto revision = selected->second.revision;
         if (selected->second.phase == Phase::RecordLoss) {
             auto& entry = selected->second;
-            if (entry.retry_at_limit(progress, FinalRetry::Signalled)) {
+            if (entry.retry_at_limit(progress)) {
                 if (entry.phase == Phase::Ready) continue;
-            } else if (entry.final_retry == FinalRetry::ReceiptWithdrawn) {
-                entry.phase = Phase::Settled; // the earlier receipt is stale, not a second loss grant
+            } else if (entry.receipt_emitted) {
+                entry.phase = Phase::Settled;
             } else {
+                // Charge the turn before calling out: publication can supersede
+                // this attempt while the callback is running, but cannot refund it.
+                entry.receipt_emitted = true;
                 const PressureAbandonment receipt{entry.reason, entry.loss_limit, entry.attempts,
                     static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                         now - entry.pressed_at).count()), ++abandoned_total_};
@@ -245,7 +263,7 @@ void AutomaticCheckpointQueue::run() {
                 const auto live = entries_.find(key);
                 if (stopping_ || live == entries_.end() || live->second.revision != revision) continue;
                 auto& current = live->second;
-                if (current.retry_at_limit(progress_(), FinalRetry::ReceiptWithdrawn)) {
+                if (current.retry_at_limit(progress_())) {
                     if (current.phase == Phase::Ready) continue;
                 } else {
                     current.abandoned = true;

@@ -350,6 +350,33 @@ void recovery_at_loss_boundary() {
           "progress throughout exhaustion did not terminate with the native endpoint protected");
 }
 
+void receipt_belongs_to_turn() {
+    Scenario s([](auto key, unsigned) {
+        return key == "owner" ? AutomaticCheckpointResult{"", Reason::IoUnavailable}
+                              : AutomaticCheckpointResult{"", Reason::TransactionBusy, true};
+    });
+    (void)s.ask("owner");
+    s.fence();
+    s.await_wakes(1); // the fence has settled, so the slot can be pruned below
+    s.advance(kPressureRetryWindow.count());
+    (void)s.abandonment();
+    s.await_wakes(2); // receipted settlement
+    s.queue.published("owner", "tag");
+    s.queue.completed_turn("owner", "tag", true); // duplicate notification, not a new turn
+    check(s.ask("owner").outcome == Outcome::Settled && s.ask("owner").reason == Reason::None &&
+          s.ask("owner", "stale-plan").reason == Reason::TagMismatch, "a consultation replaced a receipted turn");
+    for (unsigned i = 0; i < 63; ++i)
+        check(s.ask(std::to_string(i)).outcome == Outcome::Pending, "could not fill queue beside receipt");
+    check(s.ask("overflow").reason == Reason::Capacity, "pruned a turn that already spent its loss receipt");
+    const auto wakes = s.wakes();
+    s.queue.invalidate_saved("owner", "tag");
+    s.await_wakes(wakes + 1);
+    check(s.ask("owner").outcome == Outcome::Settled && s.ask("owner").reason == Reason::IoUnavailable &&
+          s.receipts() == 1, "lost the spent receipt at the table bound");
+    s.queue.completed_turn("owner", "next", false);
+    check(s.ask("overflow").outcome == Outcome::Pending, "fresh response did not retire the old turn's receipt");
+}
+
 void untagged_save_wakes_claimant() {
     std::binary_semaphore held{0}, resume{0};
     Scenario scenario([&](auto, unsigned) {
@@ -374,6 +401,7 @@ void untagged_save_wakes_claimant() {
 int main() {
     return run([] {
         retry_sources(); bounded_pressure(); promoted_busy_saves_retry_under_pressure();
-        window_and_full_table(); stop_during_loss_receipt(); recovery_at_loss_boundary(); untagged_save_wakes_claimant();
+        window_and_full_table(); stop_during_loss_receipt(); recovery_at_loss_boundary(); receipt_belongs_to_turn();
+        untagged_save_wakes_claimant();
     });
 }
