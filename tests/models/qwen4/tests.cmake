@@ -74,7 +74,8 @@ target_link_libraries(ninfer_qwen4_packed_prefill_test PRIVATE ninfer_checkpoint
 target_sources(ninfer_qwen4_packed_prefill_test PRIVATE
   "${PROJECT_SOURCE_DIR}/src/runtime/platform/linux/io_uring_checkpoint_backend.cpp")
 target_compile_definitions(ninfer_qwen4_packed_prefill_test PRIVATE NINFER_IO_URING_TESTING=1)
-target_link_options(ninfer_qwen4_packed_prefill_test PRIVATE "LINKER:--wrap=write,--wrap=close,--wrap=fsync,--wrap=renameat")
+target_compile_definitions(ninfer_qwen4_packed_prefill_test PRIVATE NINFER_TEST_WRAP_OPENAT=1)
+target_link_options(ninfer_qwen4_packed_prefill_test PRIVATE "LINKER:--wrap=write,--wrap=close,--wrap=fsync,--wrap=renameat,--wrap=openat,--wrap=renameat2")
 if(NINFER_ENABLE_DISTRIBUTED)
   target_compile_definitions(ninfer_qwen4_packed_prefill_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
   target_link_libraries(ninfer_qwen4_packed_prefill_test PRIVATE ninfer_model_execution ninfer_sha256 ninfer::json)
@@ -107,7 +108,7 @@ foreach(case IN ITEMS shared_tail_permit export_compaction import_compaction imp
                       admission_wake_geometries resident_pause_before_permission untagged_resident_replay unused_grant service_handoff
                       service_slot_reopens service_status_reopens service_invalidated_full service_restore_reopens
                       service_explicit_settles service_mixed_pending service_transient_pending service_transient_pending_denial
-                      exhausted_read_settlement)
+                      exhausted_read_settlement exhausted_scan_beyond_capacity service_wrong_tag_pending)
   set(test ninfer_qwen4_durable_${case}_test)
   add_test(NAME ${test} COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
     $<TARGET_FILE:ninfer_qwen4_packed_prefill_test> ${case})

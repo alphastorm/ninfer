@@ -1510,6 +1510,69 @@ void orphan_retry(bool larger_first, bool pre_pointer = false) {
           "independent orphan collection did not buy exactly one new probe per producer");
 }
 
+// A writer refuses after naming its output, cannot remove it, and its process
+// ends. A reopened catalog must still know that output is scratch.
+void reopened_scratch(bool partial) {
+    Temp temp;
+    const auto options = store_options(temp.path);
+    const auto queue = std::make_shared<FileReadQueue>();
+    hook.store(+[](Fault op, std::string_view path) {
+        static thread_local bool named, cleanup;
+        if (op == Fault::StageNamed) named = true;
+        if (op == Fault::Sync && path.ends_with("/generations") && std::exchange(named, false)) {
+            cleanup = true;
+            return EIO;
+        }
+        return op == Fault::OpenDirectory && path.ends_with("/generations") && std::exchange(cleanup, false) ? EMFILE : 0;
+    });
+    struct Clear { ~Clear() { hook.store(nullptr); } } clear;
+    {
+        sv::SessionCheckpointStore store(options, identity(), queue);
+        check(save(store, snapshot()).reason == Reason::IoUnavailable, "writer failed to leave scratch");
+    }
+    const auto orphan = std::filesystem::directory_iterator(generations(temp.path))->path();
+    // The state a kill leaves after private cleanup unlinked the manifest first.
+    if (partial) check(std::filesystem::remove(orphan / "manifest.json"), "missing private cleanup target");
+    sv::SessionCheckpointStore reopened(options, identity(), queue);
+    const auto before = reopened.terminal().storage();
+    if (partial) {
+        reopened.collect_garbage();
+        check(!std::filesystem::exists(orphan) && reopened.terminal().storage() == before + 1,
+              "partial orphan stayed counted but unreclaimable after restart");
+    } else {
+        // A smaller producer also refuses after naming, and recycles the orphan.
+        check(save(reopened, snapshot(foreign), "tiny").reason == Reason::IoUnavailable &&
+              !std::filesystem::exists(orphan) && reopened.terminal().storage() == before,
+              "a producer credited final-named scratch as old bytes after restart");
+    }
+}
+
+// The live turn has a newer tag, not yet saved. Fail payload descriptors only
+// after the older generation's manifest can be authenticated.
+void exact_tag_descriptor() {
+    Temp temp;
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    auto older = snapshot(session, "resp-old");
+    older.records.back().publication_order = 2;
+    older.records.insert(older.records.begin(), record(session, "resp-first"));
+    const auto saved = save(store, older);
+    check(saved.committed(), "missing older authenticated current");
+    static std::string generation;
+    generation = "/" + saved.generation;
+    hook.store(+[](Fault op, std::string_view parent) {
+        return op == Fault::OpenDirectory && parent.ends_with(generation) ? EMFILE : 0;
+    });
+    struct Clear { ~Clear() { hook.store(nullptr); } } clear;
+    check(store.load(session, "resp-first").state == sv::SessionCheckpointLoadState::Unavailable,
+          "descriptor fault did not reach the payload reads");
+    const auto lookup = store.pin_recoverable(session, "resp-new");
+    check(lookup.status == rt::ProofStatus::Rejected && !lookup.proof,
+          "payload EMFILE turned an authenticated wrong tag into a transient proof");
+    hook.store(nullptr);
+    check(store.load(session, "resp-first").state == sv::SessionCheckpointLoadState::Available,
+          "restore lost its historical required response");
+}
+
 void orphan_with_independent_gc() {
     Temp temp;
     sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
@@ -2502,6 +2565,9 @@ int main(int argc, char** argv) {
                     for (bool first : {false, true}) descriptor_pressure(attest, true, first);
             }
             else if (name == "pre_pointer_scratch") orphan_retry(false, true);
+            else if (name == "reopened_scratch") reopened_scratch(false);
+            else if (name == "reopened_partial_scratch") reopened_scratch(true);
+            else if (name == "exact_tag_descriptor") exact_tag_descriptor();
             else if (name == "explicit_coverage") explicit_save_supersedes_pressure_refusal();
             else if (name == "explicit_handoff") explicit_handoff(false);
             else if (name == "full_pin_blocked") full_pin_blocked_table();

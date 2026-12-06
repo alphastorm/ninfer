@@ -1031,7 +1031,7 @@ void admission_history(const char* root, std::shared_ptr<const q4::ModelDefiniti
     }), "could not inspect published binding");
 }
 
-enum class ServiceEdge { Slot, Status, InvalidateFull, RefusedRestore, Explicit, MixedPending, TransientPending, MixedDenial };
+enum class ServiceEdge { Slot, Status, InvalidateFull, RefusedRestore, Explicit, MixedPending, TransientPending, MixedDenial, WrongTag };
 
 // Capture real native bytes before the Engine worker owns the fixture. The disk
 // writer, producer table, proof reader, and live placement still run in the test.
@@ -1056,13 +1056,89 @@ struct AdmissionExport {
     }
 };
 
+void exhausted_scan(const char* root, std::shared_ptr<const q4::ModelDefinition> model,
+                    const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
+    using namespace std::chrono_literals;
+    using Access = runtime::AdmissionTestAccess;
+    constexpr unsigned owners = runtime::kDurableMaxPoints + 1;
+    Fixture f(root, model, spec, executor, owners, 0, false, (owners + (owners + 3) / 4) * page_bytes);
+    disk::SaturatedReads readers(f.root / "queue");
+    struct Oracle final : ReclaimableSessionOracle {
+        sv::SessionCheckpointStore store;
+        explicit Oracle(sv::SessionCheckpointStore store) : store(std::move(store)) {}
+        ProofLookup pin_recoverable(std::string_view key, std::string_view tag) const noexcept override {
+            return store.pin_recoverable(key, tag);
+        }
+    };
+    auto identity = disk::identity().runtime();
+    identity.native_layout = *f.options.checkpoint_layout;
+    auto oracle = std::make_shared<Oracle>(sv::SessionCheckpointStore(disk::store_options(f.root / "store"),
+        sv::CheckpointIdentity(std::move(identity)), readers.queue));
+    std::counting_semaphore<> verdict{0};
+    std::atomic<unsigned> reads{0};
+    AdmissionInstance instance{{model->resources().text.tokenizer}, &executor, &f.s};
+    EngineOptions options;
+    options.max_context = spec.shape.max_context;
+    options.max_concurrency = spec.shape.max_concurrency;
+    options.context_cache.enabled = true;
+    runtime::EngineCore<AdmissionInstance> core(instance, options, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
+    using Core = decltype(core);
+    auto pressure = std::make_unique<runtime::CheckpointPressure>([&](auto& proof, const auto& bound) {
+        ++reads;
+        auto reader = proof.reader();
+        f.s.validate_checkpoint_import(codec::read_index(*reader, bound), *reader, bound);
+        return ProofStatus::Available;
+    }, [&] { core.checkpoint_wake(); verdict.release(); });
+    pressure->oracle(oracle); // no producer for any of the alternatives
+    std::optional<Core::Submission> row;
+    require(core.checkpoint_call(Core::CheckpointCall::Control, [&] {
+        auto& cache = Access::catalog(core);
+        Access::install(core, std::move(pressure));
+        Access::next_request(core);
+        std::vector<q4::CheckpointHandle> points;
+        for (unsigned i = 0; i < owners; ++i) {
+            const auto id = std::to_string(i);
+            const auto key = std::string(64-id.size(), 'a') + id;
+            const auto h = f.seed(40+i);
+            points.push_back(h);
+            publish_endpoint(f, cache, {h}, f.prompt(3,40+i), i+1, std::make_shared<runtime::CheckpointGate>(key), "resp-a", true);
+            const AdmissionExport capture(f, h, f.root / ("export-" + id));
+            require(oracle->store.save(disk::snapshot(key), [&](auto& w) { return capture.deliver(w); },
+                                       disk::publish).committed(), "could not seed exact generation");
+        }
+        auto input = prepared(std::vector<TokenId>(4,143), false);
+        const auto summary = input.summary();
+        runtime::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = 1;
+        request.execution.allow_prefix_reuse = false;
+        request.output.raw = true;
+        row.emplace(core.submit(std::move(input), summary, 0, request, OutputConsumerMode::Aggregate, {}));
+        // Every alternative is independently sufficient and still named. Hold the
+        // reader queue full: no proof, catalog or provider revision moves.
+        readers.fill();
+        const auto revision = f.s.checkpoint_catalog_revision();
+        for (unsigned i = 0; i < 2 * owners; ++i)
+            require(!Access::scan(core) && verdict.try_acquire_for(2s), "missing queue-full verifier completion");
+        cache.waiting_for_checkpoint = false;
+        require(!Access::scan(core) && !cache.waiting_for_checkpoint && reads == 2 * owners &&
+                f.s.checkpoint_catalog_revision() == revision &&
+                std::ranges::all_of(points, [&](auto h) { return f.s.valid_checkpoint(h); }),
+                "exhausted admission restarted a read after verifier eviction");
+    }), "could not drive exhausted admission");
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    try { (void)row->wait(nullptr, CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; })); }
+    catch (const RequestError& error) { if (error.kind() == RequestErrorKind::Overloaded) return; throw; }
+    throw std::runtime_error("unreadable alternatives did not refuse the submission");
+}
+
 void service_admission(ServiceEdge event, const char* root, std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
     using namespace std::chrono_literals;
     using Access = runtime::AdmissionTestAccess;
     using Reason = DurableReason;
     using Publication = sv::CheckpointResponsePublication;
-    const bool three = event == ServiceEdge::MixedDenial;
+    const bool wrong_tag = event == ServiceEdge::WrongTag;
+    const bool three = event == ServiceEdge::MixedDenial || wrong_tag;
     const bool transient = event == ServiceEdge::TransientPending || three;
     const bool recovers = transient && !three;
     const bool pending_peer = event == ServiceEdge::MixedPending || transient;
@@ -1145,11 +1221,17 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
         // In the transient case, unpinning just the unrelated one suffices.
         sv::SessionCheckpointStore sizing(storage, identity, queue);
         require(write_pin_target(sizing), "could not size quota");
+        if (wrong_tag) {
+            const AdmissionExport old(f, *c, f.root / "export-c");
+            require(sizing.save(disk::snapshot(denied_digest, "resp-old"),
+                                [&](auto& w) { return old.deliver(w); }, disk::publish).committed(), "missing older generation");
+        }
         if (transient) require(sizing.save(response_a, [&](auto& w) { return export_a.deliver(w); }, disk::publish).committed(),
                                "could not size quota with the covered peer");
         storage.quota_bytes = ninfer::io::DurableDirectory::open_root(storage.root, false).tree_bytes() + 512;
     }
     sv::SessionCheckpointStore store(storage, identity, queue);
+    const auto old = wrong_tag ? store.load(denied_digest).checkpoint : std::nullopt;
     struct UnpublishedRestore final : sv::CheckpointResponsesRestore {
         runtime::DurableImportResult commit(sv::OpenAIResponseStoreSnapshot, runtime::DurableEngineImport*) override {
             throw std::logic_error("restore of a missing response reached publication");
@@ -1283,6 +1365,16 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
         const auto before_read = reads.load();
         const auto verdict = verdicts.load();
         if (transient) readers->fill();
+        if (wrong_tag) {
+            // The live owner has a newer tag. Fail only the old generation's payload
+            // descriptors, after its manifest can be authenticated.
+            require(old && old->responses.latest_response_id == "resp-old", "lost older tag before consultation");
+            static std::string unrelated;
+            unrelated = "/" + old->generation;
+            disk::hook.store(+[](disk::Fault op, std::string_view parent) {
+                return op == disk::Fault::OpenDirectory && parent.ends_with(unrelated) ? EMFILE : 0;
+            });
+        }
         require(!Access::scan(core), "root fit before a live permission");
         if (explicit_save || recovers) {
             // Fence the single verifier (not the blocked save coordinator) after
@@ -2027,6 +2119,7 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
              std::pair{"service_mixed_pending", ServiceEdge::MixedPending},
              std::pair{"service_transient_pending", ServiceEdge::TransientPending},
              std::pair{"service_transient_pending_denial", ServiceEdge::MixedDenial},
+             std::pair{"service_wrong_tag_pending", ServiceEdge::WrongTag},
              std::pair{"service_status_reopens", ServiceEdge::Status},
              std::pair{"service_invalidated_full", ServiceEdge::InvalidateFull},
              std::pair{"service_restore_reopens", ServiceEdge::RefusedRestore}}) {
@@ -2041,6 +2134,10 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
     }
     if (name == "terminal_scan_beyond_capacity") {
         admission_history(root, model, spec, executor, jobs+1, Alternative::Unnamed, 0, Progress::None);
+        return;
+    }
+    if (name == "exhausted_scan_beyond_capacity") {
+        exhausted_scan(root, model, spec, executor);
         return;
     }
     if (name == "live_revocation_before_pending") {

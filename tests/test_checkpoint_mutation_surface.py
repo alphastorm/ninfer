@@ -83,10 +83,10 @@ for cls, (stem, groups) in surfaces.items():
     if observed != classified:
         sys.exit(f"{cls}: unclassified={observed-classified}, missing={classified-observed}")
 fact_histories = {
-    "Proof": ("confirmation_surface", "descriptor_pressure", "descriptor_mixed"),
+    "Proof": ("confirmation_surface", "descriptor_pressure", "descriptor_mixed", "exact_tag_descriptor"),
     "Answer": ("explicit_handoff",),
     "Slot": ("mixed_pinned_refusal",),
-    "Storage": ("orphan_retry", "pre_pointer_scratch", "partial_unlink"),
+    "Storage": ("orphan_retry", "pre_pointer_scratch", "partial_unlink", "reopened_scratch", "reopened_partial_scratch"),
     "Publication": ("terminal_revision",),
 }
 signal = (root / "src/serve/session_checkpoint_store.h").read_text()

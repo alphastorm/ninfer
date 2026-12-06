@@ -40,7 +40,8 @@ foreach(case IN ITEMS pinned_quota explicit_coverage full_pin_blocked disabled a
                       same_tag_import delivery_recovery http_only_advance terminal_revision
                       capacity_feedback settled_slot slot_revision proof_revision unwitnessed_proof_only
                       gc_refusal invalidate_full restore_confirmation explicit_handoff mixed_pinned_refusal orphan_retry partial_unlink
-                      descriptor_pressure descriptor_mixed pre_pointer_scratch)
+                      descriptor_pressure descriptor_mixed pre_pointer_scratch exact_tag_descriptor
+                      reopened_scratch reopened_partial_scratch)
   set(test ninfer_checkpoint_pressure_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_session_checkpoint_service_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 8)
