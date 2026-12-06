@@ -275,11 +275,11 @@ void DurableDirectory::rename(const std::string& name, const DurableDirectory& d
     if (result != 0) fail("rename durable entry");
 }
 
-bool DurableDirectory::remove_tree(const std::string& name) const {
-    return remove_tree(name, kMaximumTreeDepth);
+bool DurableDirectory::remove_tree(const std::string& name, std::uint64_t* removed_bytes) const {
+    return remove_tree(name, kMaximumTreeDepth, removed_bytes);
 }
 
-bool DurableDirectory::remove_tree(const std::string& name, unsigned remaining_depth) const {
+bool DurableDirectory::remove_tree(const std::string& name, unsigned remaining_depth, std::uint64_t* removed_bytes) const {
     if (remaining_depth == 0) fail("durable removal exceeds depth limit", ELOOP);
     const auto info = entry(name);
     if (!info) return false;
@@ -288,12 +288,14 @@ bool DurableDirectory::remove_tree(const std::string& name, unsigned remaining_d
     if (is_directory) {
         const auto child = directory(name);
         if (!same_file(*info, child.status())) fail("durable removal entry changed", ESTALE);
-        for (const auto& item : child.entries()) (void)child.remove_tree(item, remaining_depth - 1);
+        for (const auto& item : child.entries()) (void)child.remove_tree(item, remaining_depth - 1, removed_bytes);
     }
     const auto current = entry(name);
     if (!current || !same_file(*current, *info)) fail("durable removal name changed", ESTALE);
     if (::unlinkat(file_.fd(), name.c_str(), is_directory ? AT_REMOVEDIR : 0) != 0)
         fail("remove durable entry");
+    if (removed_bytes && S_ISREG(current->st_mode) && current->st_size > 0)
+        add_bytes(*removed_bytes, static_cast<std::uint64_t>(current->st_size));
     sync();
     return true;
 }

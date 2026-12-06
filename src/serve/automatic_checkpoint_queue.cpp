@@ -283,12 +283,18 @@ void AutomaticCheckpointQueue::published(std::string_view session, std::string_v
     auto* old = lookup(session);
     if (!old || old->tag != tag) return;
     auto& entry = *old;
+    const bool pending = entry.phase != Phase::Settled;
     entry.revision = next_revision_++; // an older in-flight refusal cannot undo the publication
     entry.phase = Phase::Settled;
     entry.reason = Reason::None;
     entry.abandoned = false;
     entry.recovery_probe = false;
     park(session);
+    if (pending) {
+        // A verifier may have observed Pending *after* the store's commit wake.
+        lock.unlock();
+        try { notify_engine_(CheckpointQueueWake::ProducerAnswer); } catch (...) {}
+    }
 }
 
 void AutomaticCheckpointQueue::progress_changed() noexcept {

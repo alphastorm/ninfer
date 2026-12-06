@@ -16,6 +16,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -684,7 +685,7 @@ void CheckpointTerminalSignal::publish(Fact fact, std::uint64_t count) noexcept 
         std::lock_guard lock(mutex);
         if (fact == Fact::Storage) ++storage_;
         if (fact == Fact::Publication) ++publication_;
-        revision_.fetch_add(count);
+        if (fact != Fact::Answer) revision_.fetch_add(count);
         wake = listener_;
         if (wake) ++notifying_;
         changed.notify_all();
@@ -718,8 +719,10 @@ public:
         CheckpointTerminalSignal& terminal;
         bool changed = false;
         bool withdrew_current = false;
+        std::uint64_t reclaimed = 0, recycled = 0, retained = 0;
         ~StorageMutation() {
-            if (changed) terminal.publish(Fact::Storage);
+            // Recycled scratch can offset a replacement's footprint, never buy a probe.
+            if (changed || reclaimed > retained - std::min(retained, recycled)) terminal.publish(Fact::Storage);
             else if (withdrew_current) terminal.publish(Fact::Proof);
         }
     };
@@ -747,7 +750,6 @@ public:
         if (!current) {
             session.sync();
             sessions.sync();
-            uncertain_pointers.erase(digest);
             return {};
         }
         auto dir = session.directory("generations").directory(current->name);
@@ -763,14 +765,9 @@ public:
             at = publications.insert_or_assign(key,
                 std::make_shared<Publication>(std::move(*current), directory)).first;
         }
-        const auto uncertain = uncertain_pointers.find(digest);
-        if (uncertain != uncertain_pointers.end()) {
-            if (at->second->current.name == uncertain->second) {
-                // This exact rename previously lacked its directory-sync acknowledgement.
-                ++catalog.proof_changes;
-            }
-            uncertain_pointers.erase(uncertain);
-        }
+        // Only this exact candidate gained proof. Unselected failed publications
+        // retain their scratch provenance until they are reclaimed.
+        if (uncertain_pointers.erase(key)) ++catalog.proof_changes;
         return Selection{at->second, std::move(dir)};
     }
 
@@ -929,44 +926,37 @@ public:
         return out;
     }
 
-    // A recursive unlink (including its final directory sync) can fail after
-    // returning some blocks. On that exceptional path credit only measured loss.
-    static bool reclaim(const DurableDirectory& parent, const std::string& name,
-                        std::uint64_t bytes, StorageMutation& mutation) {
+    bool cleanup(const Candidate& candidate, StorageMutation& mutation, bool collecting = false) {
         try {
-            const bool removed = parent.remove_tree(name);
-            mutation.changed |= removed && bytes != 0;
-            return removed;
-        } catch (...) {
-            const auto entry = parent.entry(name);
-            const auto left = !entry ? 0 : S_ISDIR(entry->st_mode) ? parent.directory(name).tree_bytes() : size_of(*entry);
-            mutation.changed |= left < bytes;
-            throw;
-        }
-    }
-
-    bool cleanup(const Candidate& candidate, StorageMutation& mutation) {
-        try {
-            if (candidate.kind == Kind::Tombstone) return reclaim(tombstones, candidate.name, candidate.bytes, mutation);
+            // An independent collector can release scratch. Producers cannot pay
+            // for each other's attempts by recycling it, even across a partial GC.
+            const auto credit = [&](bool scratch) {
+                return collecting || !scratch ? &mutation.reclaimed : &mutation.recycled;
+            };
+            if (candidate.kind == Kind::Tombstone)
+                return tombstones.remove_tree(candidate.name, credit(candidate.name.starts_with(".staging-")));
             const auto session = sessions.directory(candidate.digest);
-            if (candidate.kind == Kind::TemporaryPointer) return reclaim(session, candidate.name, candidate.bytes, mutation);
+            if (candidate.kind == Kind::TemporaryPointer) return session.remove_tree(candidate.name, credit(true));
             if (pinned(candidate.digest, candidate.name)) return false;
             const auto generations = session.directory("generations");
-            const auto tomb_name = nonce();
             const auto live = confirmed_current(candidate.digest, session);
+            const auto key = pin_key(candidate.digest, candidate.name);
+            const bool scratch = candidate.kind == Kind::Staging || uncertain_pointers.contains(key);
+            const auto tomb_name = scratch ? ".staging-" + nonce() : nonce();
             if (live && live->publication->current.name == candidate.name) {
                 if (candidate.kind < Kind::ShortCurrent ||
                     !remove_current(session, live->publication, {}, tomb_name + "-current")) return false;
                 // It is no longer selected even if the physical unlink fails.
                 mutation.withdrew_current = true;
-                (void)reclaim(tombstones, tomb_name + "-current", size_of(live->publication->current.entry), mutation);
+                (void)tombstones.remove_tree(tomb_name + "-current", &mutation.reclaimed);
             }
             generations.rename(candidate.name, tombstones, tomb_name, false);
-            publications.erase(pin_key(candidate.digest, candidate.name));
+            uncertain_pointers.erase(key);
+            publications.erase(key);
             ++revision;
             generations.sync();
             tombstones.sync();
-            return reclaim(tombstones, tomb_name, candidate.bytes, mutation);
+            return tombstones.remove_tree(tomb_name, credit(scratch));
         } catch (...) { return false; }
     }
 
@@ -1007,7 +997,7 @@ public:
         bool healthy = scan.unavailable == Reason::None;
         for (const auto& candidate : scan.candidates) {
             if (candidate.kind >= Kind::ShortCurrent && (!healthy || scan.bytes <= options.quota_bytes)) break;
-            if (cleanup(candidate, mutation)) scan.bytes -= candidate.bytes;
+            if (cleanup(candidate, mutation, protect.empty())) scan.bytes -= candidate.bytes;
             else healthy = false;
         }
     }
@@ -1018,7 +1008,7 @@ public:
     const std::shared_ptr<runtime::ContinuationCheckpointReadQueue> queue;
     CheckpointTerminalSignal terminal;
     Catalog catalog{terminal};
-    std::map<std::string, std::string> uncertain_pointers;
+    std::set<std::string> uncertain_pointers;
     std::unordered_map<std::string, std::shared_ptr<Publication>> publications;
     std::string writing_digest, writing_name;
     std::uint64_t revision = 0;
@@ -1243,7 +1233,7 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
         }
         // Preallocate success and uncertain-rename bookkeeping before the epoch gate.
         result.generation = name;
-        decltype(store.uncertain_pointers) uncertain{{digest, name}};
+        decltype(store.uncertain_pointers) uncertain{pin_key(digest, name)};
         bool invoked = false, ack = false;
         Reason failure = Reason::None;
         const auto publication = publish(std::move(exported.captured_epoch), [&] {
@@ -1290,7 +1280,10 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
                 ack = true;
             } catch (...) {
                 failure = active_reason();
-                if (pointer_attempted) store.uncertain_pointers.merge(uncertain);
+                if (pointer_attempted) {
+                    store.uncertain_pointers.merge(uncertain);
+                    mutation.retained = incoming;
+                }
                 store.failed_rename(*session, previous, prior, pointer_attempted);
             }
             return ack;

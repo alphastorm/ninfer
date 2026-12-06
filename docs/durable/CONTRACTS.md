@@ -364,7 +364,8 @@ actual progress or 1 s from refusal, not every notification. Engine/admission or
 storage changes can rearm `capacity`; Engine/HTTP publication rearms races/transaction busy,
 successful storage changes rearm `io_unavailable` and cached `quota`. A quota wait behind
 generation pins has no timer or loss budget: retry on an observed pin release or storage
-change. An explicit native save settles the matching tag, still subject to exact proof.
+change. An explicit native save that settles pending work wakes admission after updating
+the matching answer. This wake buys no retry; release still requires exact proof.
 External disk reclamation alone has no notification. A new completed turn resets budget.
 Pressure busy (`transaction_busy` or `capacity` behind a leased image) has no budget/window,
 attempts ≥100 ms apart; still-publishing
@@ -379,7 +380,8 @@ old turn; a same-turn installation change preserves only its receipt charge, nev
 If the table cannot admit a victim, or pressure saves are disabled, there is no pending
 producer: require exact current coverage or protect the victim.
 This includes a cached save whose proof fails verification: reserve its replacement slot
-before returning pending, otherwise protect until the next reusable-slot edge. Stop
+before returning pending, otherwise protect that victim until the next reusable-slot edge.
+Classify it even when another victim in its closure is still pending. Stop
 refuses new producer work (`cancelled`); it does not promise a future retry or permit loss.
 Never synchronously invoke a save on the Engine worker. A completion wakeup cannot count as
 observed progress or arm its own retry.
@@ -392,8 +394,10 @@ eviction and restore). Each such transition advances the revision and wakes admi
 directly, without waiting for a coordinator turn. Reconciliation in any operation, even
 a refused restore or save, counts once per previously uncertain pointer; loss of verified
 proof also changes the revision. Neither is a storage retry credit. Reclaiming pre-existing
-bytes (including partial GC before a refused publication) is storage progress; removing
-the failed attempt's own stage is not. One transaction coalesces its disk changes.
+bytes (including individual unlinks before a failed GC) is storage progress. A refused
+writer can credit independent bytes freed beyond its retained output; it cannot pay for a
+probe by recycling its own or another writer's unselected output. An independent collector
+can return those bytes to the store. One transaction coalesces its disk changes.
 Neither an ordinary reader pin nor a terminal failure itself changes the revision. A
 settled capacity or I/O refusal gets one save probe per observed storage change, not per
 Engine lease return, notification or producer-slot release. Without a revision, use the notification epoch.
@@ -412,8 +416,8 @@ can only save or provide exact proof; neither may issue or consume a loss receip
 `io_unavailable` it stays resident until exact proof exists or it is natively retired; an
 admission needing its resources can return `Overloaded`. HTTP ordering is not a native promotion.
 Retain the turn's terminal/abandoned answer; never report abandonment as a saved copy.
-In drain, retryable and retained non-success answers
-remain pending for synchronous final save. Successful coverage still requires K3 victim proof.
+During drain, pressure consultation refuses `cancelled`; final save runs synchronously.
+Successful coverage still requires K3 victim proof.
 
 `ninfer-durable-operation/1`: required `operation` (`save`/`restore`/`pressure`), `state`, `reason`,
 `committed`, `origin` (`authenticated`/`unauthenticated`/`not_checked`), unsigned `frontier_tokens`,

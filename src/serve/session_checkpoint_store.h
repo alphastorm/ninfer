@@ -75,7 +75,7 @@ struct SessionCheckpointEraseResult {
 // A terminal change is never just a counter update (or just a wake).
 class CheckpointTerminalSignal : public CheckpointQueueSignal {
 public:
-    enum class Fact { Storage, Publication, Proof, Slot };
+    enum class Fact { Storage, Publication, Proof, Slot, Answer };
     using Wake = std::function<void()>;
     void listen(const Wake&);
     void disconnect() noexcept;

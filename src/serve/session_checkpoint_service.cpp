@@ -97,8 +97,8 @@ SessionCheckpointService::SessionCheckpointService(SessionCheckpointStore store,
           [this] { return CheckpointSaveProgress{bindings_.engine_progress(), store_.terminal().publication(),
                                                  store_.terminal().storage()}; },
           [this](CheckpointQueueWake cause) {
-              if (cause == CheckpointQueueWake::SlotAvailable) store_.terminal().publish(CheckpointTerminalSignal::Fact::Slot);
-              else bindings_.notify_engine();
+              using Fact = CheckpointTerminalSignal::Fact;
+              store_.terminal().publish(cause == CheckpointQueueWake::SlotAvailable ? Fact::Slot : Fact::Answer);
           },
           [this](const auto& abandonment) { return pressure_abandoned(abandonment); }, std::move(now)) {
     if (!emit_) throw std::invalid_argument("checkpoint service requires a receipt sink");
