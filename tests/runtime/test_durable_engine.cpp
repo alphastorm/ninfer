@@ -534,8 +534,8 @@ struct Verdicts final : PressureCheckpointHandler {
     std::atomic<bool> pending{true};
     std::atomic<bool> abandoned{false};
     bool allows_pressure_loss() const noexcept override { return true; }
-    std::atomic<int> calls{0}, invalid{0};
-    std::counting_semaphore<> called{0}, invalidated{0};
+    std::atomic<int> calls{0};
+    std::counting_semaphore<> called{0}, invalid_a{0}, invalid_b{0};
     void save_before_eviction(std::span<PressureCheckpointVictim> victims) noexcept override {
         for (auto& victim : victims) {
             if (!pending || victim.session_sha256 == "a") victim.outcome = PressureCheckpointOutcome::Settled;
@@ -547,9 +547,9 @@ struct Verdicts final : PressureCheckpointHandler {
         ++calls;
         called.release();
     }
-    PressureCheckpointOutcome invalidate_saved(std::string_view, std::string_view) noexcept override {
-        ++invalid;
-        invalidated.release();
+    PressureCheckpointOutcome invalidate_saved(std::string_view digest, std::string_view tag) noexcept override {
+        if (digest == "a" && tag == "one") invalid_a.release();
+        if (digest == "b" && tag == "two") invalid_b.release();
         return PressureCheckpointOutcome::Pending;
     }
 };
@@ -854,8 +854,8 @@ void guarded_pressure() {
     oracle->evidence->valid = false;
     require(!pressure.permit(plan) && !oracle->evidence->held,
             "stale second proof admitted the plan or leaked the first guard");
-    require(handler->invalidated.try_acquire_for(2s), "stale proof was reused without validation");
-    require(handler->invalid == 1, "obsolete proof was not invalidated");
+    require(handler->invalid_a.try_acquire_for(2s) && handler->invalid_b.try_acquire_for(2s),
+            "a pending replacement masked its peer's obsolete proof");
     const int calls = handler->calls;
     for (int i = 0; i < 20; ++i) require(!pressure.permit(plan), "invalid proof was consumed");
     require(handler->calls == calls, "failed validation triggered another store consultation");
