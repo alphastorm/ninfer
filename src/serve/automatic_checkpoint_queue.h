@@ -52,14 +52,14 @@ public:
         std::string_view session, std::optional<std::string_view> tag)>;
     // Read-only counters and clock; these providers must not throw or enter Engine/Responses.
     using Progress = std::function<CheckpointSaveProgress()>;
-    using Abandoned = std::function<void(const PressureAbandonment&)>;
+    using Abandoned = std::function<bool(const PressureAbandonment&)>;
 
     AutomaticCheckpointQueue(CheckpointQueueSignal&, Save, Progress, std::function<void()> notify_engine, Abandoned,
                              Now now = Clock::now);
     ~AutomaticCheckpointQueue() override;
     [[nodiscard]] bool stopping() const noexcept { return stopping_.load(); }
     [[nodiscard]] bool allows_pressure_loss() const noexcept override { return !stopping(); }
-    void completed_turn(std::string_view session, std::string_view tag, bool worthwhile) noexcept;
+    void completed_turn(std::string_view session, std::string_view tag, std::uint64_t order, bool worthwhile) noexcept;
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;
     void invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
     void published(std::string_view session, std::string_view tag) noexcept;
@@ -73,6 +73,8 @@ private:
     struct Entry {
         std::string tag;
         std::uint64_t revision = 0;
+        std::uint64_t publication_order = 0;
+        std::optional<std::weak_ptr<const void>> endpoint;
         Phase phase = Phase::Ready;
         runtime::DurableReason reason = runtime::DurableReason::None;
         unsigned attempts = 0;
@@ -81,7 +83,7 @@ private:
         bool pressure = false;
         bool busy = false;
         bool abandoned = false;
-        bool receipt_emitted = false;
+        bool receipt_spent = false;
         bool final_retry_used = false;
         CheckpointProgressSource progress = CheckpointProgressSource::None;
         CheckpointSaveProgress observed;
@@ -90,6 +92,7 @@ private:
         Clock::time_point pressed_at{};
         std::optional<Clock::time_point> window_from;
         PressureAbandonLimit loss_limit = PressureAbandonLimit::Budget;
+        bool retired_receipt() const noexcept { return receipt_spent && endpoint && endpoint->expired(); }
         bool rearm_if_signalled(CheckpointSaveProgress, std::uint64_t pin_releases) noexcept;
         bool retry_at_limit(CheckpointSaveProgress) noexcept;
     };

@@ -25,9 +25,11 @@ foreach(part IN ITEMS session_checkpoint_store session_checkpoint_export session
   set_tests_properties(ninfer_${part}_test PROPERTIES TIMEOUT 8)
 endforeach()
 target_link_libraries(ninfer_session_checkpoint_service_test PRIVATE ninfer_resource_manager_test_support)
+target_link_options(ninfer_session_checkpoint_service_test PRIVATE "LINKER:--wrap=_Znwm")
 foreach(case IN ITEMS pinned_quota explicit_coverage full_pin_blocked disabled abandoned stop busy_promotion
                       model_saved model_quota model_capacity model_busy model_io
-                      model_withdrawn_io model_withdrawn_capacity model_mixed_closure)
+                      model_withdrawn_io model_withdrawn_capacity model_mixed_closure
+                      model_retired_receipts model_delayed_turn model_receipt_failure)
   set(test ninfer_checkpoint_pressure_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_session_checkpoint_service_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 8)

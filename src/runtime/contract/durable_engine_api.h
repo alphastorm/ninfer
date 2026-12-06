@@ -83,11 +83,17 @@ struct DurablePrepareResult {
 // Abandoned is a terminal pressure-only loss after the provider recorded exhaustion
 // of its retry budget/window and rechecked the same publication. It is never coverage.
 enum class PressureCheckpointOutcome : std::uint8_t { Pending, Settled, Abandoned };
+// Only the named native owner keeps this witness alive; a verifier job is not a pin.
+struct PressureEndpoint {
+    std::uint64_t publication_order;
+    std::weak_ptr<const void> lifetime;
+};
 struct PressureCheckpointVictim {
     std::string_view session_sha256;
     std::string_view checkpoint_tag;
     PressureCheckpointOutcome outcome = PressureCheckpointOutcome::Pending;
     DurableReason reason = DurableReason::None;
+    std::optional<PressureEndpoint> endpoint;
 };
 
 class PressureCheckpointHandler {

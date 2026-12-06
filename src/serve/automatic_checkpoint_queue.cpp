@@ -59,9 +59,10 @@ bool AutomaticCheckpointQueue::make_room() {
     constexpr std::size_t limit = 64;
     if (entries_.size() < limit) return true;
     for (auto at = entries_.begin(); at != entries_.end(); ++at) {
-        // A receipt is still a spent loss budget even after its disk proof disappears.
-        if (!at->second.receipt_emitted &&
-            (at->second.phase == Phase::Settled || at->second.phase == Phase::Exhausted)) {
+        // Disk erasure is not retirement. Only the native owner can expire this witness.
+        const auto& entry = at->second;
+        if (entry.retired_receipt() || (!entry.receipt_spent &&
+            (entry.phase == Phase::Settled || entry.phase == Phase::Exhausted))) {
             entries_.erase(at);
             return true;
         }
@@ -70,19 +71,30 @@ bool AutomaticCheckpointQueue::make_room() {
 }
 
 void AutomaticCheckpointQueue::completed_turn(std::string_view session, std::string_view tag,
-                                              bool worthwhile) noexcept {
+                                              std::uint64_t order, bool worthwhile) noexcept {
     try {
         std::lock_guard lock(signal_.mutex);
         if (stopping_) return;
         const auto old = entries_.find(session);
-        if (old != entries_.end() && old->second.receipt_emitted && old->second.tag == tag) return;
+        if (old != entries_.end()) {
+            auto& entry = old->second;
+            if (order <= entry.publication_order) return;
+            if (entry.tag == tag) {
+                entry.publication_order = order;
+                return;
+            }
+            // A stored Response that did not promote natively cannot refund the
+            // older resident endpoint. An unversioned tag alone proves no advance either.
+            if (entry.receipt_spent && (!entry.publication_order || (entry.endpoint && !entry.endpoint->expired())))
+                return;
+        }
         if (!worthwhile && (old == entries_.end() || old->second.phase == Phase::Settled ||
                                                      old->second.phase == Phase::Exhausted)) {
-            if (old != entries_.end() && old->second.receipt_emitted) entries_.erase(old);
+            if (old != entries_.end()) entries_.erase(old);
             return;
         }
         if (old == entries_.end() && !make_room()) return;
-        Entry entry{.tag = std::string(tag), .revision = next_revision_++};
+        Entry entry{.tag = std::string(tag), .revision = next_revision_++, .publication_order = order};
         if (old == entries_.end()) entries_.emplace(session, std::move(entry));
         else old->second = std::move(entry);
         signal_.changed.notify_all();
@@ -105,8 +117,28 @@ void AutomaticCheckpointQueue::save_before_eviction(
             continue;
         }
         auto at = entries_.find(victim.session_sha256);
+        if (at != entries_.end() && at->second.retired_receipt()) {
+            entries_.erase(at);
+            at = entries_.end();
+        }
+        if (victim.endpoint) {
+            const auto order = victim.endpoint->publication_order;
+            const bool superseded = at != entries_.end() && (order < at->second.publication_order ||
+                (order == at->second.publication_order && at->second.tag != victim.checkpoint_tag));
+            if (superseded || victim.endpoint->lifetime.expired()) {
+                if (!stopping_) {
+                    victim.outcome = Outcome::Settled;
+                    victim.reason = Reason::TagMismatch;
+                }
+                continue;
+            }
+        }
         if (at != entries_.end() && at->second.tag == victim.checkpoint_tag) {
             auto& entry = at->second;
+            if (victim.endpoint) {
+                entry.publication_order = std::max(entry.publication_order, victim.endpoint->publication_order);
+                entry.endpoint = victim.endpoint->lifetime;
+            }
             // The verifier may see progress before the coordinator takes the wait lock.
             if (!stopping_ && entry.rearm_if_signalled(progress, signal_.pin_releases))
                 signal_.changed.notify_all();
@@ -133,9 +165,9 @@ void AutomaticCheckpointQueue::save_before_eviction(
                 signal_.changed.notify_all();
             continue;
         }
-        // A pressure consultation is not a new completed turn. A stale plan
-        // must not displace another tag's receipt.
-        if (at != entries_.end() && at->second.receipt_emitted) {
+        // Only a newer native publication, not an unversioned consultation,
+        // can supersede another tag's receipt.
+        if (at != entries_.end() && at->second.receipt_spent && !victim.endpoint) {
             if (!stopping_) {
                 victim.outcome = Outcome::Settled;
                 victim.reason = Reason::TagMismatch;
@@ -150,6 +182,10 @@ void AutomaticCheckpointQueue::save_before_eviction(
             if (at != entries_.end() || make_room()) {
                 Entry entry{.tag = std::string(victim.checkpoint_tag), .revision = next_revision_++,
                             .pressure = true, .pressed_at = now};
+                if (victim.endpoint) {
+                    entry.publication_order = victim.endpoint->publication_order;
+                    entry.endpoint = victim.endpoint->lifetime;
+                }
                 if (at == entries_.end()) entries_.emplace(victim.session_sha256, std::move(entry));
                 else at->second = std::move(entry);
                 signal_.changed.notify_all();
@@ -248,25 +284,27 @@ void AutomaticCheckpointQueue::run() {
             auto& entry = selected->second;
             if (entry.retry_at_limit(progress)) {
                 if (entry.phase == Phase::Ready) continue;
-            } else if (entry.receipt_emitted) {
+            } else if (entry.receipt_spent) {
                 entry.phase = Phase::Settled;
             } else {
                 // Charge the turn before calling out: publication can supersede
                 // this attempt while the callback is running, but cannot refund it.
-                entry.receipt_emitted = true;
+                entry.receipt_spent = true;
                 const PressureAbandonment receipt{entry.reason, entry.loss_limit, entry.attempts,
                     static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                        now - entry.pressed_at).count()), ++abandoned_total_};
+                        now - entry.pressed_at).count()), abandoned_total_ + 1};
                 lock.unlock();
-                try { abandoned_(receipt); } catch (...) {}
+                bool delivered = false;
+                try { delivered = abandoned_(receipt); } catch (...) {}
                 lock.lock();
+                if (delivered) ++abandoned_total_;
                 const auto live = entries_.find(key);
                 if (stopping_ || live == entries_.end() || live->second.revision != revision) continue;
                 auto& current = live->second;
                 if (current.retry_at_limit(progress_())) {
                     if (current.phase == Phase::Ready) continue;
                 } else {
-                    current.abandoned = true;
+                    current.abandoned = delivered;
                     current.phase = Phase::Settled;
                 }
             }

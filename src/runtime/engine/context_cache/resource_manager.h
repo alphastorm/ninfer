@@ -129,6 +129,7 @@ public:
             })) return;
         owner->gate = std::move(gate);
         owner->tag = std::move(tag);
+        owner->pressure_lifetime.reset();
         owner->awaiting_store = Clock::now() + timeout;
         if (next_settlement_) next_settlement_ = std::min(*next_settlement_, *owner->awaiting_store);
     }
@@ -219,8 +220,7 @@ public:
         if (!publish()) return false;
         for (auto& old : owners_)
             if (old.gate == gate) {
-                old.gate.reset();
-                old.tag.clear();
+                clear_name(old);
                 old.session.reset();
             }
         incoming.retained_at = ++retention_clock_;
@@ -2332,7 +2332,11 @@ private:
                 if (!owner.gate || (projection && projection->clears(owner))) continue;
                 if (owner.awaiting_store) access = CheckpointAccess::Pending;
                 else if (!can_prove) return CheckpointAccess::Protected;
-                else if (names) names->push_back({owner.gate->digest, owner.tag});
+                else if (names) {
+                    if (!owner.pressure_lifetime) owner.pressure_lifetime = std::make_shared<char>();
+                    names->push_back({owner.gate->digest, owner.tag,
+                                      PressureEndpoint{owner.publication_order, owner.pressure_lifetime}});
+                }
             }
         }
         return access;
@@ -2424,6 +2428,8 @@ private:
         std::optional<SessionKey> reuse_scope, shared_scope;
         std::shared_ptr<CheckpointGate> gate;
         std::string tag;
+        // Worker-only, allocated only for a real pressure consultation.
+        mutable std::shared_ptr<const void> pressure_lifetime;
         std::optional<Clock::time_point> awaiting_store;
         std::vector<Point> points;
 
@@ -2455,6 +2461,7 @@ private:
         retire_settlement(owner);
         owner.gate.reset();
         owner.tag.clear();
+        owner.pressure_lifetime.reset();
     }
 
     std::vector<Handle> visible_matches(const Session& session, const Base& base) const {

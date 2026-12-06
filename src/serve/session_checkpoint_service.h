@@ -52,7 +52,12 @@ struct SessionCheckpointBindings {
     std::function<void()> notify_engine;
 
     std::function<std::optional<OpenAIResponseStoreSnapshot>(std::string_view)> snapshot;
-    std::function<std::optional<std::string>(std::string_view)> latest_tag;
+    struct OrderedTag {
+        std::string tag;
+        std::uint64_t publication_order;
+    };
+    // Copy both fields from the same live response, in Engine publication order.
+    std::function<std::optional<OrderedTag>(std::string_view)> latest_tag;
     std::function<std::vector<std::string>()> session_digests;
     std::function<CheckpointResponsePublication(std::string_view, std::string_view)> publication;
     std::function<std::unique_ptr<CheckpointResponsesRestore>(std::string_view)> begin_restore;
@@ -78,7 +83,8 @@ struct ShutdownCheckpointSummary {
 class SessionCheckpointService final : public runtime::PressureCheckpointHandler,
                                        public runtime::ReclaimableSessionOracle {
 public:
-    using Receipt = std::function<void(const nlohmann::json&)>;
+    // For a pressure loss, true acknowledges durable delivery; an uncertain write is false.
+    using Receipt = std::function<bool(const nlohmann::json&)>;
     SessionCheckpointService(SessionCheckpointStore, SessionCheckpointBindings,
                              SessionCheckpointServiceOptions, Receipt,
                              AutomaticCheckpointQueue::Now = AutomaticCheckpointQueue::Clock::now);
@@ -114,7 +120,7 @@ private:
     [[nodiscard]] std::shared_ptr<std::mutex> session_operation(std::string_view);
     [[nodiscard]] nlohmann::json save_receipt(const Save&) const;
     void receipt(const nlohmann::json&) const noexcept;
-    void pressure_abandoned(const PressureAbandonment&) const;
+    bool pressure_abandoned(const PressureAbandonment&) const;
     bool write_shutdown_report(const ShutdownCheckpointSummary&) const noexcept;
     void storage_changed() noexcept;
 
