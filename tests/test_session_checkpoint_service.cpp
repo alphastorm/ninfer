@@ -1337,7 +1337,8 @@ void slot_revision() {
     check(after == before + 2 && service.terminal_revision() == after, "I7: repeated terminal failure announced progress");
 }
 
-enum class ConfirmBy { Status, RestoreMissing, Pin, LoadMissing, Inventory, RefusedSave, StaleErase, MissingResponseDelete };
+enum class ConfirmBy { Status, RestoreMissing, Pin, LoadMissing, ExactMissing, Inventory, RefusedSave, StaleErase,
+                       MissingResponseDelete };
 
 void proof_revision(ConfirmBy via = ConfirmBy::Status) {
     Temp temp;
@@ -1372,6 +1373,9 @@ void proof_revision(ConfirmBy via = ConfirmBy::Status) {
     case ConfirmBy::Pin: check(bool(service.pin_recoverable(session, "resp-a").proof), "oracle did not reconcile"); break;
     case ConfirmBy::LoadMissing:
         check(store.load(session, "missing").reason == Reason::RequiredResponseMissing, "unexpected disk response"); break;
+    case ConfirmBy::ExactMissing:
+        check(store.load_exact(session, "missing").native_coverage("missing") == Reason::RequiredResponseMissing,
+              "unexpected exact disk coverage"); break;
     case ConfirmBy::Inventory: store.collect_garbage(); break;
     case ConfirmBy::RefusedSave:
         owner.refuse_export = [](auto) { return Reason::UnsupportedCodec; };
@@ -1566,7 +1570,8 @@ void exact_tag_descriptor() {
     check(store.load(session, "resp-first").state == sv::SessionCheckpointLoadState::Unavailable,
           "descriptor fault did not reach the payload reads");
     const auto lookup = store.pin_recoverable(session, "resp-new");
-    check(lookup.status == rt::ProofStatus::Rejected && !lookup.proof,
+    check(lookup.status == rt::ProofStatus::Rejected && !lookup.proof &&
+          store.load_exact(session, "resp-new").native_coverage("resp-new") == Reason::RequiredResponseMissing,
           "payload EMFILE turned an authenticated wrong tag into a transient proof");
     hook.store(nullptr);
     check(store.load(session, "resp-first").state == sv::SessionCheckpointLoadState::Available,
@@ -2598,6 +2603,7 @@ int main(int argc, char** argv) {
             else if (name == "restore_confirmation") proof_revision(ConfirmBy::RestoreMissing);
             else if (name == "confirmation_surface") {
                 for (auto op : {ConfirmBy::Status, ConfirmBy::RestoreMissing, ConfirmBy::Pin, ConfirmBy::LoadMissing,
+                                ConfirmBy::ExactMissing,
                                 ConfirmBy::Inventory, ConfirmBy::RefusedSave, ConfirmBy::StaleErase,
                                 ConfirmBy::MissingResponseDelete}) proof_revision(op);
             }

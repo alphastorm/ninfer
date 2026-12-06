@@ -61,7 +61,7 @@ surfaces = {
     }),
     "SessionCheckpointStore": ("session_checkpoint_store", {
         "lifecycle and getters": "SessionCheckpointStore identity limits terminal may_hold",
-        "confirmation_surface": "load status pin_recoverable",
+        "confirmation_surface": "load load_exact status pin_recoverable",
         "gc_refusal and mutation_orders": "save erase collect_garbage",
         "rejected_native_proof_reexports": "quarantine",
     }),

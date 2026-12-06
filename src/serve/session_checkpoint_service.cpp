@@ -386,7 +386,7 @@ AutomaticCheckpointResult SessionCheckpointService::automatic_save(
         if (publication != CheckpointResponsePublication::Stored) {
             if (publication == CheckpointResponsePublication::Publishing)
                 return {std::string(*expected), Reason::TransactionBusy, true};
-            return {std::string(*expected), store_.load(session, *expected).native_coverage(*expected)};
+            return {std::string(*expected), store_.load_exact(session, *expected).native_coverage(*expected)};
         }
     }
     auto saved = save_session(session, expected, Intent::Automatic, true);

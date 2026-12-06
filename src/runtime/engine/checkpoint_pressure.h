@@ -77,6 +77,14 @@ private:
         Names unavailable;
         std::vector<Demand> waiters;
     };
+    // A job evicted from the bounded cache after spending its read budget at this
+    // raw revision. It pins nothing. It keeps that budget for the scans that
+    // consulted it, so a scan beyond the cache ends instead of reading again.
+    struct Spent {
+        Demand demand;
+        Names names, unavailable;
+        std::uint64_t revision;
+    };
 public:
     // Worker-only. A planning pass may try several alternatives. Keep just the jobs
     // that this request still needs, without invalidating another request's interest.
@@ -173,10 +181,27 @@ public:
         names.erase(std::unique(names.begin(), names.end()), names.end());
         std::lock_guard lock(mutex_);
         if (!handler_ && !oracle_) return unprovable();
+        // This scan already spent the closure's read budget at this revision.
+        const auto spent = std::ranges::find_if(spent_, [&](const Spent& s) {
+            return s.revision == revision_ && s.names == names && s.demand.request == selection_->request &&
+                   s.demand.purpose == selection_->purpose;
+        });
+        if (spent != spent_.end()) {
+            spent->demand.pass = selection_->pass;
+            CheckpointPermission result{CheckpointAccess::Protected};
+            result.unavailable = spent->unavailable;
+            return result;
+        }
         auto it = std::ranges::find_if(jobs_, [&](const auto& j) { return j->names == names; });
         if (it == jobs_.end()) {
             // Old plans cannot keep generations pinned after the owning RAM name disappears.
             if (jobs_.size() >= kDurableMaxPoints) {
+                const auto& oldest = *jobs_.front();
+                std::erase_if(spent_, [&](const Spent& s) { return s.revision != revision_; });
+                if (oldest.state == State::Unreadable && oldest.read_retry == revision_)
+                    for (const auto& waiter : oldest.waiters)
+                        spent_.push_back({waiter, oldest.names,
+                                          oldest.unavailable.empty() ? oldest.names : oldest.unavailable, revision_});
                 retire_locked(std::move(jobs_.front()));
                 jobs_.erase(jobs_.begin());
             }
@@ -258,7 +283,7 @@ public:
             coordinator.cv_.notify_one();
         };
         jobs_.erase(it);
-        has_jobs_ = !jobs_.empty();
+        has_jobs_ = !jobs_.empty() || !spent_.empty();
         return result;
     }
 
@@ -277,7 +302,8 @@ private:
             retire_locked(job);
             return true;
         });
-        has_jobs_ = !jobs_.empty();
+        std::erase_if(spent_, [&](const Spent& s) { return s.revision != revision_ || abandoned(s.demand); });
+        has_jobs_ = !jobs_.empty() || !spent_.empty();
         if (removed) cv_.notify_one();
     }
     // A last reader can own file descriptors. Return it to the verifier without allocating
@@ -289,6 +315,7 @@ private:
     void retire_jobs() noexcept {
         for (auto& job : jobs_) retire_locked(std::move(job));
         jobs_.clear();
+        spent_.clear();
         has_jobs_ = false;
         ++providers_;
         ++revision_;
@@ -415,6 +442,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::vector<std::shared_ptr<Job>> jobs_;
+    std::vector<Spent> spent_;
     std::atomic<bool> has_jobs_{false};
     std::atomic<bool> configured_{false};
     const Demand* selection_ = nullptr; // worker-only, never read by verifier or I/O callers

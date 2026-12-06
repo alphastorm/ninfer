@@ -113,6 +113,9 @@ public:
         std::optional<SessionCheckpointVersion> expected = {}) const;
     [[nodiscard]] SessionCheckpointLoadResult load(
         std::string_view digest, std::optional<std::string_view> required_response = {}) const;
+    // Exact native coverage of the latest tag. An authenticated manifest for another
+    // tag, or a Responses-only one, refuses before any payload is opened.
+    [[nodiscard]] SessionCheckpointLoadResult load_exact(std::string_view digest, std::string_view tag) const;
     [[nodiscard]] nlohmann::json status(std::string_view digest) const;
     [[nodiscard]] bool may_hold(std::string_view digest) const noexcept;
     [[nodiscard]] SessionCheckpointEraseResult erase(std::string_view digest,
@@ -123,6 +126,7 @@ public:
     void collect_garbage() const;
 
 private:
+    SessionCheckpointLoadResult read_checkpoint(std::string_view, std::optional<std::string_view>, bool exact) const;
     std::shared_ptr<Impl> impl_;
 };
 
