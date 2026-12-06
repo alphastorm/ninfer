@@ -536,24 +536,41 @@ void with_full_table(const Temp& temp, const std::shared_ptr<rt::ContinuationChe
         auto at = owner.live.emplace(key, large_snapshot(key)).first;
         blocked.push_back({at->first, "resp-a"});
     }
+    PressureObserver observer;
     std::counting_semaphore<> refusals{0};
     auto service = std::make_shared<sv::SessionCheckpointService>(
-        store, owner.bind(), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
+        store, observer.bind(owner), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
         [&](const Json& value) { if (value.at("reason") == "quota") refusals.release(); return true; });
-    service->save_before_eviction(blocked);
-    for (auto& v : blocked) {
-        check(refusals.try_acquire_for(std::chrono::seconds(2)), "missing pinned quota refusal");
-        check(v.outcome == rt::PressureCheckpointOutcome::Pending, "save was not admitted");
-    }
-    verify(service);
+    verify(service, observer, [&] {
+        service->save_before_eviction(blocked);
+        for (auto& v : blocked) {
+            check(refusals.try_acquire_for(std::chrono::seconds(2)), "missing pinned quota refusal");
+            check(v.outcome == rt::PressureCheckpointOutcome::Pending, "save was not admitted");
+        }
+    });
     service->save_before_eviction(blocked);
     for (auto& v : blocked)
         check(v.outcome == rt::PressureCheckpointOutcome::Pending, "full table discarded a waiting producer");
 }
 
-void full_pin_blocked_table() {
+void full_pin_blocked_table(bool invalidate = false) {
     Temp temp;
-    with_full_table(temp, std::make_shared<FileReadQueue>(), expect_explicit_without_producer);
+    with_full_table(temp, std::make_shared<FileReadQueue>(), [&](const auto& service, auto& observer, const auto& fill) {
+        if (!invalidate) {
+            fill();
+            expect_explicit_without_producer(service);
+            return;
+        }
+        std::counting_semaphore<> verdicts{0};
+        PressureEndpoint endpoint(service, [&] { verdicts.release(); });
+        observer.await(*service, rt::PressureCheckpointOutcome::Settled, Reason::None, session, "resp-a",
+                       endpoint.witness(service));
+        check(service->erase(session).erased, "could not invalidate parked coverage");
+        fill();
+        check(endpoint.pending() && verdicts.try_acquire_for(std::chrono::seconds(2)) &&
+              endpoint.reclaim() == rt::ReclaimProgress::Protected && !endpoint.native.cache.waiting_for_checkpoint,
+              "F2: invalidated coverage waited without a producer slot");
+    });
 }
 
 void reader_queue_retry(bool exhaust_immediate_retry) {
@@ -575,7 +592,8 @@ void reader_queue_retry(bool exhaust_immediate_retry) {
         ::close(buffered);
         completion->wait();
     });
-    with_full_table(temp, queue, [&](const auto& service) {
+    with_full_table(temp, queue, [&](const auto& service, auto&, const auto& fill) {
+        fill();
         check(service->save(session).at("committed") == true, "exact save could not commit");
         const auto revision = service->terminal_revision();
         std::counting_semaphore<> verdict{0};
@@ -1214,7 +1232,7 @@ void slot_revision() {
     check(after == before + 2 && service.terminal_revision() == after, "I7: repeated terminal failure announced progress");
 }
 
-void proof_revision() {
+void proof_revision(bool restore = false) {
     Temp temp;
     Authority owner;
     owner.live.emplace(session, snapshot());
@@ -1239,8 +1257,12 @@ void proof_revision() {
     service.save_before_eviction({&held, 1});
     check(entered.try_acquire_for(std::chrono::seconds(2)), "other producer did not start");
     struct Resume { std::binary_semaphore& held; ~Resume() { held.release(); } } resume{release};
-    check(service.status(session).at("state") == "available" && service.terminal_revision() == before + 1 &&
-          wakes == 1, "I7: directory sync confirmed proof but did not reopen terminal refusals");
+    if (restore) {
+        check(service.restore(session, "missing", principal, true, true).reason == Reason::RequiredResponseMissing &&
+              !owner.native_commits && service.terminal_revision() == before + 1 && wakes == 1,
+              "F3: failed restore confirmed coverage without waking admission");
+    } else check(service.status(session).at("state") == "available" && service.terminal_revision() == before + 1 &&
+                 wakes == 1, "I7: directory sync confirmed proof but did not reopen terminal refusals");
     for (unsigned i = 0; i < 3; ++i) {
         auto proof = service.pin_recoverable(session, "resp-a");
         check(bool(proof), "confirmed pointer missing proof");
@@ -1248,6 +1270,49 @@ void proof_revision() {
         check(proof->attest() && proof->try_guard_current() && service.terminal_revision() == before + 1 && wakes == 1,
               "I7: reader pin changed the terminal revision");
     }
+}
+
+void reclaimed_on_refusal(bool explicit_gc = false) {
+    Temp temp;
+    const std::string stale_key(64, 'c'), healthy(64, 'd');
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    check(save(store, snapshot(healthy)).committed(), "seed racing reader");
+    const auto old = save(store, large_snapshot(stale_key));
+    check(old.committed() && store.erase(stale_key, store.load(stale_key).checkpoint->version).erased,
+          "missing stale generation");
+    const auto stale = generations(temp.path, stale_key) / old.generation;
+    // The larger stage fails ENOSPC only while the pre-existing generation occupies its blocks.
+    static const std::filesystem::path* occupied;
+    occupied = &stale;
+    hook.store(+[](Fault op, std::string_view path) {
+        return op == Fault::Write && path.ends_with("/manifest.json") && path.find(session) != path.npos &&
+               std::filesystem::exists(*occupied) ? ENOSPC : 0;
+    });
+    struct Clear { ~Clear() { hook.store(nullptr); } } clear;
+    Authority owner;
+    owner.live.emplace(session, large_snapshot(session));
+    owner.live.emplace(foreign, snapshot(foreign));
+    PressureObserver observer;
+    auto b = observer.bind(owner);
+    b.publish_export = [&, original = std::move(b.publish_export)](auto key, auto tag, auto epoch, auto& replace) {
+        if (key == foreign) check(store.status(healthy).at("state") == "available", "racing pin failed");
+        return original(key, tag, epoch, replace);
+    };
+    std::atomic<unsigned> ticks{0};
+    sv::SessionCheckpointService service(store, std::move(b), {.principal_scope = principal},
+        [](const Json&) { return false; }, window_clock(ticks));
+    auto turn = std::make_shared<std::atomic<std::uint64_t>>(1);
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::Capacity, session, "resp-a",
+                   rt::PressureEndpoint{1, turn});
+    if (explicit_gc) store.collect_garbage();
+    else {
+        const auto result = service.save(foreign);
+        check(result.at("committed") == false && result.at("reason") == "transaction_busy",
+              "smaller save did not lose the catalog race");
+    }
+    check(!std::filesystem::exists(stale), "old generation was not reclaimed");
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing, "fence", "gc");
+    check(bool(service.pin_recoverable(session, "resp-a")), "F1: freed bytes did not recover settled capacity");
 }
 
 void unwitnessed_proof_only() {
@@ -2181,6 +2246,9 @@ int main(int argc, char** argv) {
             else if (name == "settled_slot") settled_slot();
             else if (name == "slot_revision") slot_revision();
             else if (name == "proof_revision") proof_revision();
+            else if (name == "gc_refusal") reclaimed_on_refusal();
+            else if (name == "invalidate_full") full_pin_blocked_table(true);
+            else if (name == "restore_confirmation") proof_revision(true);
             else if (name == "unwitnessed_proof_only") unwitnessed_proof_only();
             else if (name == "multi_prefix") multi_producer_exploration(false);
             else if (name == "multi_stress") multi_producer_exploration(true);
