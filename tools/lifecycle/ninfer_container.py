@@ -779,7 +779,8 @@ def verify_container_configuration(
         )
     if config.spec_cost_table is not None:
         expected_mounts.append((_SPEC_COST_MOUNT_TARGET, config.spec_cost_table.path.parent, False))
-    if len(mount_list) != len(mounts) or set(mounts) != {
+    # Docker's --tmpfs form is only recorded in HostConfig.Tmpfs, not Mounts.
+    if host_config.get("Tmpfs") or len(mount_list) != len(mounts) or set(mounts) != {
         destination for destination, _, _ in expected_mounts
     }:
         fail("managed container has missing or unexpected mounts")

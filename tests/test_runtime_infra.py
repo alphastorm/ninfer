@@ -322,6 +322,7 @@ class LifecycleCostTable(unittest.TestCase):
                 ("unexpected mounts", lambda row: row["Mounts"][-1].update(Destination="/wrong")),
                 ("unexpected mounts", lambda row: row["Mounts"].append(
                     dict(row["Mounts"][0], Destination="/extra"))),
+                ("unexpected mounts", lambda row: row["HostConfig"].update(Tmpfs={"/extra": ""})),
                 ("unexpected mounts", lambda row: row["Mounts"].append(row["Mounts"][0])),
                 ("entrypoint", lambda row: row["Config"].update(Entrypoint=["/bin/sh", "-c"])),
                 ("command", lambda row: row["Config"]["Cmd"].__setitem__(0, "/bin/true")),
