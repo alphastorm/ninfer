@@ -1,4 +1,5 @@
 #include "fixtures/durable/posix_test.h"
+#include "runtime/engine/checkpoint_progress.h"
 #include "serve/automatic_checkpoint_queue.h"
 
 #include <algorithm>
@@ -18,7 +19,8 @@ namespace {
 class Scenario {
 public:
     using Save = std::function<AutomaticCheckpointResult(std::string_view, unsigned)>;
-    explicit Scenario(Save save, bool block_loss = false)
+    explicit Scenario(Save save, bool block_loss = false,
+                      const ninfer::runtime::CoordinatorEngineProgress* native = nullptr)
         : block_loss_(block_loss), queue(signal_,
             [&, save = std::move(save)](auto session, auto tag) {
                 unsigned ordinal;
@@ -30,7 +32,8 @@ public:
                 if (session.starts_with("fence-")) return AutomaticCheckpointResult{std::string(*tag), Reason::None};
                 return save(session, ordinal);
             },
-            [&] { return CheckpointSaveProgress{engine.load(), publication.load(), storage.load()}; },
+            [&, native] { return CheckpointSaveProgress{native ? native->load() : engine.load(),
+                                                        publication.load(), storage.load()}; },
             [&](CheckpointQueueWake) { std::lock_guard lock(mutex_); ++wakeups; seen_.notify_all(); },
             [&](const auto& receipt) {
                 std::unique_lock lock(mutex_);
@@ -395,14 +398,22 @@ void receipt_belongs_to_turn() {
 void full_volume_peers(bool one_host_slot) {
     std::atomic<bool> older_busy{!one_host_slot};
     char host_owner = 0;
+    ninfer::runtime::CoordinatorEngineProgress native;
     Scenario s([&](auto key, unsigned) {
         if (key == "a" && older_busy) return AutomaticCheckpointResult{"tag", Reason::TransactionBusy};
         // A single Host slot can retain either victim's redundant replica, not both.
         // Switching owners then retires a Host copy before the failing write returns its lease.
         const bool copied = one_host_slot && std::exchange(host_owner, key.front()) != key.front();
-        s.engine += 1 + copied;
+        if (copied) {
+            ninfer::runtime::CheckpointCopyPoll copy(true);
+            copy.before_poll(true, true);
+            copy.event(true, true);
+            copy.before_poll(false, false);
+            native.retired_context(copy);
+        }
+        native.returned_lease();
         return AutomaticCheckpointResult{.tag = "tag", .reason = Reason::Capacity, .returned_lease = true};
-    });
+    }, false, &native);
     const auto exhaust = [&] {
         s.fence();
         for (unsigned i = 0; i <= kCheckpointRetryRearms; ++i) {

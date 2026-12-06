@@ -429,6 +429,13 @@ bool Session::has_context_operation() const noexcept {
            !impl_->releases.empty();
 }
 
+bool Session::only_coordinator_export_copy() const noexcept {
+    if (!impl_->operation || impl_->pending_maintenance || impl_->release_ticket || !impl_->releases.empty())
+        return false;
+    const auto* copy = std::get_if<detail::MaintenanceOperation>(&impl_->operation->action);
+    return copy && copy->coordinator_export;
+}
+
 bool Session::execution_pending(SequenceHandle handle) const noexcept {
     const auto found = impl_->resident_sequences.find(handle.value);
     return found != impl_->resident_sequences.end() && found->second->epoch == handle.generation &&

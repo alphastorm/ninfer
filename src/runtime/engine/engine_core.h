@@ -4,6 +4,7 @@
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
+#include "runtime/engine/checkpoint_progress.h"
 #include "runtime/engine/request_record.h"
 #include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/engine/context_cache/placement_policy.h"
@@ -356,6 +357,7 @@ public:
     }
     CheckpointPressure* pressure_view() const noexcept { return pressure_view_.load(); }
     std::atomic<std::uint64_t> durable_progress_{0};
+    CoordinatorEngineProgress coordinator_progress_;
     void checkpoint_wake() noexcept {
         request_admission_check();
         queue_cv_.notify_all();
@@ -363,6 +365,7 @@ public:
     void checkpoint_retired(CheckpointBorrows::Pin& pin) noexcept {
         durable_borrows_.remove(pin);
         ++durable_progress_;
+        coordinator_progress_.returned_lease();
         checkpoint_wake();
     }
     template<class Native>

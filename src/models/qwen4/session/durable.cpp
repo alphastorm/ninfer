@@ -201,7 +201,7 @@ detail::CheckpointHostCopy::prepare(context::ContextDirectory& directory) const 
 }
 
 runtime::ContextStart
-Session::start_checkpoint_export_host_copy(std::span<const CheckpointHandle> handles) {
+Session::start_checkpoint_export_host_copy(std::span<const CheckpointHandle> handles, bool coordinator_export) {
     auto& s = *impl_;
     (void)layout(s);
     if (producer_busy(s)) return ContextStart::Deferred;
@@ -211,7 +211,7 @@ Session::start_checkpoint_export_host_copy(std::span<const CheckpointHandle> han
     auto migration = missing.prepare(s.directory);
     if (!migration) return ContextStart::Stale;
     if (conflicts_with_grant(s)) return ContextStart::Deferred;
-    detail::MaintenanceOperation action;
+    detail::MaintenanceOperation action{.coordinator_export = coordinator_export};
     action.checkpoint_sources.reserve(handles.size());
     for (auto h : handles) action.checkpoint_sources.push_back(s.checkpoints.lease(h));
     s.operation = std::make_unique<detail::ContextOperation>(std::move(*migration), std::move(action),

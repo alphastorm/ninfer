@@ -35,6 +35,10 @@ struct AdmissionTestAccess {
     }
     static void clear_wake(auto& core) { (void)core.consume_admission_check(); }
     static void expire_pending(auto& core) { (void)core.expire_pending_requests(); }
+    static void retire_context(auto& core) {
+        auto boundary = core.begin_host_phase();
+        while (core.instance_.session->has_context_operation()) (void)core.poll_execution(boundary);
+    }
     static void prefill_residents(auto& core) {
         auto boundary = core.begin_host_phase();
         for (unsigned i = 0; i < 2; ++i) {
@@ -761,6 +765,28 @@ struct AdmissionInstance {
     runtime::Executor<q4::ExecutionTypes>* executor;
     q4::Session* session;
 };
+
+void export_copy_progress(Fixture& f, std::shared_ptr<const q4::ModelDefinition> model,
+                          const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
+    const auto a = f.seed(19), b = f.seed(32);
+    AdmissionInstance instance{{model->resources().text.tokenizer}, &executor, &f.s};
+    EngineOptions options;
+    options.max_context = spec.shape.max_context;
+    options.max_concurrency = spec.shape.max_concurrency;
+    options.context_cache.enabled = true;
+    runtime::EngineCore<AdmissionInstance> core(instance, options, {});
+    require(core.checkpoint_call(decltype(core)::CheckpointCall::Prepare, [&] {
+        for (const auto& [point, automatic] : {std::pair{a, true}, std::pair{b, false}}) {
+            const auto raw = core.durable_progress_.load(), visible = core.coordinator_progress_.load();
+            require(f.s.start_checkpoint_export_host_copy({&point, 1}, automatic) == runtime::ContextStart::Started,
+                    "missing native Host copy");
+            runtime::AdmissionTestAccess::retire_context(core);
+            require(core.durable_progress_.load() == raw + 1 && core.coordinator_progress_.load() == visible + !automatic,
+                    "an isolated export copy had the wrong retirement epoch");
+            require(f.s.checkpoint_export_host_requirements({&point, 1}).empty(), "Host copy did not persist");
+        }
+    }), "native Host copy did not reach the worker");
+}
 
 enum class Alternative { Unnamed, PinnedQuota, Callback, Exact };
 enum class Progress { None, Store, Retire, Proof, ReplaceOracle };
@@ -1562,7 +1588,7 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
             },
             .response_stored = [](auto, auto) { throw std::logic_error("unexpected response publication"); },
             .response_deleted = [](auto, auto) { throw std::logic_error("unexpected response deletion"); },
-            .engine_progress = [&] { return core.durable_progress_.load(); },
+            .engine_progress = [&] { return core.coordinator_progress_.load(); },
             .notify_engine = [&] {
                 {
                     std::lock_guard lock(notify_mutex);
@@ -2123,7 +2149,7 @@ void protected_endpoint(std::shared_ptr<const q4::ModelDefinition> model, const 
 void shared_tail_permit(Fixture& f, Memory route) {
     auto point=f.seed(19);
     if (route == Memory::Host) {
-        require(f.s.start_checkpoint_export_host_copy({&point,1}) == runtime::ContextStart::Started,
+        require(f.s.start_checkpoint_export_host_copy({&point,1}, false) == runtime::ContextStart::Started,
                 "could not stage Host route");
         while (f.s.has_context_operation()) (void)f.s.poll();
     }
@@ -2423,6 +2449,11 @@ void import_cancel(Fixture& f,bool common) {
 void durable_admission(std::string_view name,const char* root,std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec,runtime::Executor<q4::ExecutionTypes>& executor) {
     constexpr unsigned jobs = runtime::kDurableMaxPoints;
+    if (name == "export_copy_progress") {
+        Fixture f(root, model, spec, executor);
+        export_copy_progress(f, model, spec, executor);
+        return;
+    }
     for (const auto& [test, event] : std::array{
              std::pair{"service_slot_reopens", ServiceEdge::Slot},
              std::pair{"service_explicit_settles", ServiceEdge::Explicit},

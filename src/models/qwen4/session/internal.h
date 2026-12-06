@@ -193,6 +193,7 @@ struct DemoteOperation {
 struct MaintenanceOperation {
     static constexpr auto kind = ContextOperationKind::Maintenance;
     std::vector<Checkpoints::Lease> checkpoint_sources;
+    bool coordinator_export = false;
 };
 
 struct ContextOperation {

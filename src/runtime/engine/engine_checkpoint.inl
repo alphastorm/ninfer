@@ -211,7 +211,7 @@ void CheckpointEngineAccess::set_reclaimable_session_oracle(Engine& engine,
     core.checkpoint_wake();
 }
 std::uint64_t CheckpointEngineAccess::checkpoint_progress(const Engine& engine) noexcept {
-    try { return engine.impl_->durable_core().durable_progress_.load(); }
+    try { return engine.impl_->durable_core().coordinator_progress_.load(); }
     catch (const CheckpointError&) { return 0; }
 }
 void CheckpointEngineAccess::notify_checkpoint_progress(Engine& engine) noexcept {
@@ -371,7 +371,7 @@ DurableExportResult CheckpointEngineAccess::export_session(Engine& engine, std::
                     auto handles = points();
                     auto write = session.checkpoint_export_host_requirements(handles);
                     if (!write.empty() && session.can_place_host(write)) {
-                        auto start = session.start_checkpoint_export_host_copy(handles);
+                        auto start = session.start_checkpoint_export_host_copy(handles, intent == DurableSaveIntent::Automatic);
                         if (start == ContextStart::Deferred)
                             throw CheckpointError(Reason::TransactionBusy, "checkpoint Host copy busy");
                         copied = start == ContextStart::Started;
