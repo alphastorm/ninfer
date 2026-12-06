@@ -181,17 +181,19 @@ BindOutcome bind_after_reclaim(Fixture& f, Cache& cache, Cache::ReclaimCursor& c
         require(choice != choices.end() && cache.prepare_source(f.s, base, *choice, request),
                 "binding lost its selected source");
         auto placed = f.s.start_binding(base, {0}, choice->source, nullptr, Kind::Prefill, n);
-        if (placed) {
+        const auto published = [&] {
+            cache.binding_started(request, placed.retired_points, placed.consumed_source);
             auto progress = next<q4::ContextProgress>(f.s);
             while (!progress.complete) progress = next<q4::ContextProgress>(f.s);
             require(progress.published && progress.sequence, "native bind did not publish");
             return BindOutcome::Bound;
-        }
+        };
+        if (placed) return published();
         const auto revision = f.s.residency_revision();
         const auto catalog = f.s.checkpoint_catalog_revision();
         cache.retain_source(f.s, request, *choice);
         auto result = cache.reclaim(f.s, placed.assessment, excluded, cursor, 1, [&](const auto& view, const auto& settlement) {
-            return cache.assess_settled_binding(view, settlement, base, *choice, request, nullptr,
+            return cache.assess_settled_binding(view, settlement, base, *choice, cursor.rights, nullptr,
                 [&](const auto& source) { return view.assess_binding(base, {0}, source, nullptr, Kind::Prefill, n); });
         });
         if (result == runtime::ReclaimProgress::Transferring) ++moves;
@@ -202,6 +204,15 @@ BindOutcome bind_after_reclaim(Fixture& f, Cache& cache, Cache::ReclaimCursor& c
         }
         require(revision == f.s.residency_revision() && catalog == f.s.checkpoint_catalog_revision(),
                 "settlement quote changed native ownership");
+        if (result != runtime::ReclaimProgress::Deferred) {
+            auto transfer = *choice;
+            if (cache.prepare_source(f.s, base, transfer, request, cursor.rights) &&
+                (transfer.source.consume_source != choice->source.consume_source ||
+                 transfer.source.retired_points != choice->source.retired_points)) {
+                placed = f.s.start_binding(base, {0}, transfer.source, nullptr, Kind::Prefill, n);
+                if (placed) return published();
+            }
+        }
         return result == runtime::ReclaimProgress::Deferred ? BindOutcome::Deferred : BindOutcome::Refused;
     }
     throw std::runtime_error("reclaim did not terminate on bounded native geometry");
@@ -261,7 +272,7 @@ void shared_tail_geometry(const char* root, std::shared_ptr<const q4::ModelDefin
         auto base = f.s.plan_request(prepared(std::move(ids)),
             {.requested_output_tokens = 1, .allow_prefix_reuse = true});
         auto from = reuse ? std::optional(shallow) : std::nullopt;
-        auto cursor = cache.begin_reclaim(f.s);
+        auto cursor = cache.begin_reclaim(f.s, {}, {runtime::ReclaimPurpose::FreshAdmission, 100});
         unsigned moves = 0;
         auto quote = bind_after_reclaim(f, cache, cursor, base, from, moves);
         require(quote != BindOutcome::Bound && !moves && f.s.valid_checkpoint(deep),
@@ -294,7 +305,7 @@ void publish_endpoint(Fixture& f, Cache& cache, std::initializer_list<q4::Checkp
 // shallow snapshot pins the same partial KV page (but owns a different State).
 void takeover_geometry(const char* root, std::shared_ptr<const q4::ModelDefinition> model,
     const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor,
-    unsigned frontier, bool same_gate, bool stored) {
+    unsigned frontier, bool same_gate, bool stored, unsigned sibling_waiter = 0) {
     const auto pages = (frontier + 63) / 64;
     Fixture f(root, model, spec, executor, 32, 0, false, (pages + 3) * page_bytes);
     Cache cache(true, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
@@ -338,6 +349,14 @@ void takeover_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
     std::vector<TokenId> ids(frontier, 71);
     ids.push_back(72);
     auto base = f.s.plan_request(prepared(std::move(ids)), {.requested_output_tokens = 1, .allow_prefix_reuse = true});
+    if (sibling_waiter) {
+        auto longer = f.prompt(frontier + 2, 71);
+        auto choices = cache.candidates(f.s, longer, UINT32_MAX, {}, sibling_waiter);
+        auto choice = std::ranges::find_if(choices, [&](const auto& c) { return c.source.checkpoint == deep; });
+        require(choice != choices.end() && cache.prepare_source(f.s, longer, *choice, sibling_waiter),
+                "missing sibling waiter");
+        cache.retain_source(f.s, sibling_waiter, *choice);
+    }
     // An untouched projection gives exactly the live Move/Fork and retirement
     // rights for either grant. Neither inspection changes the stored names.
     for (bool consume : {false, true}) {
@@ -348,27 +367,77 @@ void takeover_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
                 projected->private_points == live->private_points, "empty projection changed native source inspection");
     }
     unsigned moves = 0;
-    auto cursor = cache.begin_reclaim(f.s);
+    auto cursor = cache.begin_reclaim(f.s, {}, {runtime::ReclaimPurpose::FreshAdmission, 100});
     auto quote = bind_after_reclaim(f, cache, cursor, base, input, moves);
-    require(quote == (same_gate ? BindOutcome::Deferred : BindOutcome::Refused) && !moves &&
+    const bool promotable = same_gate && (!sibling_waiter || sibling_waiter > 100);
+    require(quote == (promotable ? BindOutcome::Deferred : BindOutcome::Refused) && !moves &&
+            (!sibling_waiter || cache.retained_source(sibling_waiter)) &&
             f.s.valid_checkpoint(input) && f.s.valid_checkpoint(deep) && lineage->tag == "old",
             "takeover quote missed or spent the same-gate promotion");
     cache.resolve_candidate(replacement->digest, "new", stored);
     auto actual = bind_after_reclaim(f, cache, cursor, base, input, moves);
-    const bool bound = same_gate && stored;
+    const bool bound = promotable && stored;
     require(actual == (bound ? BindOutcome::Bound : BindOutcome::Refused) && !moves &&
             f.s.valid_checkpoint(input) != bound && f.s.valid_checkpoint(deep) != bound &&
-            f.s.valid_checkpoint(shallow) && f.s.valid_checkpoint(other) && (!stored || f.s.valid_checkpoint(successor)),
+            f.s.valid_checkpoint(shallow) && f.s.valid_checkpoint(other) && (!stored || f.s.valid_checkpoint(successor)) &&
+            (!sibling_waiter || (bool(cache.retained_source(sibling_waiter)) != bound &&
+                                 bool(cache.source_revocations(sibling_waiter)) == bound)),
             "live takeover did not Move the shallow source and retire only its longer sibling");
 }
 
+enum class Peer { None, Exact, Pending, Denied, Unnamed };
+
+// The verifier can open only B's checkpoint bytes. Count worker guard acquisitions:
+// replanning A+B after A is denied must not consume the generation for B.
+struct PeerStore : ReclaimableSessionOracle {
+    fs::path root;
+    std::shared_ptr<unsigned> guards = std::make_shared<unsigned>(0);
+    struct Proof : ReclaimableSessionProof {
+        std::shared_ptr<const Reader> bytes;
+        std::shared_ptr<unsigned> guards;
+        DurableCheckpointStats stats;
+        RuntimeFingerprintV2 identity;
+        const DurableCheckpointStats& expected_stats() const noexcept override { return stats; }
+        const RuntimeFingerprintV2& fingerprint() const noexcept override { return identity; }
+        const DurableLimits& limits() const noexcept override { return ::limits; }
+        std::shared_ptr<const ContinuationCheckpointReader> reader() const noexcept override { return bytes; }
+        bool attest() noexcept override { return bytes->verify_complete(); }
+        CurrentGenerationGuard try_guard_current() const noexcept override {
+            ++*guards;
+            return {bytes, [](const void*) noexcept {}};
+        }
+    };
+    std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view digest,
+                                                             std::string_view tag) const noexcept override {
+        if (root.empty() || digest != "peer" || tag != "saved") return {};
+        auto proof = std::make_unique<Proof>();
+        proof->bytes = std::make_shared<Reader>(root);
+        proof->guards = guards;
+        return proof;
+    }
+};
+
 void pressure_geometry(const char* root, std::shared_ptr<const q4::ModelDefinition> model,
     const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor,
-    unsigned old_pages, bool same_gate, bool stored) {
-    Fixture f(root, model, spec, executor, 32, 2 * page_bytes, false, (old_pages + 1) * page_bytes);
+    unsigned old_pages, bool same_gate, bool stored, Peer peer = Peer::None) {
+    const unsigned peer_pages = peer == Peer::None ? 0 : peer == Peer::Unnamed ? old_pages : 2;
+    Fixture f(root, model, spec, executor, 32, 2 * page_bytes, false,
+              (old_pages + peer_pages + 1 + bool(peer_pages)) * page_bytes);
     Cache cache(true, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
     auto lineage = std::make_shared<runtime::CheckpointGate>("lineage");
     auto replacement = same_gate ? lineage : std::make_shared<runtime::CheckpointGate>("unrelated");
+    if (peer_pages) {
+        // A non-catalog holder keeps the Host State block assigned. Even if C
+        // is evicted, only one Host KV block can be used for demotion.
+        auto anchor = f.seed(81);
+        q4::ContextDemand state;
+        state.add_state({.count = 1});
+        auto moves = f.s.plan_reclaim({&anchor, 1}, {}, state).demotions;
+        require(moves.size() == 1 && moves.front().host_bytes == state_bytes &&
+                f.s.start_demote(moves.front()) == runtime::ContextStart::Started,
+                "could not place the fixed Host State");
+        while (f.s.has_context_operation()) (void)f.s.poll();
+    }
     const auto newer = f.seed(73);
     q4::ContextDemand all;
     all.add_history(0, old_pages, Memory::Device, {}, 0);
@@ -385,12 +454,29 @@ void pressure_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
     f.grant(seq, n);
     const auto old = f.finish(seq);
     publish_endpoint(f, cache, {old}, f.prompt(n, 71), 1, lineage, "old", true);
-    publish_endpoint(f, cache, {newer}, f.prompt(3, 73), 2, replacement, "new", false);
+    auto store = std::make_shared<PeerStore>();
+    std::optional<q4::CheckpointHandle> b;
+    if (peer_pages) {
+        auto length = 64 * peer_pages - 1;
+        auto row = f.bind(length, 79, 0);
+        f.grant(row, length);
+        b = f.finish(row);
+        auto gate = peer == Peer::Unnamed ? nullptr : std::make_shared<runtime::CheckpointGate>("peer");
+        publish_endpoint(f, cache, {*b}, f.prompt(length, 79), 2, gate, "saved", bool(gate));
+        if (peer == Peer::Exact || peer == Peer::Pending) {
+            f.rank->memory[0].fill({});
+            (void)f.save(*b);
+            store->root = f.root;
+        }
+    }
+    publish_endpoint(f, cache, {newer}, f.prompt(3, 73), 3, replacement, "new", false);
 
     struct OverQuota final : runtime::PressureCheckpointHandler {
+        std::atomic<bool> peer_pending = false;
         bool allows_pressure_loss() const noexcept override { return false; }
         void save_before_eviction(std::span<runtime::PressureCheckpointVictim> victims) noexcept override {
             for (auto& v : victims) {
+                if (peer_pending && v.session_sha256 == "peer") continue;
                 v.outcome = runtime::PressureCheckpointOutcome::Settled;
                 v.reason = DurableReason::Quota;
             }
@@ -398,27 +484,62 @@ void pressure_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
         void invalidate_saved(std::string_view, std::string_view) noexcept override {}
     };
     std::binary_semaphore settled{0};
-    runtime::CheckpointPressure pressure([](auto&, const auto&) { return false; }, [&] { settled.release(); });
-    pressure.handler(std::make_shared<OverQuota>());
+    runtime::CheckpointPressure pressure([&](auto& proof, const auto& bound) {
+        auto reader = proof.reader();
+        auto set = codec::read_index(*reader, bound);
+        f.s.validate_checkpoint_import(set, *reader, bound);
+        return true;
+    }, [&] { settled.release(); });
+    auto handler = std::make_shared<OverQuota>();
+    handler->peer_pending = peer == Peer::Pending;
+    pressure.handler(handler);
+    pressure.oracle(store);
     cache.pressure = &pressure;
     runtime::CheckpointPressure::Selection selection(&pressure, 100, runtime::CheckpointPressure::Purpose::Admission);
-    require(cache.permit({&old, 1}).access == runtime::CheckpointAccess::Pending &&
-            settled.try_acquire_for(std::chrono::seconds(3)) &&
-            cache.permit({&old, 1}).access == runtime::CheckpointAccess::Protected,
-            "test did not reach terminal pressure denial without disk coverage");
-    auto base = f.prompt(n, 77);
+    auto base = f.prompt(peer == Peer::Unnamed ? n : n + 64 * peer_pages, 77);
     unsigned moves = 0;
-    auto cursor = cache.begin_reclaim(f.s);
+    auto cursor = cache.begin_reclaim(f.s, {}, {runtime::ReclaimPurpose::FreshAdmission, 100});
+    require(bind_after_reclaim(f, cache, cursor, base, {}, moves) == BindOutcome::Deferred &&
+            settled.try_acquire_for(std::chrono::seconds(3)), "live closure never reached its verifier");
+    std::vector<q4::CheckpointHandle> closure{old};
+    if (b && peer != Peer::Unnamed) closure.push_back(*b);
+    require(cache.permit(closure).access == runtime::CheckpointAccess::Protected,
+            "test did not reach the terminal pressure verdict on the selected closure");
     auto quote = bind_after_reclaim(f, cache, cursor, base, {}, moves);
-    require(quote == (same_gate ? BindOutcome::Deferred : BindOutcome::Refused) && !moves &&
+    if (peer == Peer::Unnamed) {
+        require(quote == BindOutcome::Bound && !moves && !f.s.valid_checkpoint(*b) &&
+                f.s.valid_checkpoint(old) && f.s.valid_checkpoint(newer) && lineage->tag == "old",
+                "unrelated Host settlement delayed the independent live root");
+        cache.resolve_candidate(replacement->digest, "new", stored);
+        return;
+    }
+    const bool promotable = same_gate && peer != Peer::Denied;
+    require(quote == (promotable ? BindOutcome::Deferred : BindOutcome::Refused) && !moves &&
+            !*store->guards && (!b || f.s.valid_checkpoint(*b)) &&
             f.s.valid_checkpoint(old) && f.s.valid_checkpoint(newer) && lineage->tag == "old" &&
-            cache.permit({&old, 1}).access == runtime::CheckpointAccess::Protected,
+            cache.permit(closure).access == runtime::CheckpointAccess::Protected,
             "terminal pressure denial either granted loss or hid viable settlement");
     cache.resolve_candidate(replacement->digest, "new", stored);
     auto actual = bind_after_reclaim(f, cache, cursor, base, {}, moves);
-    const bool bound = same_gate && stored;
+    const bool bound = promotable && stored;
+    if (same_gate && stored && b) {
+        require(actual == BindOutcome::Deferred && !*store->guards &&
+                f.s.valid_checkpoint(old) && f.s.valid_checkpoint(*b),
+                "promotion consumed B without checking the new live closure");
+        if (peer == Peer::Pending) {
+            // Drain the pending B-only consultation before changing its answer.
+            (void)pressure.permit({{"barrier", "marker"}});
+            require(settled.try_acquire_for(std::chrono::seconds(3)), "B-only consultation did not finish");
+            handler->peer_pending = false;
+            pressure.notified();
+            (void)cache.permit({&*b, 1});
+        }
+        require(settled.try_acquire_for(std::chrono::seconds(3)), "B did not produce independent coverage");
+        actual = bind_after_reclaim(f, cache, cursor, base, {}, moves);
+    }
     require(actual == (bound ? BindOutcome::Bound : BindOutcome::Refused) &&
-            f.s.valid_checkpoint(old) != bound && (!stored || f.s.valid_checkpoint(newer)),
+            f.s.valid_checkpoint(old) != bound && (!stored || f.s.valid_checkpoint(newer)) &&
+            (!b || (f.s.valid_checkpoint(*b) != bound && *store->guards == unsigned(bound))),
             "quota-denied name was released without replacement or survived real replacement");
 }
 
@@ -471,7 +592,7 @@ void native_settlement_geometries(const char* root, std::shared_ptr<const q4::Mo
                               "keep", true, true);
                     const auto n = 64 * bind_pages - 1;
                     auto base = f.prompt(n, 40);
-                    auto cursor = cache.begin_reclaim(f.s);
+                    auto cursor = cache.begin_reclaim(f.s, {}, {runtime::ReclaimPurpose::FreshAdmission, 100});
                     unsigned before_settlement = 0;
                     const auto result = bind_after_reclaim(f, cache, cursor, base, {}, before_settlement);
                     if (result == BindOutcome::Bound) break; // No settlement needed.
@@ -495,9 +616,15 @@ void native_settlement_geometries(const char* root, std::shared_ptr<const q4::Mo
     for (bool same_gate : {false, true})
         for (bool stored : {false, true}) {
             for (unsigned frontier : {3U, 63U, 67U})
-                takeover_geometry(root, model, spec, executor, frontier, same_gate, stored);
+                for (unsigned waiter : {0U, 99U, 101U})
+                    takeover_geometry(root, model, spec, executor, frontier, same_gate, stored, waiter);
             for (unsigned old_pages : {3U, 5U})
                 pressure_geometry(root, model, spec, executor, old_pages, same_gate, stored);
+            for (auto peer : {Peer::Exact, Peer::Pending, Peer::Denied})
+                pressure_geometry(root, model, spec, executor, 3, same_gate, stored, peer);
+            if (!same_gate)
+                for (unsigned pages : {2U, 3U})
+                    pressure_geometry(root, model, spec, executor, pages, false, stored, Peer::Unnamed);
         }
 
     // Fork a full native page. Reporting the deeper point's release *after* a
@@ -1192,6 +1319,16 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
     }
     if (name == "settled_pressure_refusal") {
         pressure_geometry(root, std::move(model), spec, executor, 5, true, true);
+        return;
+    }
+    if (name == "settled_takeover_younger_waiter") {
+        takeover_geometry(root, std::move(model), spec, executor, 3, true, true, 101);
+        return;
+    }
+    if (name == "settled_mixed_exact_proof" || name == "unrelated_settlement_alternative") {
+        bool mixed = name == "settled_mixed_exact_proof";
+        pressure_geometry(root, std::move(model), spec, executor, 3, mixed, true,
+                          mixed ? Peer::Exact : Peer::Unnamed);
         return;
     }
     if (name == "native_settlement_geometries") {

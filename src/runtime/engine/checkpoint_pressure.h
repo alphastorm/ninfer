@@ -33,6 +33,8 @@ struct CheckpointPermission {
         if (pins) retire(owner, std::move(pins));
     }
     CheckpointAccess access;
+    // Terminal facts only, never authority to spend a proof or an abandonment.
+    std::vector<CheckpointVictim> denied;
     std::shared_ptr<CheckpointProofPins> pins;
     void* owner = nullptr;
     void (*retire)(void*, std::shared_ptr<CheckpointProofPins>) noexcept = nullptr;
@@ -60,6 +62,7 @@ private:
         std::uint64_t revision = 0;
         std::optional<std::uint64_t> guard_retry;
         Proofs proofs;
+        Names denied;
         std::vector<Demand> waiters;
     };
 public:
@@ -136,11 +139,16 @@ public:
 
     CheckpointPermission permit(Names names) {
         if (names.empty()) return {};
-        if (!selection_) return {CheckpointAccess::Protected};
+        const auto unprovable = [&] {
+            CheckpointPermission result{CheckpointAccess::Protected};
+            result.denied = std::move(names);
+            return result;
+        };
+        if (!selection_) return unprovable();
         std::sort(names.begin(), names.end());
         names.erase(std::unique(names.begin(), names.end()), names.end());
         std::lock_guard lock(mutex_);
-        if (!handler_ && !oracle_) return {CheckpointAccess::Protected};
+        if (!handler_ && !oracle_) return unprovable();
         auto it = std::ranges::find_if(jobs_, [&](const auto& j) { return j->names == names; });
         if (it == jobs_.end()) {
             // Old plans cannot keep generations pinned after the owning RAM name disappears.
@@ -162,8 +170,12 @@ public:
             job.state = State::Queued;
             cv_.notify_one();
         }
-        if (job.state != State::Ready)
-            return {job.state == State::Protected ? CheckpointAccess::Protected : CheckpointAccess::Pending};
+        if (job.state == State::Protected) {
+            CheckpointPermission result{CheckpointAccess::Protected};
+            result.denied = job.denied;
+            return result;
+        }
+        if (job.state != State::Ready) return {CheckpointAccess::Pending};
         CheckpointPermission result;
         result.guards.reserve(job.proofs.size());
         for (const auto& proof : job.proofs) {
@@ -174,12 +186,19 @@ public:
                 if (job.guard_retry == revision_) {
                     job.state = handler_ ? State::Pending : State::Protected;
                     job.revision = revision_;
+                    if (!handler_) {
+                        // Oracle-only jobs have one proof per name in guard order.
+                        job.denied = {job.names[result.guards.size()]};
+                        result.denied = job.denied;
+                    }
                 } else {
                     job.guard_retry = revision_;
                     job.state = State::Queued;
                     cv_.notify_one();
                 }
-                return {job.state == State::Protected ? CheckpointAccess::Protected : CheckpointAccess::Pending};
+                result.guards.clear();
+                result.access = job.state == State::Protected ? CheckpointAccess::Protected : CheckpointAccess::Pending;
+                return result;
             }
             result.guards.push_back(std::move(guard));
         }
@@ -241,7 +260,8 @@ private:
                (v.outcome == PressureCheckpointOutcome::Abandoned && v.reason != DurableReason::None);
     }
     State resolve(const Names& names, const std::shared_ptr<PressureCheckpointHandler>& handler,
-                 const std::shared_ptr<const ReclaimableSessionOracle>& oracle, Proofs& out) {
+                 const std::shared_ptr<const ReclaimableSessionOracle>& oracle, Proofs& out,
+                 Names& denied) {
         std::vector<PressureCheckpointVictim> victims;
         victims.reserve(names.size());
         for (const auto& name : names)
@@ -251,9 +271,8 @@ private:
         bool pending = !std::ranges::all_of(victims, settled);
         for (std::size_t i = 0; i < victims.size(); ++i) {
             if (victims[i].outcome != PressureCheckpointOutcome::Settled) continue;
-            // A pending peer prevents release, not refusal. Only inspect proofs
-            // that could still change the closure verdict from Pending to Protected.
-            if (pending && victims[i].reason == DurableReason::None && oracle && handler) continue;
+            const bool terminal = !handler || !oracle || victims[i].reason != DurableReason::None;
+            if ((pending || !denied.empty()) && !terminal) continue;
             auto proof = oracle ? oracle->pin_recoverable(names[i].digest, names[i].tag) : nullptr;
             if (!proof || !verified(*proof, proof->limits())) {
                 // Invalidation can start a quota-limited replacement before it returns.
@@ -262,14 +281,17 @@ private:
                 // A terminal refusal is not permission, nor a promise of a later save.
                 // Independently proved current bytes can supersede it; otherwise reject
                 // this plan rather than parking resident work on a nonexistent producer.
-                if (!handler || !oracle || victims[i].reason != DurableReason::None) return State::Protected;
-                handler->invalidate_saved(names[i].digest, names[i].tag);
-                pending = true;
-            } else if (!pending) {
+                if (terminal) {
+                    denied.push_back(names[i]);
+                } else {
+                    handler->invalidate_saved(names[i].digest, names[i].tag);
+                    pending = true;
+                }
+            } else if (!pending && denied.empty()) {
                 out.push_back(std::move(proof));
             }
         }
-        return pending ? State::Pending : State::Ready;
+        return !denied.empty() ? State::Protected : pending ? State::Pending : State::Ready;
     }
     void run() noexcept {
         std::unique_lock lock(mutex_);
@@ -293,15 +315,17 @@ private:
             auto handler = handler_;
             auto oracle = oracle_;
             auto proofs = std::move(job->proofs);
+            Names denied;
             lock.unlock();
             proofs.clear(); // a failed current guard must not keep the previous attempt pinned
             auto verdict = handler ? State::Pending : State::Protected;
-            try { verdict = resolve(job->names, handler, oracle, proofs); } catch (...) {}
+            try { verdict = resolve(job->names, handler, oracle, proofs, denied); } catch (...) {}
             if (verdict != State::Ready) proofs.clear();
             lock.lock();
             const bool live = std::ranges::find(jobs_, job) != jobs_.end();
             if (live) {
                 job->proofs.swap(proofs);
+                job->denied.swap(denied);
                 job->state = verdict;
             }
             const bool wake = live && (verdict != State::Pending || job->revision != revision_);

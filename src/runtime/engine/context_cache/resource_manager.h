@@ -53,8 +53,9 @@ private:
     struct Owner;
     struct Settlement {
         const Owner* promoted = nullptr;
+        bool abandon = true;
         bool clears(const Owner& owner) const {
-            return promoted ? promoted->supersedes(owner) : owner.awaiting_store.has_value();
+            return promoted ? promoted->supersedes(owner) : abandon && owner.awaiting_store.has_value();
         }
     };
 
@@ -307,6 +308,7 @@ public:
         bool protected_named = false;
         bool settling_named = false;
         std::optional<Settlement> settlement; // Read-only projection; never a grant.
+        std::span<const OwnerToken> denied;
         // Only a native adapter supporting durable checkpoints needs a mutable
         // placement overlay. Its API deliberately cannot execute a transaction.
         template<class S> static auto view_type(int) -> decltype(std::declval<S&>().project_reclaim());
@@ -368,6 +370,7 @@ public:
             protected_named = false;
             settling_named = false;
             settlement.reset();
+            denied = {};
             view = nullptr;
             retained.reset();
             recovery.reset();
@@ -628,14 +631,24 @@ public:
     // it never writes projected grants back into the choice used by start_binding.
     std::optional<ContextAssessment> assess_settled_binding(
         const typename Evaluation::View& view, const Settlement& settlement, const Base& base,
-        const SourceChoice& choice, std::uint64_t request, const ResumeState* resume,
+        const SourceChoice& choice, ReclaimRights rights, const ResumeState* resume,
         auto&& assess) const {
         bool take_over, private_snapshot;
-        auto source = inspect_choice(view, base, choice, request, std::nullopt, resume, &settlement,
+        auto source = inspect_choice(view, base, choice, rights.request, std::nullopt, resume, &settlement,
                                      take_over, private_snapshot);
         if (!source) return {};
         auto placement = assess(*source);
         if (!placement.source_valid) return {};
+        if (!placement.assessment.feasible() && source->checkpoint && !waiting_.empty()) {
+            auto transfer = inspect_choice(view, base, choice, rights.request, rights, resume,
+                                           &settlement, take_over, private_snapshot);
+            if (transfer && (transfer->consume_source != source->consume_source ||
+                             transfer->retired_points != source->retired_points)) {
+                auto attempt = assess(*transfer);
+                if (attempt.source_valid && attempt.assessment.feasible())
+                    return std::move(attempt.assessment);
+            }
+        }
         return std::move(placement.assessment);
     }
 
@@ -1750,6 +1763,25 @@ public:
             return {};
         };
 
+        // A verifier refusal belongs to the exact live endpoint. Replan the remaining
+        // rights now, not after an unrelated callback. No verifier job is run in a quote.
+        std::vector<OwnerToken> denied_owners;
+        const auto authorize = [&](std::span<const Handle> handles) {
+            auto permission = permit(handles);
+            if (!permission.denied.empty()) {
+                // Use the live catalog's verifier identity, including any native
+                // publication witness. The quote needs only the affected owners.
+                std::vector<CheckpointVictim> names;
+                std::vector<OwnerToken> origins;
+                named_access(handles, true, &names, {}, {}, &origins);
+                for (std::size_t i = 0; i < names.size(); ++i) {
+                    if (std::ranges::find(permission.denied, names[i]) != permission.denied.end() &&
+                        std::ranges::find(denied_owners, origins[i]) == denied_owners.end())
+                        denied_owners.push_back(origins[i]);
+                }
+            }
+            return permission;
+        };
         const auto trial = [&](auto& view, ReclaimCursor& cursor, const ContextAssessment& current,
                                const ContextAssessment& target_assessment, bool use_watermark,
                                Evaluation& evaluation) -> std::optional<ReclaimProgress> {
@@ -2175,7 +2207,7 @@ public:
                         cursor.ledger->accept(changed, action.host_victims, quote.loss_after, quote.action_cost, quote.budgeted);
                         return ReclaimProgress::Changed;
                     }
-                    auto permission = permit(action.host_victims);
+                    auto permission = authorize(action.host_victims);
                     if (!permission)
                         return permission.access == CheckpointAccess::Pending ? ReclaimProgress::Deferred
                                                                               : ReclaimProgress::Protected;
@@ -2213,7 +2245,7 @@ public:
             }
             if (retry_plan || (use_watermark && touches_named(selection.handles(), evaluation.settlement))) return {};
             if (evaluation.settlement) return ReclaimProgress::Deferred;
-            auto permission = permit(selection.handles());
+            auto permission = authorize(selection.handles());
             if (!permission)
                 return permission.access == CheckpointAccess::Pending ? ReclaimProgress::Deferred
                                                                       : ReclaimProgress::Protected;
@@ -2226,15 +2258,18 @@ public:
                 Evaluation watermark{.cursor = &cursor};
                 if (auto progress = trial(session, cursor, current, *watermark_assessment, true, watermark)) return *progress;
             }
-            Evaluation actual{.cursor = &cursor};
-            if (auto progress = trial(session, cursor, current, current, false, actual)) {
+            for (;;) {
+                Evaluation actual{.cursor = &cursor, .denied = denied_owners};
+                const auto prior = denied_owners.size();
+                auto progress = trial(session, cursor, current, current, false, actual);
+                settling = actual.settling_named;
+                protected_named = actual.protected_named;
+                if (!progress) break;
                 if (*progress != ReclaimProgress::Protected) return *progress;
-                // This plan may not consume the current name. A response callback
-                // is an independent producer; it does not grant pressure-only loss.
                 denied = true;
+                if (prior == denied_owners.size()) return ReclaimProgress::Protected;
             }
-            settling = actual.settling_named;
-            protected_named = denied || actual.protected_named;
+            protected_named |= denied;
         }
         const auto could_fit = [&](const Owner* promoted) {
             if constexpr (requires { session.project_reclaim(); }) {
@@ -2242,7 +2277,12 @@ public:
                 const Settlement settlement{promoted};
                 auto need = replan ? replan(view, settlement) : std::optional(current);
                 if (!need || need->impossible() || need->waiting()) return false;
-                if (need->feasible()) return true;
+                if (need->feasible()) {
+                    // A revoking bind that already fits is the live fallback, not a
+                    // reason to sleep. No physical move has been quoted at this point.
+                    auto unchanged = replan(view, Settlement{.abandon = false});
+                    return !unchanged || !unchanged->feasible();
+                }
                 prepare_ledger(session, cursor);
                 ReclaimCursor decision{.victims = cursor.victims, .owners = cursor.owners,
                     .admission = cursor.admission, .id = cursor.id,
@@ -2251,7 +2291,8 @@ public:
                     .rights = cursor.rights, .protected_points = cursor.protected_points};
                 do {
                     const auto step = [&](const ContextAssessment& target, bool watermark) {
-                        Evaluation projected{.cursor = &decision, .settlement = settlement, .view = &view};
+                        Evaluation projected{.cursor = &decision, .settlement = settlement,
+                                             .denied = denied_owners, .view = &view};
                         return trial(view, decision, *need, target, watermark, projected);
                     };
                     std::optional<ReclaimProgress> progress;
@@ -2267,7 +2308,8 @@ public:
             } else {
                 // Without a durable move adapter the only quotable settlement is
                 // a complete direct release; never enter native execution for it.
-                Evaluation projection{.cursor = &cursor, .settlement = Settlement{promoted}};
+                Evaluation projection{.cursor = &cursor, .settlement = Settlement{promoted},
+                                      .denied = denied_owners};
                 const auto plan = session.plan_releases(allowed, excluded, current.demand);
                 const std::array<const Admission*, 1> admissions{cursor.admission ? &*cursor.admission : nullptr};
                 ReclaimSelection<ResourceManager> selection(*this, session, current, cursor, projection,
@@ -2280,7 +2322,7 @@ public:
             }
             return true;
         };
-        const bool check_abandonment = settling || ((denied || named_source) &&
+        const bool check_abandonment = settling || (named_source &&
             std::ranges::any_of(owners_, [](const auto& o) { return o.awaiting_store.has_value(); }));
         const bool check_promotion = (protected_named || named_source) && !cursor.admission &&
                                      cursor.rights.purpose != ReclaimPurpose::OptionalWrite;
@@ -2375,7 +2417,9 @@ private:
     // actual permission always uses the current names.
     CheckpointAccess named_access(std::span<const Handle> handles, bool can_prove,
                                   std::vector<CheckpointVictim>* names = nullptr,
-                                  const std::optional<Settlement>& projection = {}) const {
+                                  const std::optional<Settlement>& projection = {},
+                                  std::span<const OwnerToken> denied = {},
+                                  std::vector<OwnerToken>* origins = nullptr) const {
         auto access = CheckpointAccess::Granted;
         for (auto h : handles) {
             const auto refs = references_.find(h);
@@ -2383,6 +2427,8 @@ private:
             for (auto id : refs->second.owners) {
                 const auto& owner = *find_owner(id);
                 if (!owner.gate || (projection && projection->clears(owner))) continue;
+                if (std::ranges::find(denied, id) != denied.end()) return CheckpointAccess::Protected;
+                if (origins && !owner.awaiting_store) origins->push_back(id);
                 if (owner.awaiting_store) access = CheckpointAccess::Pending;
                 else if (!can_prove) return CheckpointAccess::Protected;
                 else if (names) {

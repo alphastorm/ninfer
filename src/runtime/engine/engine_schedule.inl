@@ -907,7 +907,7 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                         resources_.begin_reclaim(*instance_.session, std::nullopt, rights));
                 const auto replan = [&](const auto& view, const auto& settlement) {
                     return resources_.assess_settled_binding(
-                        view, settlement, *request->base_plan, choice, request->id,
+                        view, settlement, *request->base_plan, choice, rights,
                         restoring ? &*request->suspended : nullptr, [&](const auto& source) {
                             return binding(source, [&](auto&&... args) { return view.assess_binding(args...); });
                         });

@@ -122,7 +122,7 @@ public:
                 if (index_.contains(h)) groups_[component(h)].private_proof = true;
         }
         candidates_.reserve(releases.size());
-        const bool allow_named = !evaluation.settlement && (evaluation.external_proof || policy.can_prove_named());
+        const bool allow_named = evaluation.external_proof || policy.can_prove_named();
         for (const auto& release : releases) {
             Candidate candidate;
             candidate.allowed =
@@ -131,10 +131,12 @@ public:
                     return Policy::contains(excluded, h) ||
                            Policy::contains(cursor.protected_points, h);
                 });
-            if (candidate.allowed && !allow_named) {
-                const auto access = policy.named_access(release.sources, false, nullptr, evaluation.settlement);
+            if (candidate.allowed && (!allow_named || evaluation.settlement || !evaluation.denied.empty())) {
+                const auto access = policy.named_access(release.sources, allow_named, nullptr,
+                                                        evaluation.settlement, evaluation.denied);
                 const bool settling = access == CheckpointAccess::Pending;
-                candidate.allowed = access == CheckpointAccess::Granted;
+                candidate.allowed = access == CheckpointAccess::Granted ||
+                                    (settling && allow_named && !evaluation.settlement);
                 if (!candidate.allowed) {
                     auto& blocked = settling ? evaluation.settling_named : evaluation.protected_named;
                     if (!blocked) {
