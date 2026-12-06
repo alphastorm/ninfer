@@ -1176,6 +1176,10 @@ class Exploration {
     void check_room() {
         // After retirement the old weak entry must not displace even the 64th
         // producer. Park 63 other names, then admit the independent last one.
+        // verify() signals on entry to the fence's save; that producer itself
+        // still occupies a slot until the coordinator installs its terminal answer.
+        observer.await(*service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing,
+                       "fence", std::to_string(engine->fences));
         block_slots = true;
         const auto waiting_tag = "waiting-" + std::to_string(++fences);
         std::array<std::string, 63> keys;
