@@ -381,6 +381,7 @@ public:
         std::optional<CheckpointRole> source_role;
         OwnerToken owner           = 0;
         std::uint64_t shared_entry = 0;
+        bool takeover_eligible     = false; // request/scope eligibility, before checking live names
         bool take_over             = false;
         bool private_snapshot      = false;
         std::optional<OwnerToken> resume_owner;
@@ -454,7 +455,7 @@ public:
                     result.push_back(
                         {.source            = Source{.checkpoint = handle},
                          .owner             = owner.token,
-                         .take_over         = take,
+                         .takeover_eligible = take,
                          .resume_owner      = own_resume,
                          .session_hint      = owner.session && owner.session == advice.session_key,
                          .publication_order = owner.publication_order,
@@ -478,7 +479,7 @@ public:
                 }
                 result.push_back({.source            = Source{.checkpoint = handle},
                                   .owner             = *own_resume,
-                                  .take_over         = true,
+                                  .takeover_eligible = true,
                                   .resume_owner      = own_resume,
                                   .publication_order = find_owner(*own_resume)->publication_order,
                                   .ordinal           = *own_resume});
@@ -616,18 +617,45 @@ public:
                                       std::uint64_t request                   = 0,
                                       std::optional<ReclaimRights> revocation = std::nullopt,
                                       const ResumeState* resume               = nullptr) {
+        auto source = inspect_choice(session, base, choice, request, revocation, resume, nullptr,
+                                     choice.take_over, choice.private_snapshot);
+        if (!source) return false;
+        choice.source = std::move(*source);
+        return true;
+    }
+
+    // The quote borrows only the source identity and request eligibility. In particular,
+    // it never writes projected grants back into the choice used by start_binding.
+    std::optional<ContextAssessment> assess_settled_binding(
+        const typename Evaluation::View& view, const Settlement& settlement, const Base& base,
+        const SourceChoice& choice, std::uint64_t request, const ResumeState* resume,
+        auto&& assess) const {
+        bool take_over, private_snapshot;
+        auto source = inspect_choice(view, base, choice, request, std::nullopt, resume, &settlement,
+                                     take_over, private_snapshot);
+        if (!source) return {};
+        auto placement = assess(*source);
+        if (!placement.source_valid) return {};
+        return std::move(placement.assessment);
+    }
+
+private:
+    std::optional<Source> inspect_choice(auto& session, const Base& base, const SourceChoice& choice,
+                                        std::uint64_t request, std::optional<ReclaimRights> revocation,
+                                        const ResumeState* resume, const Settlement* settlement,
+                                        bool& take_over, bool& private_snapshot) const {
         const auto selected = choice.source.checkpoint;
-        if (selected && !session.valid_checkpoint(*selected)) { return false; }
-        auto* owner = find_owner(choice.owner);
-        if (owner && !owner->visible(base.context_cache())) return false;
+        if (selected && !session.valid_checkpoint(*selected)) return {};
+        const auto* owner = find_owner(choice.owner);
+        if (owner && !owner->visible(base.context_cache())) return {};
         if (const auto* shared = find_shared(choice.shared_entry);
-            shared && shared->scope != base.context_cache().shared_reuse_scope) return false;
-        if (choice.take_over && (!owner || owner->gate || owner->publication_order != choice.publication_order ||
-                                 (owner->active && choice.resume_owner != choice.owner))) {
-            choice.take_over = false;
-        }
+            shared && shared->scope != base.context_cache().shared_reuse_scope) return {};
+        take_over = choice.takeover_eligible && owner &&
+                    (!owner->gate || (settlement && settlement->clears(*owner))) &&
+                    owner->publication_order == choice.publication_order &&
+                    (!owner->active || choice.resume_owner == choice.owner);
         std::vector<Handle> retired;
-        if (choice.take_over && selected && owner) {
+        if (take_over && selected) {
             const auto source = session.checkpoint_metadata(*selected);
             // A newer publication can supersede the RAM name before the old writer
             // returns. A fork may run now, but its cancellation must not release the
@@ -637,12 +665,12 @@ public:
                 const auto summary =
                     point.handle == *selected ? source : session.checkpoint_metadata(point.handle);
                 if (summary.leased) {
-                    choice.take_over = false;
+                    take_over = false;
                     retired.clear();
                     break;
                 }
                 if (summary.frontier > source.frontier &&
-                    consumable(point.handle, owner->token, request, revocation)) {
+                    consumable(point.handle, owner->token, request, revocation, settlement)) {
                     retired.push_back(point.handle);
                 }
             }
@@ -654,22 +682,20 @@ public:
             carried = waiting->choice.source.private_points;
             std::erase_if(carried, [&](auto point) { return !contains(waiting->held, point); });
         }
-        const auto private_owner =
-            choice.resume_owner.value_or(choice.take_over ? choice.owner : 0);
-        const bool private_snapshot = resume && selected && resume->snapshot_handle() == selected;
+        const auto private_owner = choice.resume_owner.value_or(take_over ? choice.owner : 0);
+        private_snapshot = resume && selected && resume->snapshot_handle() == selected;
         const bool consume = selected && (private_snapshot || consumable(*selected, private_owner,
-                                                                         request, revocation));
+                                                                         request, revocation, settlement));
         auto inspected     = session.inspect_source(base, selected, consume, carried, retired,
                                                     choice.source.placement, resume);
-        if (!inspected) { return false; }
+        if (!inspected) return {};
         inspected->take_private =
             std::all_of(inspected->private_points.begin(), inspected->private_points.end(),
-                        [&](auto point) { return consumable(point, private_owner, request); });
-        choice.source           = std::move(*inspected);
-        choice.private_snapshot = private_snapshot;
-        return true;
+                        [&](auto point) { return consumable(point, private_owner, request, {}, settlement); });
+        return inspected;
     }
 
+public:
     void retain_source(Session& session, std::uint64_t request, const SourceChoice& choice) {
         std::vector<Handle> held;
         if (choice.source.checkpoint && !choice.private_snapshot) {
@@ -1672,7 +1698,8 @@ public:
 
     // Borrowed for this synchronous decision only. Execution-unit demands are fixed;
     // a binding must instead be priced from the ownership left by each move.
-    using BindingReplan = std::function<ContextAssessment(const typename Evaluation::View&)>;
+    using BindingReplan = std::function<std::optional<ContextAssessment>(
+        const typename Evaluation::View&, const Settlement&)>;
 
     [[nodiscard]] ReclaimProgress reclaim(Session& session, const ContextAssessment& assessment,
                                           std::span<const Handle> excluded, ReclaimCursor& cursor,
@@ -1684,7 +1711,10 @@ public:
         if (current.ready()) return ReclaimProgress::Retry;
         if (current.requires_maintenance()) return maintain(session, current, cursor);
         if (current.waiting()) return ReclaimProgress::Deferred;
-        if (current.impossible()) return ReclaimProgress::Blocked;
+        // The selected checkpoint is excluded from victim selection. Clearing its
+        // name can still change the demand itself (a Fork can become a Move).
+        const bool named_source = replan && touches_named(excluded);
+        if (current.impossible() && !named_source) return ReclaimProgress::Blocked;
         prune(session);
         std::vector<Handle> allowed, all_host_allowed;
         const auto referenced = referenced_handles(session);
@@ -2190,16 +2220,21 @@ public:
             commit_release(session, selection.handles(), cursor, selection.loss());
             return ReclaimProgress::Changed;
         };
-        if (auto watermark_assessment = watermark_for(session, current)) {
-            Evaluation watermark{.cursor = &cursor};
-            if (auto progress = trial(session, cursor, current, *watermark_assessment, true, watermark)) return *progress;
-        }
-        bool settling, protected_named;
-        {
+        bool settling = false, protected_named = false, denied = false;
+        if (!current.impossible()) {
+            if (auto watermark_assessment = watermark_for(session, current)) {
+                Evaluation watermark{.cursor = &cursor};
+                if (auto progress = trial(session, cursor, current, *watermark_assessment, true, watermark)) return *progress;
+            }
             Evaluation actual{.cursor = &cursor};
-            if (auto progress = trial(session, cursor, current, current, false, actual)) return *progress;
+            if (auto progress = trial(session, cursor, current, current, false, actual)) {
+                if (*progress != ReclaimProgress::Protected) return *progress;
+                // This plan may not consume the current name. A response callback
+                // is an independent producer; it does not grant pressure-only loss.
+                denied = true;
+            }
             settling = actual.settling_named;
-            protected_named = actual.protected_named;
+            protected_named = denied || actual.protected_named;
         }
         const auto could_fit = [&](const Owner* promoted) {
             if constexpr (requires { session.project_reclaim(); }) {
@@ -2209,22 +2244,24 @@ public:
                     .ledger = std::make_unique<Ledger>(session, *cursor.ledger),
                     .ledger_catalog_revision = cursor.ledger_catalog_revision,
                     .rights = cursor.rights, .protected_points = cursor.protected_points};
-                auto need = current;
-                while (!need.feasible()) {
-                    if (need.impossible() || need.waiting()) return false;
+                const Settlement settlement{promoted};
+                auto need = replan ? replan(view, settlement) : std::optional(current);
+                while (need && !need->feasible()) {
+                    if (need->impossible() || need->waiting()) return false;
                     const auto step = [&](const ContextAssessment& target, bool watermark) {
-                        Evaluation projected{.cursor = &decision, .settlement = Settlement{promoted}, .view = &view};
-                        return trial(view, decision, need, target, watermark, projected);
+                        Evaluation projected{.cursor = &decision, .settlement = settlement, .view = &view};
+                        return trial(view, decision, *need, target, watermark, projected);
                     };
                     std::optional<ReclaimProgress> progress;
-                    if (auto wm = watermark_for(view, need)) progress = step(*wm, true);
-                    if (!progress) progress = step(need, false);
+                    if (auto wm = watermark_for(view, *need)) progress = step(*wm, true);
+                    if (!progress) progress = step(*need, false);
                     if (!progress) return false;
                     // Direct retirement is quoted only for a complete placement. Each
                     // other step dropped a Device or redundant Host replica in this view.
                     if (*progress == ReclaimProgress::Deferred) break;
-                    need = replan ? replan(view) : view.assess(current.demand);
+                    need = replan ? replan(view, settlement) : std::optional(view.assess(current.demand));
                 }
+                if (!need) return false;
             } else {
                 // Without a durable move adapter the only quotable settlement is
                 // a complete direct release; never enter native execution for it.
@@ -2242,8 +2279,10 @@ public:
             waiting_for_checkpoint = true;
             return true;
         };
-        if (settling && could_fit(nullptr)) return ReclaimProgress::Deferred;
-        if (protected_named && !cursor.admission && cursor.rights.purpose != ReclaimPurpose::OptionalWrite) {
+        if ((settling || ((denied || named_source) &&
+                          std::ranges::any_of(owners_, [](const auto& o) { return o.awaiting_store.has_value(); }))) &&
+            could_fit(nullptr)) return ReclaimProgress::Deferred;
+        if ((protected_named || named_source) && !cursor.admission && cursor.rights.purpose != ReclaimPurpose::OptionalWrite) {
             for (const auto& owner : owners_)
                 if (owner.awaiting_store && owner.can_promote() && could_fit(&owner))
                     return ReclaimProgress::Deferred;
@@ -2291,10 +2330,11 @@ private:
     }
 
     bool consumable(Handle handle, OwnerToken owner, std::uint64_t request,
-                    std::optional<ReclaimRights> revocation = std::nullopt) const {
+                    std::optional<ReclaimRights> revocation = std::nullopt,
+                    const Settlement* settlement = nullptr) const {
         std::size_t allowed = 0;
         if (const auto* entry = find_owner(owner)) {
-            if (entry->gate) return false;
+            if (entry->gate && !(settlement && settlement->clears(*entry))) return false;
             allowed = std::count_if(entry->points.begin(), entry->points.end(),
                                     [&](const auto& point) { return point.handle == handle; });
         }
@@ -2528,6 +2568,11 @@ private:
     }
 
     Shared* find_shared(std::uint64_t ordinal) {
+        const auto found = shared_lookup_.find(ordinal);
+        return found == shared_lookup_.end() ? nullptr : &*found->second;
+    }
+
+    const Shared* find_shared(std::uint64_t ordinal) const {
         const auto found = shared_lookup_.find(ordinal);
         return found == shared_lookup_.end() ? nullptr : &*found->second;
     }

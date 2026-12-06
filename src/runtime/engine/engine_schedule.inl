@@ -399,7 +399,7 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
                                               const typename ResourceManagement::BindingReplan& replan) {
     if (assessment.ready()) return ReclaimProgress::Retry;
     if (assessment.waiting()) return ReclaimProgress::Deferred;
-    if (assessment.impossible()) return ReclaimProgress::Blocked;
+    if (assessment.impossible() && !replan) return ReclaimProgress::Blocked;
     if (checkpoint_boundary()) return ReclaimProgress::Deferred;
     if (instance_.session->reclaim_capture_reservation(assessment)) {
         request_admission_check();
@@ -905,10 +905,12 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                 if (!decision.reclaim)
                     decision.reclaim.emplace(
                         resources_.begin_reclaim(*instance_.session, std::nullopt, rights));
-                const auto replan = [&](const auto& view) {
-                    return binding(choice.source, [&](auto&&... args) {
-                        return view.assess_binding(args...).assessment;
-                    });
+                const auto replan = [&](const auto& view, const auto& settlement) {
+                    return resources_.assess_settled_binding(
+                        view, settlement, *request->base_plan, choice, request->id,
+                        restoring ? &*request->suspended : nullptr, [&](const auto& source) {
+                            return binding(source, [&](auto&&... args) { return view.assess_binding(args...); });
+                        });
                 };
                 const auto reclaimed = reclaim(assessment, restoring, excluded, &*decision.reclaim, replan);
                 if (reclaimed == ReclaimProgress::Transferring) return true;
