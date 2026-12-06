@@ -8,19 +8,27 @@ import sys
 
 def public_methods(header, cls):
     source = re.sub(r"//[^\n]*|/\*.*?\*/", "", header.read_text(), flags=re.S)
-    body = re.search(rf"class {cls}\b[^;{{]*{{\s*public:(.*?)private:", source, re.S)[1]
+    body = source[re.search(rf"\bclass {cls}\b[^;{{]*{{", source).end():]
     # One public declaration at a time. Inline bodies end declarations too;
     # default arguments, including {} and function signatures, do not.
     names = []
+    public = False
     start = parens = braces = 0
     for i, ch in enumerate(body):
+        if not parens and not braces:
+            if ch == "}":
+                break
+            if ch == ":" and (access := body[start:i].strip()) in {"public", "private", "protected"}:
+                public = access == "public"
+                start = i + 1
+                continue
         parens += (ch == "(") - (ch == ")")
         braces += (ch == "{") - (ch == "}")
         if parens or braces or ch not in ";}":
             continue
         decl = body[start:i + 1].strip()
         start = i + 1
-        if decl.startswith(("using ", "class ")) or decl == ";":
+        if not public or decl.startswith(("using ", "class ", "struct ")) or decl == ";":
             continue
         match = re.search(r"(~?\w+)\s*\(", decl)
         if not match:
