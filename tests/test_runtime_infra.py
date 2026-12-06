@@ -337,6 +337,35 @@ class LifecycleCostTable(unittest.TestCase):
                     with self.assertRaisesRegex(LifecycleError, reason):
                         lifecycle.verify_container_configuration(config, row)
 
+    def test_start_refuses_aliased_writable_pin_mount(self):
+        self.stage()
+        directory = self.table.parent
+        self.table = Path(f"/{self.table}")
+        self.config()
+        raw = json.loads(self.path.read_text())
+        for field, source in (("request_log_dir", directory), ("checkpoint_dir", directory.parent)):
+            with self.subTest(field=field):
+                self.path.write_text(json.dumps({**raw, field: str(source)}))
+                identity = self.identity(load_config(self.path))
+                expected = [part for key, value in dataclasses.asdict(identity).items()
+                            for part in ("--expect-" + key.replace("_", "-"), value)]
+                launch = lifecycle.create_parser().parse_args(["start", "--config", str(self.path), *expected])
+                with (
+                    mock.patch.object(lifecycle.shutil, "which", return_value="docker"),
+                    mock.patch.multiple(
+                        lifecycle, inspect_container=lambda _: None,
+                        require_gpu_idle=lambda: None, port_is_open=lambda _: False,
+                        image_id=lambda _: identity.image_id,
+                        image_binary_sha256=lambda _: identity.binary_sha256,
+                    ),
+                    mock.patch.object(lifecycle, "docker", side_effect=AssertionError(
+                        "docker run reached with overlapping writable and read-only mounts"
+                    )) as docker,
+                    self.assertRaisesRegex(LifecycleError, "separate from writable mounts"),
+                ):
+                    launch.handler(launch)
+                docker.assert_not_called()
+
     def test_adaptive_first_install_and_restart_do_not_substitute_bytes(self):
         strict = self.config()
         config = self.config(adaptive=True)
@@ -384,6 +413,33 @@ class LifecycleCostTable(unittest.TestCase):
             lifecycle.verify_spec_cost_table(config, prepare=True)
         self.assertFalse(self.table.parent.exists())
         self.assertEqual(stat.S_IMODE(ancestor.stat().st_mode), 0o770)
+
+    def test_adaptive_pin_validates_concurrent_directory_creation(self):
+        mkdir = Path.mkdir
+        for leaf in (False, True):
+            for mode in (0o750, 0o770):
+                with self.subTest(leaf=leaf, mode=oct(mode)):
+                    self.table = self.root / f"prices-{leaf}-{mode:o}" / self.digest / "table.json"
+                    config = self.config(adaptive=True)
+                    directory = self.table.parent
+                    winner = directory if leaf else directory.parent
+
+                    def interleave(path, *args, **kwargs):
+                        if path == winner:
+                            mkdir(path)
+                            path.chmod(mode)
+                        return mkdir(path, *args, **kwargs)
+
+                    with mock.patch.object(Path, "mkdir", interleave):
+                        if mode == 0o770:
+                            with self.assertRaisesRegex(LifecycleError, "externally writable"):
+                                lifecycle.verify_spec_cost_table(config, prepare=True)
+                        else:
+                            lifecycle.verify_spec_cost_table(config, prepare=True)
+                            self.assertTrue(directory.is_dir())
+                    self.assertEqual(stat.S_IMODE(winner.stat().st_mode), mode)
+                    if not leaf and mode == 0o770:
+                        self.assertFalse(directory.exists())
 
     def test_adaptive_pin_does_not_mask_host_io_failure(self):
         self.stage()

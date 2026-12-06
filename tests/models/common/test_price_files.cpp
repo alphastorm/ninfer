@@ -5,6 +5,7 @@
 
 #include <cerrno>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <new>
 #include <system_error>
@@ -17,6 +18,8 @@ using durable_test::write;
 constexpr disk::VolumeUuid uuid{0x31, 0x82, 0x1c, 0x08, 0xa9, 0xff, 0x19, 0x88,
                                 0x41, 0x56, 0x39, 0xed, 0x21, 0x2b, 0x19, 0xc1};
 int build_fstat_error = 0;
+std::string_view faulting_sysfs_attribute;
+int sysfs_read_error = 0;
 
 void build_io_failure_stays_fatal() {
     using namespace ninfer;
@@ -55,6 +58,18 @@ extern "C" int __wrap_fstat(int fd, struct stat* st) {
     const int rc = __real_fstat(fd, st);
     if (!rc && S_ISREG(st->st_mode)) st->st_dev ^= 1;
     return rc;
+}
+
+// Keep the open successful and let libc surface a kernel-style stream read error.
+extern "C" std::FILE* __real_fopen(const char*, const char*);
+extern "C" std::FILE* __wrap_fopen(const char* path, const char* mode) {
+    if (faulting_sysfs_attribute != path) return __real_fopen(path, mode);
+    cookie_io_functions_t operations{};
+    operations.read = [](void* cookie, char*, std::size_t) -> ssize_t {
+        errno = *static_cast<const int*>(cookie);
+        return -1;
+    };
+    return ::fopencookie(&sysfs_read_error, mode, operations);
 }
 
 // 6.6 kernel UAPI: no generic UUID query, ext4 returns 16 bytes following
@@ -119,7 +134,30 @@ int main() {
             refused();
             std::filesystem::remove(device / stack);
         }
-        std::filesystem::remove(device / "device/wwid");
+        const auto scsi_wwid = device / "device/wwid";
+        const auto disk_wwid = device / "wwid";
+        faulting_sysfs_attribute = scsi_wwid.c_str();
+        sysfs_read_error = EINVAL;
+        refused();
+        write(disk_wwid, "naa.alternate\n");
+        check(disk::block_identity(after) == "naa.alternate/sector:2048",
+              "SCSI identity refusal discarded the block WWID");
+        const auto fatal_wwid = [&](const std::filesystem::path& attribute, int code) {
+            faulting_sysfs_attribute = attribute.c_str();
+            sysfs_read_error = code;
+            try { (void)disk::block_identity(after); }
+            catch (const std::system_error& error) {
+                check(error.code() == std::error_code(code, std::generic_category()),
+                      "WWID read lost its system error");
+                return;
+            }
+            throw std::runtime_error("unexpected WWID read failure was accepted");
+        };
+        fatal_wwid(disk_wwid, EINVAL);
+        std::filesystem::remove(disk_wwid);
+        fatal_wwid(scsi_wwid, EIO);
+        faulting_sysfs_attribute = {};
+        std::filesystem::remove(scsi_wwid);
         refused();
     });
 }

@@ -509,9 +509,35 @@ def validate_bind_path(path: Path, field: str, *, directory: bool) -> None:
         raise LifecycleError(f"failed to validate {field}") from error
 
 
-def prepare_private_bind_directory(path: Path, field: str) -> None:
-    if path.exists() or path.is_symlink():
-        validate_bind_path(path, field, directory=True)
+def prepare_private_bind_directory(
+    path: Path, field: str, *, tighten_existing: bool = True
+) -> None:
+    missing = []
+    ancestor = path
+    while not ancestor.exists() and not ancestor.is_symlink():
+        missing.append(ancestor)
+        ancestor = ancestor.parent
+
+    created_leaf = False
+    if missing:
+        validate_bind_path(ancestor, f"{field} ancestor", directory=True)
+        try:
+            for component in reversed(missing):
+                try:
+                    component.mkdir(mode=0o700)
+                except FileExistsError:
+                    validate_bind_path(component, field, directory=True)
+                else:
+                    # A restrictive umask can also remove owner permissions.
+                    component.chmod(0o700)
+                    created_leaf = component == path
+        except OSError as error:
+            raise LifecycleError(f"failed to create {field}") from error
+
+    validate_bind_path(path, field, directory=True)
+    if path.lstat().st_uid != os.geteuid():
+        fail(f"{field} must be owned by the lifecycle user")
+    if tighten_existing and not created_leaf:
         try:
             descriptor = os.open(
                 path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -522,23 +548,6 @@ def prepare_private_bind_directory(path: Path, field: str) -> None:
                 os.close(descriptor)
         except OSError as error:
             raise LifecycleError(f"failed to prepare {field}") from error
-    else:
-        missing = [path]
-        ancestor = path.parent
-        while not ancestor.exists() and not ancestor.is_symlink():
-            missing.append(ancestor)
-            ancestor = ancestor.parent
-        validate_bind_path(ancestor, f"{field} ancestor", directory=True)
-        try:
-            for component in reversed(missing):
-                component.mkdir(mode=0o700)
-                # A restrictive umask can also remove owner permissions.
-                component.chmod(0o700)
-        except OSError as error:
-            raise LifecycleError(f"failed to create {field}") from error
-    validate_bind_path(path, field, directory=True)
-    if path.lstat().st_uid != os.geteuid():
-        fail(f"{field} must be owned by the lifecycle user")
 
 
 def validate_secret_file(path: Path | None) -> None:
@@ -556,21 +565,30 @@ def validate_secret_file(path: Path | None) -> None:
         fail("api_key_file must contain one non-empty line")
 
 
+def resolved_mount_source(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError) as error:
+        raise LifecycleError("failed to resolve lifecycle mount source") from error
+
+
 def verify_spec_cost_table(config: RuntimeConfig, *, prepare: bool = False) -> None:
     table = config.spec_cost_table
     if table is None:
         return
     directory = table.path.parent
+    pin_source = resolved_mount_source(directory)
     for writable in (config.request_log_dir, config.checkpoint_dir):
         if writable is not None:
-            writable = writable.resolve()
-            if directory.is_relative_to(writable) or writable.is_relative_to(directory):
+            writable_source = resolved_mount_source(writable)
+            if pin_source.is_relative_to(writable_source) or writable_source.is_relative_to(pin_source):
                 fail("spec_cost_table must be separate from writable mounts")
-    if prepare and table.on_refusal == "adaptive" and not directory.exists():
-        prepare_private_bind_directory(directory, "spec_cost_table directory")
-    validate_bind_path(directory, "spec_cost_table directory", directory=True)
-    if directory.lstat().st_uid != os.geteuid():
-        fail("spec_cost_table directory must be owned by the lifecycle user")
+    if prepare and table.on_refusal == "adaptive":
+        prepare_private_bind_directory(directory, "spec_cost_table directory", tighten_existing=False)
+    else:
+        validate_bind_path(directory, "spec_cost_table directory", directory=True)
+        if directory.lstat().st_uid != os.geteuid():
+            fail("spec_cost_table directory must be owned by the lifecycle user")
     try:
         if any(entry.name != _SPEC_COST_FILENAME for entry in directory.iterdir()):
             fail("spec_cost_table directory must contain only the table")

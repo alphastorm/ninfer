@@ -31,10 +31,11 @@ inline bool backing_exists(const std::filesystem::path& path, const char* refusa
 }
 
 inline std::optional<std::string_view> backing_attribute(const std::filesystem::path& path,
-                                                         price_profile::ProbeLine& line) {
+                                                         price_profile::ProbeLine& line,
+                                                         int unavailable_read_errno = 0) {
     constexpr auto operation = "read Disk PLE sysfs attribute";
     auto file = price_profile::open_probe_file(path.c_str(), operation);
-    return file ? line.read(file.get(), operation) : std::nullopt;
+    return file ? line.read(file.get(), operation, unavailable_read_errno) : std::nullopt;
 }
 
 inline std::string_view backing_word(std::string_view& value) {
@@ -78,8 +79,10 @@ inline std::string block_identity(const std::filesystem::path& sys_device) {
                 "Disk PLE backing is a WSL virtual disk whose physical disk cannot be identified; "
                 "use Host or Device PLE, or capture without Disk PLE");
     }
-    for (const auto attribute : {"wwid", "device/wwid"}) {
-        if (auto wwid = backing_attribute(disk / attribute, line); wwid && !wwid->empty()) {
+    for (const std::string_view attribute : {"wwid", "device/wwid"}) {
+        // SCSI returns EINVAL when its VPD page supplies no usable LUN identifier.
+        const int unavailable = attribute == "device/wwid" ? EINVAL : 0;
+        if (auto wwid = backing_attribute(disk / attribute, line, unavailable); wwid && !wwid->empty()) {
             std::string identity(*wwid);
             if (!start.empty()) identity.append("/sector:").append(start);
             return identity;

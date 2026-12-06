@@ -53,14 +53,17 @@ public:
     ProbeLine(const ProbeLine&) = delete;
     ProbeLine& operator=(const ProbeLine&) = delete;
 
-    std::optional<std::string_view> read(std::FILE* file, const char* operation) {
+    std::optional<std::string_view> read(std::FILE* file, const char* operation,
+                                         int unavailable_errno = 0) {
         errno = 0;
         const auto count = ::getline(&bytes_, &capacity_, file);
         const int error = errno;
         const bool failed = std::ferror(file);
         if (count < 0 || failed) {
-            if (error || failed || !std::feof(file))
-                check_probe_errno(error ? error : EIO, operation);
+            if (error || failed || !std::feof(file)) {
+                const int code = error ? error : EIO;
+                if (code != unavailable_errno) check_probe_errno(code, operation);
+            }
             return std::nullopt;
         }
         std::string_view line(bytes_, static_cast<std::size_t>(count));
