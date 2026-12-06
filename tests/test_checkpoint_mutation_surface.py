@@ -1,0 +1,57 @@
+"""Fail closed on unclassified store/service entry points, then run their reconciliation witness."""
+from collections import Counter
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def public_methods(header, cls):
+    source = re.sub(r"//[^\n]*|/\*.*?\*/", "", header.read_text(), flags=re.S)
+    body = re.search(rf"class {cls}\b[^;{{]*{{\s*public:(.*?)private:", source, re.S)[1]
+    # One public declaration at a time. Inline bodies end declarations too;
+    # default arguments, including {} and function signatures, do not.
+    names = []
+    start = parens = braces = 0
+    for i, ch in enumerate(body):
+        parens += (ch == "(") - (ch == ")")
+        braces += (ch == "{") - (ch == "}")
+        if parens or braces or ch not in ";}":
+            continue
+        decl = body[start:i + 1].strip()
+        start = i + 1
+        if decl.startswith(("using ", "class ")) or decl == ";":
+            continue
+        match = re.search(r"(~?\w+)\s*\(", decl)
+        if not match:
+            raise ValueError(f"unclassified declaration: {decl}")
+        names.append(match[1])
+    return Counter(names)
+
+
+# Read-only getters cannot change a verdict. Pin/attest/quarantine and load are
+# NOT getters for this purpose. The other groups name the behavioural witnesses.
+surfaces = {
+    "SessionCheckpointStore": ("session_checkpoint_store", {
+        "lifecycle and getters": "SessionCheckpointStore identity limits terminal may_hold",
+        "confirmation_surface": "load status pin_recoverable",
+        "gc_refusal and mutation_orders": "save erase collect_garbage",
+        "rejected_native_proof_reexports": "quarantine",
+    }),
+    "SessionCheckpointService": ("session_checkpoint_service", {
+        "lifecycle and getters": "SessionCheckpointService ~SessionCheckpointService terminal_revision allows_pressure_loss",
+        "confirmation_surface": "save status restore erase_response pin_recoverable",
+        "terminal_revision and mutation_orders": "erase response_stored publication_changed storage_changed",
+        "capacity_feedback and slot_revision": "engine_progress_changed save_before_eviction",
+        "invalidate_full": "invalidate_saved",
+        "shutdown_reconciles_eviction": "final_save",
+    }),
+}
+
+root = Path(__file__).resolve().parents[1]
+for cls, (stem, groups) in surfaces.items():
+    observed = public_methods(root / "src/serve" / (stem + ".h"), cls)
+    classified = Counter(name for group in groups.values() for name in group.split())
+    if observed != classified:
+        sys.exit(f"{cls}: unclassified={observed-classified}, missing={classified-observed}")
+subprocess.run([sys.argv[1], "confirmation_surface"], check=True)

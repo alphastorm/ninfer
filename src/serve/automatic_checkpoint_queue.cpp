@@ -22,6 +22,21 @@ bool advanced(Source source, CheckpointSaveProgress from, CheckpointSaveProgress
 }
 } // namespace
 
+// Publish a reusable-slot edge before returning to the caller, even when the
+// coordinator is in unrelated I/O. Never call the engine with the queue locked.
+class AutomaticCheckpointQueue::Lock : public std::unique_lock<std::mutex> {
+public:
+    explicit Lock(AutomaticCheckpointQueue& owner) : unique_lock(owner.signal_.mutex), owner_(owner) {}
+    ~Lock() { if (owns_lock()) unlock(); }
+    void unlock() {
+        auto wakes = std::exchange(owner_.slot_wakes_, 0U);
+        unique_lock::unlock();
+        while (wakes--) try { owner_.notify_engine_(CheckpointQueueWake::SlotAvailable); } catch (...) {}
+    }
+private:
+    AutomaticCheckpointQueue& owner_;
+};
+
 AutomaticCheckpointQueue::AutomaticCheckpointQueue(
     CheckpointQueueSignal& signal, Save save, Progress progress, std::function<void(CheckpointQueueWake)> notify_engine,
     Abandoned abandoned, Now now)
@@ -105,15 +120,14 @@ void AutomaticCheckpointQueue::observe_slots() {
         return item.second.retired() || (!item.second.endpoint && item.second.idle());
     });
     if (std::exchange(full_, full) && !full) {
-        ++slot_releases_;
-        signal_.changed.notify_all();
+        ++slot_wakes_;
     }
 }
 
 void AutomaticCheckpointQueue::completed_turn(std::string_view session, std::string_view tag,
                                               std::uint64_t order, bool worthwhile) noexcept {
     try {
-        std::lock_guard lock(signal_.mutex);
+        Lock lock(*this);
         if (stopping_) return;
         auto* old = lookup(session);
         if (old) {
@@ -142,25 +156,26 @@ void AutomaticCheckpointQueue::completed_turn(std::string_view session, std::str
 
 void AutomaticCheckpointQueue::save_before_eviction(
     std::span<runtime::PressureCheckpointVictim> victims) noexcept {
-    std::lock_guard lock(signal_.mutex);
+    Lock lock(*this);
     const auto now = now_();
     const auto progress = progress_();
     for (auto& victim : victims) {
         victim.outcome = Outcome::Pending;
         victim.reason = Reason::None;
+        if (stopping_) {
+            victim.outcome = Outcome::Settled;
+            victim.reason = Reason::Cancelled;
+            continue;
+        }
         if (victim.checkpoint_tag.empty()) {
-            if (!stopping_) {
-                victim.outcome = Outcome::Settled;
-                victim.reason = Reason::EmptyTag;
-            }
+            victim.outcome = Outcome::Settled;
+            victim.reason = Reason::EmptyTag;
             continue;
         }
         auto* old = lookup(victim.session_sha256);
         if (victim.endpoint && !victim.endpoint->current()) {
-            if (!stopping_) {
-                victim.outcome = Outcome::Settled;
-                victim.reason = Reason::TagMismatch;
-            }
+            victim.outcome = Outcome::Settled;
+            victim.reason = Reason::TagMismatch;
             continue;
         }
         const bool another_turn = old && old->endpoint && victim.endpoint &&
@@ -182,20 +197,18 @@ void AutomaticCheckpointQueue::save_before_eviction(
                 entry.endpoint = victim.endpoint;
             }
             // The verifier may see progress before the coordinator takes the wait lock.
-            if (!stopping_ && entry.rearm_if_signalled(progress, signal_.pin_releases))
+            if (entry.rearm_if_signalled(progress, signal_.pin_releases))
                 signal_.changed.notify_all();
-            if (!entry.idle() && !activate(victim.session_sha256)) {
-                if (!stopping_) {
-                    victim.outcome = Outcome::Settled;
-                    victim.reason = Reason::Capacity;
-                }
+            if (entry.phase != Phase::Settled && !activate(victim.session_sha256)) {
+                victim.outcome = Outcome::Settled;
+                victim.reason = Reason::Capacity;
                 continue;
             }
-            if (entry.phase == Phase::Settled && (!stopping_ || entry.reason == Reason::None)) {
+            if (entry.phase == Phase::Settled) {
                 victim.outcome = entry.abandoned && victim.endpoint ? Outcome::Abandoned : Outcome::Settled;
                 victim.reason = entry.reason;
             }
-            if (stopping_ || entry.pressure) {
+            if (entry.pressure) {
                 park(victim.session_sha256);
                 continue;
             }
@@ -221,15 +234,12 @@ void AutomaticCheckpointQueue::save_before_eviction(
         // Only a newer native publication, not an unversioned consultation,
         // can supersede another tag's receipt.
         if (old && old->endpoint && !victim.endpoint) {
-            if (!stopping_) {
-                victim.outcome = Outcome::Settled;
-                victim.reason = Reason::TagMismatch;
-            }
+            victim.outcome = Outcome::Settled;
+            victim.reason = Reason::TagMismatch;
             continue;
         }
         // An untagged initial save cannot be claimed by a particular Engine victim.
-        if (stopping_ || (old && old->tag.empty() &&
-                          (old->phase == Phase::Ready || old->phase == Phase::Running)))
+        if (old && old->tag.empty() && (old->phase == Phase::Ready || old->phase == Phase::Running))
             continue;
         try {
             if (old ? activate(victim.session_sha256) : make_room()) {
@@ -254,20 +264,22 @@ void AutomaticCheckpointQueue::save_before_eviction(
     // Do not consume answers here: a peer may still be pending or same-tag proof may fail.
 }
 
-void AutomaticCheckpointQueue::invalidate_saved(std::string_view session, std::string_view tag) noexcept {
-    std::lock_guard lock(signal_.mutex);
+Outcome AutomaticCheckpointQueue::invalidate_saved(std::string_view session, std::string_view tag) noexcept {
+    Lock lock(*this);
     auto* entry = lookup(session);
-    if (stopping_ || !entry || entry->tag != tag ||
-        entry->phase != Phase::Settled || entry->reason != Reason::None)
-        return;
-    entry->phase = Phase::Ready;
-    entry->revision = next_revision_++;
+    if (stopping_ || !entry || entry->tag != tag) return Outcome::Settled;
+    if (entry->phase == Phase::Settled && entry->reason == Reason::None) {
+        entry->phase = Phase::Ready;
+        entry->revision = next_revision_++;
+    }
+    if (entry->idle() || !activate(session)) return Outcome::Settled;
     observe_slots();
     signal_.changed.notify_all();
+    return Outcome::Pending;
 }
 
 void AutomaticCheckpointQueue::published(std::string_view session, std::string_view tag) noexcept {
-    std::lock_guard lock(signal_.mutex);
+    Lock lock(*this);
     auto* old = lookup(session);
     if (!old || old->tag != tag) return;
     auto& entry = *old;
@@ -281,15 +293,18 @@ void AutomaticCheckpointQueue::published(std::string_view session, std::string_v
 
 void AutomaticCheckpointQueue::progress_changed() noexcept {
     // Synchronize with the worker's read of counters and transition into its wait.
-    std::lock_guard lock(signal_.mutex);
+    Lock lock(*this);
     if (full_) observe_slots(); // native retirement can free a slot while a different producer is running
     signal_.changed.notify_all();
 }
 
 void AutomaticCheckpointQueue::request_stop() noexcept {
-    std::lock_guard lock(signal_.mutex);
-    stopping_ = true;
-    signal_.changed.notify_all();
+    {
+        std::lock_guard lock(signal_.mutex);
+        if (stopping_.exchange(true)) return;
+        signal_.changed.notify_all();
+    }
+    try { notify_engine_(CheckpointQueueWake::ProducerAnswer); } catch (...) {}
 }
 
 void AutomaticCheckpointQueue::drain() noexcept {
@@ -298,23 +313,12 @@ void AutomaticCheckpointQueue::drain() noexcept {
 }
 
 void AutomaticCheckpointQueue::run() {
-    std::unique_lock lock(signal_.mutex);
-    std::uint64_t announced_slots = 0, announced_proofs = 0;
+    Lock lock(*this);
     while (!stopping_) {
         const auto now = now_();
         const auto progress = progress_();
         std::erase_if(entries_, [](const auto& row) { return row.second.retired(); });
         observe_slots();
-        if (announced_slots != slot_releases_ || announced_proofs != progress.proof_confirmations) {
-            const auto cause = announced_slots != slot_releases_ ? CheckpointQueueWake::SlotAvailable
-                                                                 : CheckpointQueueWake::ProofConfirmed;
-            announced_slots = slot_releases_;
-            announced_proofs = progress.proof_confirmations;
-            lock.unlock();
-            try { notify_engine_(cause); } catch (...) {}
-            lock.lock();
-            continue;
-        }
         const auto pin_releases = signal_.pin_releases;
         for (auto at = parked_.begin(); at != parked_.end();) {
             auto item = at++;
@@ -353,6 +357,11 @@ void AutomaticCheckpointQueue::run() {
                 selected = at;
         }
         observe_slots();
+        if (slot_wakes_) {
+            lock.unlock();
+            lock.lock();
+            continue;
+        }
         if (selected == entries_.end()) {
             if (deadline == Clock::time_point::max()) signal_.changed.wait(lock);
             else signal_.changed.wait_for(lock, deadline - now);

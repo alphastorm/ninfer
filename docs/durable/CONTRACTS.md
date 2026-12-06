@@ -378,6 +378,9 @@ with the weak native turn, not with the producer. Retirement or supersession dro
 old turn; a same-turn installation change preserves only its receipt charge, never a grant.
 If the table cannot admit a victim, or pressure saves are disabled, there is no pending
 producer: require exact current coverage or protect the victim.
+This includes a cached save whose proof fails verification: reserve its replacement slot
+before returning pending, otherwise protect until the next reusable-slot edge. Stop
+refuses new producer work (`cancelled`); it does not promise a future retry or permit loss.
 Never synchronously invoke a save on the Engine worker. A completion wakeup cannot count as
 observed progress or arm its own retry.
 
@@ -385,7 +388,12 @@ The handler’s optional terminal revision changes on facts that can supersede a
 refusal: a storage commit, erase or actual quota/space recovery; the first reusable slot
 in a previously full producer table (including retirement); reconciliation confirming an
 unacknowledged pointer after directory sync; or Responses publication (including LRU
-eviction and restore). Pointer confirmation is a proof event, not a storage retry credit.
+eviction and restore). Each such transition advances the revision and wakes admission
+directly, without waiting for a coordinator turn. Reconciliation in any operation, even
+a refused restore or save, counts once per previously uncertain pointer; loss of verified
+proof also changes the revision. Neither is a storage retry credit. Reclaiming pre-existing
+bytes (including partial GC before a refused publication) is storage progress; removing
+the failed attempt's own stage is not. One transaction coalesces its disk changes.
 Neither an ordinary reader pin nor a terminal failure itself changes the revision. A
 settled capacity or I/O refusal gets one save probe per observed storage change, not per
 Engine lease return, notification or producer-slot release. Without a revision, use the notification epoch.

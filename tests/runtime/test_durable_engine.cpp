@@ -547,9 +547,10 @@ struct Verdicts final : PressureCheckpointHandler {
         ++calls;
         called.release();
     }
-    void invalidate_saved(std::string_view, std::string_view) noexcept override {
+    PressureCheckpointOutcome invalidate_saved(std::string_view, std::string_view) noexcept override {
         ++invalid;
         invalidated.release();
+        return PressureCheckpointOutcome::Pending;
     }
 };
 struct Evidence {
@@ -663,11 +664,12 @@ void rejected_proof_releases_quota_before_retry() {
         void save_before_eviction(std::span<PressureCheckpointVictim> victims) noexcept override {
             for (auto& v : victims) v.outcome = PressureCheckpointOutcome::Settled;
         }
-        void invalidate_saved(std::string_view digest, std::string_view) noexcept override {
+        PressureCheckpointOutcome invalidate_saved(std::string_view digest, std::string_view) noexcept override {
             // Run the replacement synchronously: this quota cannot hold two generations.
             replaced = digest == "b" && !pins.load();
             generation->current = replaced;
             retried.release();
+            return PressureCheckpointOutcome::Pending;
         }
     };
     auto store = std::make_shared<Store>();
@@ -706,7 +708,9 @@ void bounded_pressure_loss() {
                 v.reason = DurableReason::IoUnavailable;
             }
         }
-        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+        PressureCheckpointOutcome invalidate_saved(std::string_view, std::string_view) noexcept override {
+            return PressureCheckpointOutcome::Settled;
+        }
     };
     auto handler = std::make_shared<Handler>();
     CheckpointPressure pressure([](auto&, const auto&) { return false; }, [] {});

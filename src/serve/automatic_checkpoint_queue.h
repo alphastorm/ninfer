@@ -14,9 +14,8 @@ struct CheckpointSaveProgress {
     std::uint64_t engine = 0;
     std::uint64_t publication = 0;
     std::uint64_t storage = 0;
-    std::uint64_t proof_confirmations = 0;
 };
-enum class CheckpointQueueWake { ProducerAnswer, SlotAvailable, ProofConfirmed };
+enum class CheckpointQueueWake { ProducerAnswer, SlotAvailable };
 
 enum class PressureAbandonLimit : std::uint8_t { Budget, Window, DeferralRefused };
 [[nodiscard]] constexpr std::string_view pressure_abandon_limit_name(PressureAbandonLimit limit) noexcept {
@@ -61,10 +60,9 @@ public:
     ~AutomaticCheckpointQueue() override;
     [[nodiscard]] bool stopping() const noexcept { return stopping_.load(); }
     [[nodiscard]] bool allows_pressure_loss() const noexcept override { return !stopping(); }
-    [[nodiscard]] std::uint64_t slot_releases() const noexcept { return slot_releases_.load(); }
     void completed_turn(std::string_view session, std::string_view tag, std::uint64_t order, bool worthwhile) noexcept;
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;
-    void invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
+    runtime::PressureCheckpointOutcome invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
     void published(std::string_view session, std::string_view tag) noexcept;
     // Wake only. Callers publish the actual progress counter before invoking this method.
     void progress_changed() noexcept;
@@ -72,6 +70,7 @@ public:
     void drain() noexcept;
 
 private:
+    class Lock;
     enum class Phase { Ready, Running, Deferred, PinBlocked, Exhausted, RecordLoss, Settled };
     struct Entry {
         std::string tag;
@@ -121,7 +120,7 @@ private:
     Table entries_, parked_;
     static constexpr std::size_t slot_limit = 64;
     bool full_ = false;
-    std::atomic<std::uint64_t> slot_releases_{0};
+    unsigned slot_wakes_ = 0;
     std::uint64_t next_revision_ = 1;
     std::uint64_t abandoned_total_ = 0;
     std::atomic<bool> stopping_{false};

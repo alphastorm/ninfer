@@ -193,8 +193,8 @@ void bounded_pressure() {
     scenario.fence();
     check(scenario.calls("saved") == 2, "stale proof left a permanent saved answer");
     scenario.queue.drain();
-    check(scenario.ask("loss").outcome == Outcome::Pending &&
-          scenario.ask("saved").outcome == Outcome::Settled, "drain exposed unsaved pressure loss as permission");
+    check(scenario.ask("loss").reason == Reason::Cancelled &&
+          scenario.ask("saved").reason == Reason::Cancelled, "drain exposed stale pressure permission");
 }
 
 void window_and_full_table() {
@@ -285,15 +285,15 @@ void stop_during_loss_receipt() {
     scenario.advance(10'000);
     check(scenario.abandonment().reason == Reason::IoUnavailable, "loss receipt did not enter its barrier");
     std::thread draining([&] { scenario.queue.drain(); });
-    // A retained terminal answer becomes Pending as soon as Stop has latched, while the
+    // A retained terminal answer becomes Cancelled as soon as Stop has latched, while the
     // blocked callback keeps the drain from returning. No sleep orders the two threads.
     const auto deadline = AutomaticCheckpointQueue::Clock::now() + 1500ms;
-    while (scenario.ask("terminal").outcome == Outcome::Settled &&
+    while (scenario.ask("terminal").reason != Reason::Cancelled &&
            AutomaticCheckpointQueue::Clock::now() < deadline) std::this_thread::yield();
-    const bool stopped = scenario.ask("terminal").outcome == Outcome::Pending;
+    const bool stopped = scenario.ask("terminal").reason == Reason::Cancelled;
     scenario.release_loss();
     draining.join();
-    check(stopped && scenario.ask("loss").outcome == Outcome::Pending,
+    check(stopped && scenario.ask("loss").reason == Reason::Cancelled,
           "Stop exposed asynchronously abandoned loss instead of deferring to final save");
 }
 

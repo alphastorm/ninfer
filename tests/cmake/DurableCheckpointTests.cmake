@@ -45,7 +45,11 @@ foreach(case IN ITEMS pinned_quota explicit_coverage full_pin_blocked disabled a
   ninfer_bounded_host_test(${test} ninfer_session_checkpoint_service_test)
 endforeach()
 ninfer_bounded_host_test(ninfer_automatic_checkpoint_queue_test ninfer_automatic_checkpoint_queue_test)
-foreach(mode IN ITEMS multi_prefix multi_stress)
+add_test(NAME ninfer_checkpoint_mutation_surface_test COMMAND ${Python3_EXECUTABLE} -B
+  "${CMAKE_CURRENT_LIST_DIR}/../test_checkpoint_mutation_surface.py" $<TARGET_FILE:ninfer_session_checkpoint_service_test>)
+set_tests_properties(ninfer_checkpoint_mutation_surface_test PROPERTIES TIMEOUT 8)
+ninfer_bounded_host_test(ninfer_checkpoint_mutation_surface_test ninfer_session_checkpoint_service_test)
+foreach(mode IN ITEMS multi_prefix multi_stress mutation_orders)
   set(test ninfer_checkpoint_explore_${mode}_test)
   add_test(NAME ${test} COMMAND ninfer_session_checkpoint_service_test ${mode})
   set_tests_properties(${test} PROPERTIES TIMEOUT 30 ENVIRONMENT "TMPDIR=/dev/shm")

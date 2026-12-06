@@ -329,10 +329,10 @@ private:
                 // this plan rather than parking resident work on a nonexistent producer.
                 if (verification == Verification::Unreadable) {
                     unreadable = true;
-                } else if (terminal) {
+                } else if (terminal ||
+                           handler->invalidate_saved(names[i].digest, names[i].tag) != PressureCheckpointOutcome::Pending) {
                     denied.push_back(names[i]);
                 } else {
-                    handler->invalidate_saved(names[i].digest, names[i].tag);
                     pending = true;
                 }
             } else if (!pending && !unreadable && denied.empty()) {

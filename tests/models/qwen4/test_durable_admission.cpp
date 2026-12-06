@@ -1386,7 +1386,9 @@ void cancel_capture_retry(Fixture& f) {
         void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override {
             consulted.count_down(); // default outcome remains Pending
         }
-        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+        runtime::PressureCheckpointOutcome invalidate_saved(std::string_view, std::string_view) noexcept override {
+            return runtime::PressureCheckpointOutcome::Settled;
+        }
     };
     auto handler = std::make_shared<Pending>();
     runtime::CheckpointPressure pressure([](auto&, const auto&) { return false; }, [] {});

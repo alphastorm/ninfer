@@ -71,6 +71,24 @@ struct SessionCheckpointEraseResult {
     runtime::DurableReason reason = runtime::DurableReason::None;
 };
 
+// Shared by the catalog and coordinator; readers may outlive the service.
+// A terminal change is never just a counter update (or just a wake).
+class CheckpointTerminalSignal : public CheckpointQueueSignal {
+public:
+    enum class Fact { Storage, Publication, Proof, Slot };
+    using Wake = std::function<void()>;
+    void listen(const Wake&);
+    void disconnect() noexcept;
+    void publish(Fact, std::uint64_t count = 1) noexcept;
+    std::uint64_t revision() const noexcept { return revision_.load(); }
+    std::uint64_t storage() const noexcept { return storage_.load(); }
+    std::uint64_t publication() const noexcept { return publication_.load(); }
+private:
+    std::atomic<std::uint64_t> revision_{0}, storage_{0}, publication_{0};
+    const Wake* listener_ = nullptr;
+    unsigned notifying_ = 0;
+};
+
 class SessionCheckpointStore {
 public:
     using ExportCheckpoint =
@@ -86,8 +104,7 @@ public:
 
     [[nodiscard]] const CheckpointIdentity& identity() const noexcept;
     [[nodiscard]] const runtime::DurableLimits& limits() const noexcept;
-    [[nodiscard]] CheckpointQueueSignal& queue_signal() const noexcept;
-    [[nodiscard]] std::uint64_t proof_confirmations() const noexcept;
+    [[nodiscard]] CheckpointTerminalSignal& terminal() const noexcept;
     // Replay-only saves require no exporter but still require the caller's publication guard.
     // All staging/quoting is finished before publish; the callback replaces and syncs current.
     // An expected version is mandatory for DELETE and distinguishes prior absence from no check.
