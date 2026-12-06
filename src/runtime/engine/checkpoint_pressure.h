@@ -60,7 +60,7 @@ private:
     using Names = std::vector<CheckpointVictim>;
     using ReadEpoch = std::pair<std::uint64_t, std::uint64_t>; // notification and published proof revisions
     using Proofs = std::vector<std::unique_ptr<ReclaimableSessionProof>>;
-    enum class State { Queued, Running, Pending, Unreadable, Protected, Ready };
+    enum class State { Queued, QueuedPending, Running, Pending, Unreadable, Protected, Ready };
     struct HeldProof {
         std::size_t victim;
         std::unique_ptr<ReclaimableSessionProof> proof;
@@ -86,6 +86,12 @@ private:
         Names names, unavailable;
         ReadEpoch epoch;
     };
+    auto spent_for(const Demand& demand, const Names& names, ReadEpoch epoch) {
+        return std::ranges::find_if(spent_, [&](const Spent& s) {
+            return s.epoch == epoch && s.demand.request == demand.request &&
+                   s.demand.purpose == demand.purpose && s.names == names;
+        });
+    }
 public:
     // Worker-only. A planning pass may try several alternatives. Keep just the jobs
     // that this request still needs, without invalidating another request's interest.
@@ -183,13 +189,7 @@ public:
         std::lock_guard lock(mutex_);
         if (!handler_ && !oracle_) return unprovable();
         const auto epoch = read_epoch_locked();
-        const auto spent_for = [&](const Demand& demand, const Names& closure) {
-            return std::ranges::find_if(spent_, [&](const Spent& s) {
-                return s.epoch == epoch && s.demand.request == demand.request &&
-                       s.demand.purpose == demand.purpose && s.names == closure;
-            });
-        };
-        const auto spent = spent_for(*selection_, names);
+        const auto spent = spent_for(*selection_, names, epoch);
         const bool exhausted = spent != spent_.end();
         if (exhausted) spent->demand.pass = selection_->pass;
         auto it = std::ranges::find_if(jobs_, [&](const auto& j) { return j->names == names; });
@@ -207,7 +207,7 @@ public:
                 if (oldest.state == State::Unreadable && oldest.read_retry == epoch) {
                     const auto& unavailable = oldest.unavailable.empty() ? oldest.names : oldest.unavailable;
                     for (const auto& waiter : oldest.waiters) {
-                        const auto prior = spent_for(waiter, oldest.names);
+                        const auto prior = spent_for(waiter, oldest.names, epoch);
                         if (prior == spent_.end()) spent_.push_back({waiter, oldest.names, unavailable, epoch});
                         else prior->unavailable = unavailable;
                     }
@@ -239,13 +239,11 @@ public:
                 return result;
             }
             job.read_retry = epoch;
-            job.state = State::Queued;
-            cv_.notify_one();
+            requeue(job);
         } else if ((job.revision != revision_ &&
                     (job.state == State::Pending || (!admission_scan && job.state == State::Protected))) ||
                    (job.state == State::Protected && job.terminal_epoch != terminal_epoch_locked())) {
-            job.state = State::Queued;
-            cv_.notify_one();
+            requeue(job);
         }
         if (job.state == State::Protected) {
             CheckpointPermission result{CheckpointAccess::Protected};
@@ -272,7 +270,7 @@ public:
                     // spent waiters now so later withdrawal of the last
                     // unspent one also returns the observed pin to the verifier.
                     std::erase_if(job.waiters, [&](const Demand& d) {
-                        const auto prior = spent_for(d, job.names);
+                        const auto prior = spent_for(d, job.names, epoch);
                         if (prior == spent_.end()) return false;
                         prior->unavailable = result.unavailable;
                         return true;
@@ -284,8 +282,7 @@ public:
                     }
                 } else {
                     job.guard_retry = epoch;
-                    job.state = State::Queued;
-                    cv_.notify_one();
+                    requeue(job);
                 }
                 result.guards.clear();
                 result.access = result.unavailable.empty() ? CheckpointAccess::Pending : CheckpointAccess::Protected;
@@ -296,8 +293,7 @@ public:
         // Each victim contributed either a guarded generation or an abandonment.
         // An unused abandonment cannot survive the producer's no-loss latch.
         if (job.proofs.size() != job.names.size() && !handler_->allows_pressure_loss()) {
-            job.state = State::Queued;
-            cv_.notify_one();
+            requeue(job);
             return {CheckpointAccess::Pending};
         }
         result.pins = std::move(*it);
@@ -314,6 +310,13 @@ public:
     }
 
 private:
+    void requeue(Job& job) {
+        job.state = job.state == State::Pending ? State::QueuedPending : State::Queued;
+        cv_.notify_one();
+    }
+    static bool queued(State state) noexcept {
+        return state == State::Queued || state == State::QueuedPending;
+    }
     std::uint64_t terminal_revision_locked() const noexcept {
         const auto proof = handler_ ? handler_->terminal_revision() : std::nullopt;
         return proof.value_or(revision_);
@@ -324,6 +327,13 @@ private:
     ReadEpoch read_epoch_locked() const noexcept {
         // publish advances the terminal revision before it calls notified().
         return {revision_, terminal_revision_locked()};
+    }
+    bool only_spent_waiters(const Job& job) {
+        if (spent_.empty()) return false;
+        const auto epoch = read_epoch_locked();
+        return std::ranges::all_of(job.waiters, [&](const Demand& d) {
+            return spent_for(d, job.names, epoch) != spent_.end();
+        });
     }
     template<class Abandoned>
     void withdraw_if(Abandoned abandoned) {
@@ -414,16 +424,13 @@ private:
     void run() noexcept {
         std::unique_lock lock(mutex_);
         for (;;) {
-            std::shared_ptr<Job> job;
+            auto next = jobs_.end();
             cv_.wait(lock, [&] {
                 if (stopping_ || retired_) return true;
-                for (auto& j : jobs_) {
-                    if (j->state == State::Queued || (j->state == State::Unreadable && !j->proofs.empty())) {
-                        job = j;
-                        return true;
-                    }
-                }
-                return false;
+                next = std::ranges::find_if(jobs_, [](const auto& j) {
+                    return queued(j->state) || (j->state == State::Unreadable && !j->proofs.empty());
+                });
+                return next != jobs_.end();
             });
             if (retired_) {
                 auto retired = std::move(retired_);
@@ -433,11 +440,24 @@ private:
                 continue;
             }
             if (stopping_) return;
+            auto job = *next;
+            // A spent waiter can share running work, but cannot start a read.
+            // Decide under the same lock as withdrawal and the Running transition.
+            const bool discard = queued(job->state) && only_spent_waiters(*job);
+            if (discard) {
+                if (job->state == State::QueuedPending) {
+                    // The retry never ran. Keep the witnessed producer and let
+                    // a future unspent waiter fund the missing peer read.
+                    job->state = State::Pending;
+                    job->read_retry.reset();
+                } else jobs_.erase(next);
+            }
             auto proofs = std::move(job->proofs);
-            if (job->state == State::Unreadable) {
+            if (discard || job->state == State::Unreadable) {
                 lock.unlock();
                 proofs.clear();
                 job.reset();
+                if (discard) wake_();
                 lock.lock();
                 continue;
             }
