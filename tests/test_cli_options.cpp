@@ -548,6 +548,19 @@ void test_serve_durability(const Files& files) {
             o.checkpoint_min_tokens == 0 && !o.checkpoint_autosave && o.checkpoint_require_origin_auth &&
             !o.checkpoint_pressure_save && o.shutdown_report.filename() == "stop.json", "checkpoint options lost");
     }
+    for (const auto& settings : {
+            std::vector<std::string>{"--session-checkpoint-autosave", "--session-checkpoint-pressure-save",
+                "--no-session-checkpoint-require-origin-auth"},
+            std::vector<std::string>{"--config", files.write("server.checkpoints.autosave = true\n"
+                "server.checkpoints.pressure_save = true\nserver.checkpoints.require_origin_auth = false\n").string()}}) {
+        auto alternate = prerequisites;
+        alternate.insert(alternate.end(), settings.begin(), settings.end());
+        const auto o = serve(alternate);
+        require(o.checkpoint_autosave && o.checkpoint_pressure_save && !o.checkpoint_require_origin_auth,
+                "alternative checkpoint boolean assignments lost");
+    }
+    require(!serve({"ninfer-serve", "model.ninfer", "--no-session-checkpoint-autosave"}).checkpoint_autosave,
+            "negated autosave assignment lost");
     for (const auto& flag : {"--api-key", "--binary-sha256", "--config-sha256", "--artifact-sha256"}) {
         auto missing = args;
         auto it = std::find(missing.begin(), missing.end(), flag);
