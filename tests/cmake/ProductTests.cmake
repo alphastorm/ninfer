@@ -153,9 +153,9 @@ ninfer_add_test(ninfer_checkpoint_http_completion_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_checkpoint_http_completion.cpp"
   LIBRARIES ninfer_checkpoint_http_host ninfer_checkpoint_store)
 target_link_options(ninfer_checkpoint_http_completion_test PRIVATE "LINKER:--gc-sections"
-  "LINKER:--wrap=pthread_mutex_lock"
+  "LINKER:--wrap=pthread_mutex_lock,--wrap=write,--wrap=close,--wrap=fsync,--wrap=renameat"
   "LINKER:--wrap=_ZN6ninfer7product13media_acquire13acquire_bytesERKNS1_6SourceERKNS1_6PolicyE")
-foreach(case IN ITEMS media_data media_url sse_disconnect sse_retain_boundary)
+foreach(case IN ITEMS media_data media_url sse_disconnect sse_retain_boundary sse_stop_latch)
   set(test ninfer_checkpoint_http_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_checkpoint_http_completion_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 10)

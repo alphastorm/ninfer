@@ -1,3 +1,4 @@
+#include "fixtures/durable/file_faults.h"
 #include "fixtures/durable/store_test.h"
 #include "product/media_acquire/acquire.h"
 #include "serve/http_server.h"
@@ -6,6 +7,7 @@
 #include <spdlog/logger.h>
 #include <spdlog/sinks/null_sink.h>
 #include <semaphore>
+#include <signal.h>
 #include <sys/socket.h>
 
 using namespace durable_test;
@@ -64,7 +66,8 @@ struct Server {
     std::string endpoint;
     int port;
     std::jthread listener;
-    explicit Server(const std::filesystem::path& root)
+    explicit Server(const std::filesystem::path& root, std::function<void()> notify = []{},
+                    httplib::Server::Handler after_route = {})
         : store(store_options(root/"store"),identity(),std::make_shared<FileReadQueue>()) {
         auto& responses = http.openai_responses_store_;
         sv::SessionCheckpointBindings b;
@@ -79,8 +82,8 @@ struct Server {
             return rt::DurablePrepareResult{};
         };
         b.response_stored = [&](auto,auto tag){endpoint = tag;};
-        b.response_deleted = [&](auto,auto tag){if (endpoint==tag) endpoint.clear();};
-        b.notify_engine = []{};
+        b.response_deleted = [&](auto digest,auto tag){if (digest==session && endpoint==tag) endpoint.clear();};
+        b.notify_engine = std::move(notify);
         b.engine_progress = []{return 0;};
         auto service = std::make_shared<sv::SessionCheckpointService>(store,std::move(b),
             sv::SessionCheckpointServiceOptions{.principal_scope=principal,.shutdown_report=root/"report",
@@ -90,15 +93,16 @@ struct Server {
         http.service_ = &generation;
         http.public_model_id_ = "test";
         sv::register_checkpoint_routes(http.server_,service.get());
+        if (after_route) http.server_.set_post_routing_handler(std::move(after_route));
         port = http.server_.bind_to_any_port("127.0.0.1");
         check(port > 0,"could not bind HTTP fixture");
         listener = std::jthread([&]{http.server_.listen_after_bind();});
         http.server_.wait_until_ready();
     }
-    ~Server() { http.stop(); listener.join(); }
-    httplib::Client client() const {
+    ~Server() { http.stop(); } // listener joins before the other members are destroyed
+    httplib::Client client(const std::string& digest = session) const {
         httplib::Client c("127.0.0.1",port);
-        c.set_default_headers({{"Authorization","Bearer "+std::string(bearer)},{"X-NInfer-Session",session}});
+        c.set_default_headers({{"Authorization","Bearer "+std::string(bearer)},{"X-NInfer-Session",digest}});
         return c;
     }
     std::string create(Json input, std::string parent = {}) {
@@ -254,6 +258,101 @@ void sse_retain_boundary(bool before) {
     check(saved && saved->responses.latest_response_id==server.endpoint &&
           saved->responses.records.size()==(before ? 1U : 2U),"wrong durable endpoint after disconnect");
 }
+
+std::binary_semaphore at_delete_sync{0}, finish_delete{0};
+thread_local bool handling_stop = false;
+
+int hold_delete_sync(Fault op, std::string_view path) {
+    // Last-row DELETE moved current to its tombstone. Its next directory
+    // fsync is still inside the real Responses transaction's DAG lock.
+    if (op==Fault::Sync && path.ends_with(foreign)) {
+        at_delete_sync.release();
+        finish_delete.acquire();
+    }
+    return 0;
+}
+
+void sse_stop_latch(bool before_put) {
+    Temp tmp;
+    std::binary_semaphore admitted{0}, start_provider{0}, notifying{0}, finish_stop{0};
+    Server server(tmp.path, [&]{
+        if (handling_stop) { notifying.release(); finish_stop.acquire(); }
+    }, [&](const httplib::Request& req, httplib::Response& res) {
+        if (before_put && req.path=="/v1/responses" && res.is_chunked_content_provider_) {
+            // Admission (including begin_publication) has finished. Hold the
+            // provider until DELETE owns the DAG, then observe its put attempt.
+            put_mutex = server.http.openai_responses_store_.mutex_.native_handle();
+            admitted.release();
+            start_provider.acquire();
+        }
+    });
+    const auto previous = server.create("first");
+    std::string frames;
+    std::jthread peer([&]{
+        (void)server.client().Post("/v1/responses", {},
+            R"({"model":"test","input":"next","store":true,"stream":true})", "application/json",
+            [&](const char* data, std::size_t size) { frames.append(data,size); return true; });
+    });
+    std::jthread deletion;
+    bool deleted = false;
+    if (before_put) {
+        admitted.acquire();
+        check(save(server.store,snapshot(foreign,"unrelated")).committed(),"could not seed unrelated disk row");
+        hook.store(hold_delete_sync);
+        deletion = std::jthread([&]{
+            const auto r = server.client(foreign).Delete("/v1/responses/unrelated");
+            deleted = r && r->status==200;
+        });
+        at_delete_sync.acquire();
+        start_provider.release();
+        at_put.acquire();
+    } else peer.join(); // Positive control: Stop cannot retract an inserted endpoint.
+
+    std::binary_semaphore listening{0};
+    std::jthread monitor([&]{
+        sigset_t signals;
+        sigemptyset(&signals);
+        sigaddset(&signals,SIGTERM);
+        check(pthread_sigmask(SIG_BLOCK,&signals,nullptr)==0,"block SIGTERM in Stop monitor");
+        listening.release();
+        int received = 0;
+        check(sigwait(&signals,&received)==0 && received==SIGTERM,"Stop monitor did not receive SIGTERM");
+        handling_stop = true;
+        server.http.stop();
+    });
+    listening.acquire();
+    check(pthread_kill(monitor.native_handle(),SIGTERM)==0,"signal Stop monitor");
+    notifying.acquire();
+    const bool latch_only = !server.generation.checkpoints()->allows_pressure_loss() && !server.generation.draining_.load();
+    if (before_put) {
+        finish_delete.release();
+        deletion.join();
+        hook.store(nullptr);
+        peer.join();
+    }
+    finish_stop.release();
+    monitor.join();
+    server.listener.join();
+    check(latch_only && (!before_put || deleted),"did not release committed DELETE inside the Stop latch interval");
+    check(frames.starts_with("event: response.created\ndata: ") &&
+          frames.find("event: response.output_item.done")!=frames.npos,"missing pre-terminal SSE delivery");
+    const auto first = frames.find("data: ")+6;
+    const std::string id = Json::parse(frames.substr(first,frames.find('\n',first)-first)).at("response").at("id");
+    const auto& survivor = before_put ? previous : id;
+    check(server.generation.finish_serving(true)==0,"final save failed");
+    auto& responses = server.http.openai_responses_store_;
+    const bool inserted = bool(responses.get_for_session(id,session));
+    const bool acknowledged = server.endpoint==id;
+    const bool persisted = bool(server.store.load(session,id).checkpoint);
+    check(inserted==!before_put && acknowledged==!before_put && persisted==!before_put,
+          "Stop boundary: inserted="+std::to_string(inserted)+" acknowledged="+std::to_string(acknowledged)+
+          " persisted="+std::to_string(persisted));
+    const auto disk = server.store.load(session,survivor).checkpoint;
+    check(server.endpoint==survivor && responses.get_for_session(survivor,session) &&
+          disk && disk->origin_authenticated && disk->responses.latest_response_id==survivor &&
+          (frames.find("event: response.completed")!=frames.npos)==!before_put,
+          "Stop lost the surviving endpoint or delivered the wrong terminal frame");
+}
 }
 
 int main(int argc,char** argv) {
@@ -263,6 +362,10 @@ int main(int argc,char** argv) {
         else if (name=="sse_retain_boundary") {
             sse_retain_boundary(false);
             sse_retain_boundary(true);
+        }
+        else if (name=="sse_stop_latch") {
+            sse_stop_latch(false);
+            sse_stop_latch(true);
         }
         else media_completion(name=="media_url");
     });
