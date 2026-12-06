@@ -58,6 +58,7 @@ private:
         std::uint64_t pass;
     };
     using Names = std::vector<CheckpointVictim>;
+    using ReadEpoch = std::pair<std::uint64_t, std::uint64_t>; // notification and published proof revisions
     using Proofs = std::vector<std::unique_ptr<ReclaimableSessionProof>>;
     enum class State { Queued, Running, Pending, Unreadable, Protected, Ready };
     struct HeldProof {
@@ -70,20 +71,20 @@ private:
         State state = State::Queued;
         std::uint64_t revision = 0;
         ScanEpoch terminal_epoch{};
-        std::optional<std::uint64_t> guard_retry;
-        std::optional<std::uint64_t> read_retry;
+        std::optional<ReadEpoch> guard_retry;
+        std::optional<ReadEpoch> read_retry;
         std::vector<HeldProof> proofs;
         Names denied;
         Names unavailable;
         std::vector<Demand> waiters;
     };
     // A job evicted from the bounded cache after spending its read budget at this
-    // raw revision. It pins nothing. It keeps that budget for the scans that
+    // epoch. It pins nothing. It keeps that budget for the scans that
     // consulted it, so a scan beyond the cache ends instead of reading again.
     struct Spent {
         Demand demand;
         Names names, unavailable;
-        std::uint64_t revision;
+        ReadEpoch epoch;
     };
 public:
     // Worker-only. A planning pass may try several alternatives. Keep just the jobs
@@ -181,27 +182,36 @@ public:
         names.erase(std::unique(names.begin(), names.end()), names.end());
         std::lock_guard lock(mutex_);
         if (!handler_ && !oracle_) return unprovable();
-        // This scan already spent the closure's read budget at this revision.
-        const auto spent = std::ranges::find_if(spent_, [&](const Spent& s) {
-            return s.revision == revision_ && s.names == names && s.demand.request == selection_->request &&
-                   s.demand.purpose == selection_->purpose;
-        });
-        if (spent != spent_.end()) {
-            spent->demand.pass = selection_->pass;
-            CheckpointPermission result{CheckpointAccess::Protected};
-            result.unavailable = spent->unavailable;
-            return result;
-        }
+        const auto epoch = read_epoch_locked();
+        const auto spent_for = [&](const Demand& demand, const Names& closure) {
+            return std::ranges::find_if(spent_, [&](const Spent& s) {
+                return s.epoch == epoch && s.demand.request == demand.request &&
+                       s.demand.purpose == demand.purpose && s.names == closure;
+            });
+        };
+        const auto spent = spent_for(*selection_, names);
+        const bool exhausted = spent != spent_.end();
+        if (exhausted) spent->demand.pass = selection_->pass;
         auto it = std::ranges::find_if(jobs_, [&](const auto& j) { return j->names == names; });
         if (it == jobs_.end()) {
+            // A spent budget bars a new read, not a live verdict or producer.
+            if (exhausted) {
+                CheckpointPermission result{CheckpointAccess::Protected};
+                result.unavailable = spent->unavailable;
+                return result;
+            }
             // Old plans cannot keep generations pinned after the owning RAM name disappears.
             if (jobs_.size() >= kDurableMaxPoints) {
                 const auto& oldest = *jobs_.front();
-                std::erase_if(spent_, [&](const Spent& s) { return s.revision != revision_; });
-                if (oldest.state == State::Unreadable && oldest.read_retry == revision_)
-                    for (const auto& waiter : oldest.waiters)
-                        spent_.push_back({waiter, oldest.names,
-                                          oldest.unavailable.empty() ? oldest.names : oldest.unavailable, revision_});
+                std::erase_if(spent_, [&](const Spent& s) { return s.epoch != epoch; });
+                if (oldest.state == State::Unreadable && oldest.read_retry == epoch) {
+                    const auto& unavailable = oldest.unavailable.empty() ? oldest.names : oldest.unavailable;
+                    for (const auto& waiter : oldest.waiters) {
+                        const auto prior = spent_for(waiter, oldest.names);
+                        if (prior == spent_.end()) spent_.push_back({waiter, oldest.names, unavailable, epoch});
+                        else prior->unavailable = unavailable;
+                    }
+                }
                 retire_locked(std::move(jobs_.front()));
                 jobs_.erase(jobs_.begin());
             }
@@ -222,13 +232,13 @@ public:
             // One fresh reader per notification epoch, including one immediate
             // retry. Persistent I/O failure grants nothing, but is not a fact to
             // retain in the request's terminal scan or a producer to wait on.
-            if (job.read_retry == revision_) {
+            if (exhausted || job.read_retry == epoch) {
                 if (job.state == State::Pending) return {CheckpointAccess::Pending};
                 CheckpointPermission result{CheckpointAccess::Protected};
                 result.unavailable = job.unavailable.empty() ? job.names : job.unavailable;
                 return result;
             }
-            job.read_retry = revision_;
+            job.read_retry = epoch;
             job.state = State::Queued;
             cv_.notify_one();
         } else if ((job.revision != revision_ &&
@@ -250,19 +260,21 @@ public:
             if (!guard) {
                 // A writer can freeze a valid generation. Re-attest once; a
                 // second failed guard neither proves absence nor promises a producer.
-                if (job.guard_retry == revision_) {
+                if (job.guard_retry == epoch) {
                     job.state = State::Unreadable;
-                    job.read_retry = revision_;
+                    job.read_retry = epoch;
                     job.unavailable = {job.names[victim]};
                     result.unavailable = job.unavailable;
                     cv_.notify_one(); // drop this unspendable pin off-worker
+                } else if (exhausted) {
+                    result.unavailable = {job.names[victim]};
                 } else {
-                    job.guard_retry = revision_;
+                    job.guard_retry = epoch;
                     job.state = State::Queued;
                     cv_.notify_one();
                 }
                 result.guards.clear();
-                result.access = job.state == State::Unreadable ? CheckpointAccess::Protected : CheckpointAccess::Pending;
+                result.access = result.unavailable.empty() ? CheckpointAccess::Pending : CheckpointAccess::Protected;
                 return result;
             }
             result.guards.push_back(std::move(guard));
@@ -288,9 +300,16 @@ public:
     }
 
 private:
-    ScanEpoch terminal_epoch_locked() const noexcept {
+    std::uint64_t terminal_revision_locked() const noexcept {
         const auto proof = handler_ ? handler_->terminal_revision() : std::nullopt;
-        return {providers_, proof.value_or(revision_), native_.first, native_.second};
+        return proof.value_or(revision_);
+    }
+    ScanEpoch terminal_epoch_locked() const noexcept {
+        return {providers_, terminal_revision_locked(), native_.first, native_.second};
+    }
+    ReadEpoch read_epoch_locked() const noexcept {
+        // publish advances the terminal revision before it calls notified().
+        return {revision_, terminal_revision_locked()};
     }
     template<class Abandoned>
     void withdraw_if(Abandoned abandoned) {
@@ -302,7 +321,8 @@ private:
             retire_locked(job);
             return true;
         });
-        std::erase_if(spent_, [&](const Spent& s) { return s.revision != revision_ || abandoned(s.demand); });
+        const auto epoch = read_epoch_locked();
+        std::erase_if(spent_, [&](const Spent& s) { return s.epoch != epoch || abandoned(s.demand); });
         has_jobs_ = !jobs_.empty() || !spent_.empty();
         if (removed) cv_.notify_one();
     }
@@ -427,7 +447,7 @@ private:
                 job->state = verdict;
             }
             const bool wake = live && (verdict != State::Pending || job->revision != revision_ ||
-                                       (!job->unavailable.empty() && job->read_retry != revision_));
+                                       (!job->unavailable.empty() && job->read_retry != read_epoch_locked()));
             lock.unlock();
             if (wake) wake_();
             proofs.clear();

@@ -876,7 +876,7 @@ public:
             }
             // A temporary pointer is written before its output is named and kept until
             // that output loses its final name: across restart it marks that output scratch.
-            std::vector<std::string> marked;
+            std::unordered_map<std::string_view, std::uint64_t> marked;
             for (const auto& name : session.entries()) {
                 if (name == "generations") continue;
                 const auto entry = session.entry(name);
@@ -886,14 +886,15 @@ public:
                 if (name.starts_with(".current-")) {
                     const auto suffix = std::string_view(name).substr(9);
                     if (!generation_name(suffix) || (digest == writing_digest && suffix == writing_name)) continue;
-                    if (std::ranges::find(names, suffix) != names.end()) marked.emplace_back(suffix);
+                    const auto output = std::ranges::find(names, suffix);
+                    if (output != names.end()) marked.emplace(*output, bytes);
                     else out.candidates.push_back({Kind::TemporaryPointer, digest, name, bytes, 0});
                 }
             }
             if (!generations) continue;
             for (const auto& name : names) {
                 const auto dir = generations->directory(name);
-                const auto bytes = dir.tree_bytes();
+                auto bytes = dir.tree_bytes();
                 add_bytes(out.bytes, bytes);
                 if (auto reader = pinned(digest, name)) {
                     if (watch_pins) {
@@ -911,14 +912,16 @@ public:
                 } else if (generation_name(name) && !uncertain) {
                     const bool selected = current && current->publication->current.name == name;
                     if (selected && digest == protected_digest) continue;
-                    if (!selected && (scratch_generations.contains(pin_key(digest, name)) ||
-                                      std::ranges::find(marked, name) != marked.end())) {
+                    const auto marker = marked.find(name);
+                    if (!selected && (marker != marked.end() || scratch_generations.contains(pin_key(digest, name)))) {
                         // Private cleanup may already have unlinked its manifest.
+                        if (marker != marked.end()) add_bytes(bytes, marker->second);
                         out.candidates.push_back({Kind::Staging, digest, name, bytes, 0});
                         continue;
                     }
                     try {
                         const auto manifest = read_manifest(dir, options, identity, digest, name);
+                        if (selected) add_bytes(bytes, size_of(current->publication->current.entry));
                         const auto kind = !selected ? Kind::Stale
                             : manifest.engine.frontier_tokens < options.short_session_tokens
                                 ? Kind::ShortCurrent : Kind::Current;
@@ -940,17 +943,16 @@ public:
         return out;
     }
 
-    bool cleanup(const Candidate& candidate, StorageMutation& mutation, bool collecting = false) {
+    bool cleanup(const Candidate& candidate, std::uint64_t& removed, bool& withdrew_current) {
         try {
-            // An independent collector can release scratch. Producers cannot pay
-            // for each other's attempts by recycling it, even across a partial GC.
-            const auto credit = [&](bool scratch) {
-                return collecting || !scratch ? &mutation.reclaimed : &mutation.recycled;
-            };
             if (candidate.kind == Kind::Tombstone)
-                return tombstones.remove_tree(candidate.name, credit(candidate.name.starts_with(".staging-")));
+                return tombstones.remove_tree(candidate.name, &removed);
             const auto session = sessions.directory(candidate.digest);
-            if (candidate.kind == Kind::TemporaryPointer) return session.remove_tree(candidate.name, credit(true));
+            if (candidate.kind == Kind::TemporaryPointer) {
+                // Visible absence can follow a failed source-directory sync.
+                session.directory("generations").sync();
+                return session.remove_tree(candidate.name, &removed);
+            }
             if (pinned(candidate.digest, candidate.name)) return false;
             const auto generations = session.directory("generations");
             const auto live = confirmed_current(candidate.digest, session);
@@ -961,8 +963,8 @@ public:
                 if (candidate.kind < Kind::ShortCurrent ||
                     !remove_current(session, live->publication, {}, tomb_name + "-current")) return false;
                 // It is no longer selected even if the physical unlink fails.
-                mutation.withdrew_current = true;
-                (void)tombstones.remove_tree(tomb_name + "-current", &mutation.reclaimed);
+                withdrew_current = true;
+                (void)tombstones.remove_tree(tomb_name + "-current", &removed);
             }
             generations.rename(candidate.name, tombstones, tomb_name, false);
             scratch_generations.erase(key);
@@ -971,11 +973,21 @@ public:
             generations.sync();
             tombstones.sync();
             // The tombstone name now carries the scratch provenance.
-            if (scratch && generation_name(candidate.name)) {
-                try { (void)session.remove_tree(".current-" + candidate.name, credit(true)); } catch (...) {}
-            }
-            return tombstones.remove_tree(tomb_name, credit(scratch));
+            if (scratch && generation_name(candidate.name))
+                (void)session.remove_tree(".current-" + candidate.name, &removed);
+            return tombstones.remove_tree(tomb_name, &removed);
         } catch (...) { return false; }
+    }
+
+    bool reclaim(const Candidate& candidate, std::uint64_t& balance, StorageMutation& mutation, bool collecting) {
+        std::uint64_t removed = 0;
+        const bool complete = cleanup(candidate, removed, mutation.withdrew_current);
+        // Debit even a partial unlink, never a rename or an estimated footprint.
+        balance -= removed;
+        const bool scratch = candidate.kind == Kind::Staging || candidate.kind == Kind::TemporaryPointer ||
+                             (candidate.kind == Kind::Tombstone && candidate.name.starts_with(".staging-"));
+        add_bytes(scratch && !collecting ? mutation.recycled : mutation.reclaimed, removed);
+        return complete;
     }
 
     bool make_space(const std::string& saving, std::uint64_t incoming, std::uint64_t superseded,
@@ -984,8 +996,7 @@ public:
         bool healthy = true;
         for (const auto& candidate : scan.candidates) {
             if (candidate.kind >= Kind::ShortCurrent) break; // no authority withdrawn before ack
-            if (cleanup(candidate, mutation)) scan.bytes -= candidate.bytes;
-            else healthy = false;
+            if (!reclaim(candidate, scan.bytes, mutation, false)) healthy = false;
         }
         if (scan.bytes <= options.quota_bytes) return true;
         // Only one incoming set may be transiently over quota; failed reclamation
@@ -1015,8 +1026,7 @@ public:
         bool healthy = scan.unavailable == Reason::None;
         for (const auto& candidate : scan.candidates) {
             if (candidate.kind >= Kind::ShortCurrent && (!healthy || scan.bytes <= options.quota_bytes)) break;
-            if (cleanup(candidate, mutation, protect.empty())) scan.bytes -= candidate.bytes;
-            else healthy = false;
+            if (!reclaim(candidate, scan.bytes, mutation, protect.empty())) healthy = false;
         }
     }
 
@@ -1138,21 +1148,23 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
     const auto cleanup = [&] {
         if (!owns_save) return;
         std::lock_guard lock(store.catalog);
-        const auto remove = [](const auto& dir, const auto& path) noexcept {
-            try { (void)dir.remove_tree(path); } catch (...) {}
+        const auto remove = [&](const auto& dir, const auto& path) noexcept {
+            std::uint64_t removed = 0;
+            bool complete = false;
+            try {
+                (void)dir.remove_tree(path, mutation.retained ? &removed : nullptr);
+                complete = true;
+            } catch (...) {}
+            mutation.retained -= removed;
+            return complete;
         };
         if (staged && !renamed) remove(*generations, staging);
         // The temporary pointer marks named output as scratch across restart.
         // Retire it only once that output has durably lost its final name.
         bool unnamed = !renamed;
         if (renamed && !pointer_attempted) {
-            std::uint64_t removed = 0;
-            try {
-                (void)generations->remove_tree(name, &removed);
-                mutation.retained = 0;
-                unnamed = true;
-            } catch (...) {
-                mutation.retained -= removed;
+            unnamed = remove(*generations, name);
+            if (!unnamed) {
                 // A failed sync can follow the final rmdir. Don't leak a key
                 // for an absent name, but fail closed if stat itself fails.
                 bool remains = true;
@@ -1249,6 +1261,7 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
         const auto staged_dir_id = stage->status();
         auto transient = incoming;
         add_bytes(transient, size_of(*staged_current));
+        mutation.retained = transient; // private cleanup subtracts only successful unlinks
 
         std::uint64_t plan_revision;
         {
@@ -1269,7 +1282,6 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
             scratch.emplace(pin_key(digest, name));
             generations->rename(staging, *generations, name, false);
             renamed = true;
-            mutation.retained = incoming;
             generations->sync();
             plan_revision = store.revision;
         }
