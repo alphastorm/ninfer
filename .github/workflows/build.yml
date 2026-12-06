@@ -61,7 +61,9 @@ jobs:
           cmake --build build/ci --parallel 2 --target \
             src/ops/CMakeFiles/ninfer_ops_non_rdc.dir/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_i512_e256_k8.cu.o \
             src/ops/CMakeFiles/ninfer_ops.dir/gated_residual/mix/fp8/rtx5090/shapes/h2048.cu.o \
-            src/ops/CMakeFiles/ninfer_ops.dir/softmax_attention/qsa/indexer/rtx5090/launch.cu.o
+            src/ops/CMakeFiles/ninfer_ops.dir/softmax_attention/qsa/indexer/rtx5090/launch.cu.o \
+            src/ops/CMakeFiles/ninfer_ops_non_rdc.dir/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu.o \
+            tests/CMakeFiles/ninfer_qsa_sparse_gqa_test.dir/ops/softmax_attention/qsa/test_sparse_gqa.cpp.o
       - name: Cache statistics
         if: always()
         run: ccache --show-stats
