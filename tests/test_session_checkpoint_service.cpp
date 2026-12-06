@@ -2378,6 +2378,75 @@ void mixed_closure_trace(bool pending_first, bool stale_saved_peer) {
           "closure did not release both endpoints after both proofs became current");
 }
 
+void full_volume_pressure(bool other_progress) {
+    using Outcome = rt::PressureCheckpointOutcome;
+    Temp temp;
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    PressureObserver observer;
+    auto b = observer.bind(owner);
+    std::atomic<std::uint64_t> engine{0};
+    b.engine_progress = [&] { return engine.load(); };
+    b.export_session = [&](auto, auto, auto& writer, const auto&, auto) {
+        auto result = stream(writer);
+        (void)writer.finish();
+        if (other_progress) ++engine; // E.g. a context operation retires while the export is borrowed.
+        ++engine; // The prepared export synchronously returns its own native lease.
+        return result;
+    };
+    unsigned refusals = 0, receipts = 0;
+    Json receipt;
+    std::atomic<unsigned> ticks{0};
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        store, std::move(b), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
+        [&](const Json& r) {
+            if (r.at("operation") == "save" && r.at("reason") == "capacity") {
+                ++refusals;
+            } else if (r.at("operation") == "pressure") {
+                receipt = r;
+                ++receipts;
+            }
+            return true;
+        }, [&] { return sv::AutomaticCheckpointQueue::Clock::time_point{} + sv::kCheckpointRetryFallback * ticks.load(); });
+    PressureEndpoint endpoint(service);
+    rt::PressureCheckpointVictim victim{.session_sha256 = session, .checkpoint_tag = "resp-a",
+                                         .endpoint = endpoint.witness(service)};
+    hook.store(+[](Fault op, std::string_view path) {
+        return op == Fault::Write && path.ends_with("/engine/state/0.bin") ? ENOSPC : 0;
+    });
+    service->save_before_eviction(std::span(&victim, 1));
+    const auto fence = [&](unsigned n) {
+        const auto tag = std::to_string(n);
+        rt::PressureCheckpointVictim barrier{"fence", tag};
+        service->save_before_eviction(std::span(&barrier, 1));
+        check(observer.verifier_fence.try_acquire_for(std::chrono::seconds(2)), "missing full-volume save fence");
+    };
+    fence(0);
+    const auto immediate = refusals;
+    if (!other_progress) {
+        for (unsigned i = 1; i <= sv::kCheckpointRetryRearms; ++i) {
+            ++ticks;
+            service->engine_progress_changed(); // Wake to observe the timer, not Engine progress.
+            fence(i);
+        }
+    }
+    service->save_before_eviction(std::span(&victim, 1));
+    hook.store(nullptr);
+    if (other_progress) {
+        check(refusals == 2 + sv::kCheckpointRetryRearms && !receipts &&
+              victim.outcome == Outcome::Settled && victim.reason == Reason::Capacity,
+              "full-volume export masked independent Engine progress or authorized loss");
+    } else {
+        check(receipts == 1 && receipt.at("state") == "abandoned" && receipt.at("reason") == "capacity" &&
+              receipt.at("limit") == "budget" && receipt.at("attempts") == refusals &&
+              refusals == 1 + sv::kCheckpointRetryRearms && immediate == 1 &&
+              victim.outcome == Outcome::Abandoned && victim.reason == Reason::Capacity,
+              "full-volume export spent its own lease return as progress instead of granting one receipted loss: " +
+              std::to_string(refusals) + " refusals, " + std::to_string(receipts) + " receipts");
+    }
+}
+
 void receipted_pressure_and_stop(bool stop, bool ingress = false) {
     Temp temp;
     sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
@@ -2867,6 +2936,8 @@ int main(int argc, char** argv) {
             else if (name == "model_io") pressure_model(Reason::IoUnavailable);
             else if (name == "model_withdrawn_io") withdrawn_receipt_model(Reason::IoUnavailable);
             else if (name == "model_withdrawn_capacity") withdrawn_receipt_model(Reason::Capacity);
+            else if (name == "full_volume_own_return") full_volume_pressure(false);
+            else if (name == "full_volume_mixed_progress") full_volume_pressure(true);
             else if (name == "model_retired_receipts") retired_receipts_model();
             else if (name == "same_tag_import") same_tag_import_regression();
             else if (name == "terminal_revision") terminal_revision_tracks_progress();
