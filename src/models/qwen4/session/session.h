@@ -508,6 +508,9 @@ private:
                        std::span<const std::uint8_t> constrained);
     std::vector<RecoveryPoint> recovery_points_in(const ContextReleaseSet&,
         std::span<const CheckpointHandle>, const ReclaimProjection*) const;
+    std::optional<SourceCandidate> inspect_source_in(const RequestBasePlan&, std::optional<CheckpointHandle>,
+        bool, std::span<const CheckpointHandle>, std::span<const CheckpointHandle>, runtime::PlacementId,
+        const ResumeState*, const ReclaimProjection*) const;
     std::shared_ptr<detail::SessionImpl> impl_;
     friend class ReclaimProjection;
 };
@@ -518,6 +521,12 @@ public:
     explicit ReclaimProjection(const Session&);
     ~ReclaimProjection();
     bool valid_checkpoint(CheckpointHandle) const;
+    CheckpointMetadata checkpoint_metadata(CheckpointHandle h) const { return session_.checkpoint_metadata(h); }
+    std::optional<SourceCandidate> inspect_source(const RequestBasePlan& base, std::optional<CheckpointHandle> h,
+        bool consume, std::span<const CheckpointHandle> carried, std::span<const CheckpointHandle> retired,
+        runtime::PlacementId target, const ResumeState* resume) const {
+        return session_.inspect_source_in(base, h, consume, carried, retired, target, resume, this);
+    }
     BindingEvaluation assess_binding(const RequestBasePlan&, runtime::LaneId, const SourceCandidate&,
                                      const ResumeState*, ExecutionUnitKind, std::uint32_t) const;
     ContextAssessment assess(const ContextDemand&, const ContextReleaseSet& = {}) const;

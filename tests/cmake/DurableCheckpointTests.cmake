@@ -26,6 +26,12 @@ foreach(part IN ITEMS session_checkpoint_store session_checkpoint_export session
 endforeach()
 target_link_libraries(ninfer_session_checkpoint_service_test PRIVATE ninfer_resource_manager_test_support)
 target_link_options(ninfer_session_checkpoint_service_test PRIVATE "LINKER:--wrap=_Znwm")
+target_sources(ninfer_session_checkpoint_service_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/runtime/platform/linux/io_uring_checkpoint_backend.cpp")
+target_compile_definitions(ninfer_session_checkpoint_service_test PRIVATE NINFER_IO_URING_TESTING=1)
+add_test(NAME ninfer_checkpoint_pressure_reader_queue_retry_test COMMAND ninfer_session_checkpoint_service_test reader_queue_retry)
+set_tests_properties(ninfer_checkpoint_pressure_reader_queue_retry_test PROPERTIES TIMEOUT 8)
+ninfer_bounded_host_test(ninfer_checkpoint_pressure_reader_queue_retry_test ninfer_session_checkpoint_service_test)
 foreach(case IN ITEMS pinned_quota explicit_coverage full_pin_blocked disabled abandoned stop busy_promotion
                       model_saved model_quota model_capacity model_busy model_io
                       model_withdrawn_io model_withdrawn_capacity model_mixed_closure

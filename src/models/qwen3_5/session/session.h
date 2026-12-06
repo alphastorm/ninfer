@@ -50,6 +50,7 @@ private:
     explicit PreparedSession(std::unique_ptr<detail::SessionImpl>);
     std::unique_ptr<detail::SessionImpl> impl_;
     friend class Session;
+    friend struct SessionTestAccess;
     friend PreparedSession prepare_session(std::shared_ptr<const ModelDefinition>, SessionPlan);
 };
 

@@ -18,6 +18,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#if defined(NINFER_IO_URING_TESTING)
+#include <functional>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -58,6 +62,7 @@ constexpr std::size_t kMaximumDioAlignment = 1U * 1024U * 1024U;
 static_assert(kRequestedRingEntries < 32);
 
 #if defined(NINFER_IO_URING_TESTING)
+using TestRead = std::function<void(int, std::span<const ContinuationCheckpointReadRequest>)>;
 std::atomic<bool> fail_next_submitted_batch{false};
 std::atomic<bool> fail_next_handle_allocation{false};
 thread_local IoUringCheckpointTeardownEvidence* teardown_evidence = nullptr;
@@ -756,6 +761,11 @@ private:
 // completion lets the caller pipeline verification against the reads still on the device.
 class IoUringContinuationReadQueue final : public ContinuationCheckpointReadQueue {
 public:
+#if defined(NINFER_IO_URING_TESTING)
+    IoUringContinuationReadQueue(const io::DurableDirectory& root, TestRead read)
+        : device_(root.status().st_dev), test_read_(std::move(read)),
+          worker_([this] { serve(); }) {}
+#endif
     explicit IoUringContinuationReadQueue(const io::DurableDirectory& root)
         : device_(root.status().st_dev) {
         ring_.initialize();
@@ -876,6 +886,9 @@ private:
     // ring kIoQueueDepth at a time; each landed chunk is copied from its bounce buffer into the
     // caller's destination before the next batch is issued.
     void execute(PendingCheckpointRead& job) {
+#if defined(NINFER_IO_URING_TESTING)
+        if (test_read_) return test_read_(job.fd(), job.requests());
+#endif
         const std::span<const ContinuationCheckpointReadRequest> requests = job.requests();
         std::array<RingRequest, kIoQueueDepth> ring_requests{};
         std::array<Chunk, kIoQueueDepth> chunks{};
@@ -940,6 +953,9 @@ private:
     std::exception_ptr failure_;
     std::atomic<bool> failed_{false};
     bool stopping_ = false;
+#if defined(NINFER_IO_URING_TESTING)
+    TestRead test_read_;
+#endif
     std::thread worker_;
 };
 
@@ -965,6 +981,11 @@ make_io_uring_checkpoint_read_queue(const io::DurableDirectory& root) {
 }
 
 #if defined(NINFER_IO_URING_TESTING)
+std::shared_ptr<ContinuationCheckpointReadQueue>
+io_uring_checkpoint_test_queue(const io::DurableDirectory& root, TestRead read) {
+    return std::make_shared<IoUringContinuationReadQueue>(root, std::move(read));
+}
+
 void io_uring_checkpoint_test_fail_next_submitted_batch() noexcept {
     fail_next_submitted_batch.store(true, std::memory_order_release);
 }

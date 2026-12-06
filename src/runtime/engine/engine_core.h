@@ -383,6 +383,7 @@ public:
 
 private:
     friend class CheckpointEngineAccess;
+    friend struct AdmissionTestAccess;
     bool wait_for_checkpoint_retirement() noexcept {
         if (durable_borrows_.empty()) return false;
         resources_.waiting_for_checkpoint = true;

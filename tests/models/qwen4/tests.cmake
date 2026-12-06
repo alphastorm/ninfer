@@ -96,7 +96,10 @@ ninfer_bounded_host_test(ninfer_qwen4_pin_fallback_test ninfer_qwen4_packed_pref
 foreach(case IN ITEMS shared_tail_permit export_compaction import_compaction import_cancel address_pin codec_cancel cancel_capture_retry
                       leased_root leased_growth release_then_compact superseded_writer_forks import_nonfinite_draft
                       dormant_cold_capture dormant_growth response_settlement settlement_expiry replacement_stored replacement_failed
-                      native_settlement_geometries shared_tail_settlement unused_grant service_handoff)
+                      native_settlement_geometries shared_tail_settlement settled_source_takeover
+                      settled_pressure_refusal settled_takeover_younger_waiter settled_mixed_exact_proof
+                      unrelated_settlement_alternative terminal_scan_beyond_capacity live_revocation_before_pending
+                      admission_wake_geometries resident_pause_before_permission untagged_resident_replay unused_grant service_handoff)
   set(test ninfer_qwen4_durable_${case}_test)
   add_test(NAME ${test} COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
     $<TARGET_FILE:ninfer_qwen4_packed_prefill_test> ${case})

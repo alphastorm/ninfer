@@ -1,5 +1,8 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/session/internal.h"
+#include "models/qwen3_5/runtime_types.h"
+#include "models/common/qwen/frontend/test_access.h"
+#include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/executor/execution_pool.h"
 
 #include <algorithm>
@@ -8,6 +11,14 @@
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
+
+namespace ninfer::models::qwen3_5 {
+struct SessionTestAccess {
+    static PreparedSession prepare(SessionPlan plan) {
+        return PreparedSession(std::make_unique<detail::SessionImpl>(std::move(plan)));
+    }
+};
+}
 
 namespace {
 using namespace ninfer;
@@ -233,7 +244,7 @@ q35::SessionPlan session_plan() {
 }
 
 template <class Event>
-Event next_event(q35::detail::SessionImpl& session) {
+Event next_event(auto& session) {
     for (int i = 0; i < 32; ++i)
         if (auto event = session.poll())
             if (auto* result = std::get_if<Event>(&event->result)) return std::move(*result);
@@ -354,10 +365,115 @@ void mixed_pending_commit() {
             "mixed prefill lost a continuation frontier or retained a cancelled row");
 }
 
+void untagged_lease_retry() {
+    Executor executor;
+    auto plan = session_plan();
+    // Three Device States and a fourth block for the two short KV histories.
+    plan.context.ranks = {{0,4096,1024}};
+    plan.context.state = {32, {{0, {{0,1024,256}}}}};
+    plan.context.pools.front().parts = {{0,{256,256}}};
+    plan.state_transfer = {1024,1};
+    q35::Session s(q35::SessionTestAccess::prepare(std::move(plan)), executor);
+    rt::ResourceManager<q35::RuntimeTypes> cache(true, {.prefill={.token_ns_q32=rt::kContextCostQ32One}});
+    auto base = [&](TokenId token, bool update) {
+        models::qwen::PreparedPromptData p;
+        p.token_ids.assign(3, token);
+        p.token_types.resize(3);
+        p.positions = {0,1,2,0,1,2,0,1,2};
+        p.identity.reusable = true;
+        p.context_cache.reuse_scope = models::frontend::PreparedSessionKey{1, {'x'}};
+        p.context_cache.update_session_index = update;
+        return s.plan_request(models::qwen::FrontendTestAccess::from_data(std::move(p)),
+                              {.requested_output_tokens=1, .allow_prefix_reuse=true});
+    };
+    auto seed = [&](TokenId token, unsigned order) {
+        auto request = base(token, true);
+        auto root = cache.candidates(s, request).back();
+        require(bool(s.start_binding(request,{0},root.source)), "seed bind refused");
+        auto binding = next_event<q35::ContextProgress>(s);
+        require(binding.sequence.has_value(), "seed did not materialize");
+        const auto seq = *binding.sequence;
+        s.skip_capture(seq);
+        const q35::ExecutionUnit unit{seq,q35::ExecutionUnitKind::Prefill,3};
+        require(s.reserve_units({&unit,1}) && s.start_prefill(seq), "seed prefill refused");
+        auto work = next_event<q35::PrefillProgress>(s);
+        const rt::CommitDecision terminal{1,true};
+        require(work.pending.has_value(), "seed did not sample");
+        (void)s.commit(std::move(*work.pending), {&terminal,1});
+        (void)next_event<rt::ExecutionComplete>(s);
+        auto finished = s.finish(seq);
+        require(finished.checkpoint.has_value(), "seed did not publish continuation");
+        const auto point = *finished.checkpoint;
+        while (s.has_context_operation()) (void)s.poll();
+        const auto owner = cache.adopt(s, root, request, order, false);
+        cache.publish(s, owner, point);
+        cache.finish(s, owner, request, order);
+        return point;
+    };
+    const auto d = seed(3,1), o = seed(4,2);
+    auto readonly = base(4,false);
+    auto fork = cache.candidates(s, readonly, UINT32_MAX, {}, 3).front();
+    require(fork.source.checkpoint == o && bool(s.start_binding(readonly,{0},fork.source)),
+            "read-only row did not bind O");
+    auto f = next_event<q35::ContextProgress>(s);
+    require(f.operations.state_forks == 1 && s.checkpoint_metadata(o).leased,
+            "native Fork did not retain O's State source pin");
+    const auto fork_owner = cache.adopt(s, fork, readonly, 3, false, f.private_points, f.retired_checkpoints);
+    require(fork_owner != fork.owner, "read-only row replaced O's catalog owner");
+    auto request = base(4,true);
+    auto choice = cache.candidates(s, request, UINT32_MAX, {}, 4).front();
+    require(choice.source.checkpoint == o && !choice.take_over, "lease did not mask takeover");
+    auto attempt = s.start_binding(request,{1},choice.source);
+    require(!attempt && attempt.source_valid, "leased Fork unexpectedly fit");
+    cache.retain_source(s,4,choice);
+    auto cursor = cache.begin_reclaim(s, {}, {rt::ReclaimPurpose::FreshAdmission,4});
+    require(cache.reclaim(s,attempt.assessment,{&o,1},cursor) == rt::ReclaimProgress::Transferring &&
+            s.has_context_operation(), "pressure did not submit asynchronous reclaim");
+    // A cancel arrives during transfer. Process it at the next boundary,
+    // before re-preparing R's retained decision.
+    while (s.has_context_operation()) (void)s.poll();
+    require(s.abort(*f.sequence).status == rt::ConsumeStatus::Consumed, "Fork cancellation failed");
+    cache.abandon(s, fork_owner);
+    while (s.has_context_operation()) (void)s.poll();
+    require(s.valid_checkpoint(d) && !s.checkpoint_state_on_device(d) && !s.checkpoint_metadata(o).leased,
+            "demotion or lease did not retire");
+    require(cache.prepare_source(s,request,choice,4), "retained choice disappeared");
+    auto bound = s.start_binding(request,{1},choice.source);
+    require(bool(bound), "retry did not fit");
+    cache.binding_started(4,bound.retired_points,bound.consumed_source);
+    const auto r = next_event<q35::ContextProgress>(s);
+    require(r.published && r.operations.state_forks == 1 && !r.operations.state_moves &&
+            !bound.consumed_source && bound.retired_points.empty() && r.retired_checkpoints.empty() &&
+            s.valid_checkpoint(o), "untagged retry moved or retired the previously leased source");
+    require(s.abort(*r.sequence).status == rt::ConsumeStatus::Consumed, "retry did not cancel");
+    while (s.has_context_operation()) (void)s.poll();
+    cache.release_source(s,4);
+    // Parking a younger reference prevents an ordinary Move. Only a new
+    // decision with live revocation rights can consume O, never its old Fork.
+    auto parked = cache.candidates(s, request, UINT32_MAX, {}, 6).front();
+    cache.retain_source(s,6,parked);
+    auto fresh = cache.candidates(s, request, UINT32_MAX, {}, 5).front();
+    require(fresh.source.checkpoint == o && !fresh.source.consume_source &&
+            cache.prepare_source(s, request, fresh, 5, rt::ReclaimRights{rt::ReclaimPurpose::FreshAdmission,5}),
+            "new decision did not respect the parked reference");
+    auto moved = s.start_binding(request,{0},fresh.source);
+    require(moved && moved.consumed_source == o, "fresh revoking Move refused");
+    cache.binding_started(5,moved.retired_points,moved.consumed_source);
+    const auto m = next_event<q35::ContextProgress>(s);
+    require(m.operations.state_moves == 1 && !m.operations.state_forks &&
+            m.retired_checkpoints == std::vector{o} && !s.valid_checkpoint(o) &&
+            !cache.retained_source(6) && cache.source_revocations(6) == 1,
+            "Move did not retire O and revoke only its younger waiter");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "lease-retry") {
+            untagged_lease_retry();
+            return 0;
+        }
         validate_work_and_commit();
         oversized_grants();
         mixed_pending_commit();

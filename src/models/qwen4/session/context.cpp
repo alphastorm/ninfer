@@ -122,12 +122,20 @@ Session::inspect_source(const RequestBasePlan& base, std::optional<CheckpointHan
                         bool consume, std::span<const CheckpointHandle> carried,
                         std::span<const CheckpointHandle> retired, runtime::PlacementId target,
                         const ResumeState* resume) const {
+    return inspect_source_in(base, h, consume, carried, retired, target, resume, nullptr);
+}
+
+std::optional<SourceCandidate>
+Session::inspect_source_in(const RequestBasePlan& base, std::optional<CheckpointHandle> h,
+                           bool consume, std::span<const CheckpointHandle> carried,
+                           std::span<const CheckpointHandle> retired, runtime::PlacementId target,
+                           const ResumeState* resume, const ReclaimProjection* view) const {
     const auto& p = *impl_;
     if (target.value != 0) throw std::invalid_argument("Qwen4 has one context placement");
     if (resume && (!resume->state_ || resume->state_->owner != &p || !resume->state_->sequence ||
                    resume->state_->sequence->request != base.plan_))
         throw std::invalid_argument("resume state belongs to another Session");
-    if (h && !p.source_matches(base, *h, resume)) return {};
+    if (h && ((view && !view->valid_checkpoint(*h)) || !p.source_matches(base, *h, resume))) return {};
     SourceCandidate out;
     out.checkpoint    = h;
     out.placement     = target;
@@ -142,8 +150,12 @@ Session::inspect_source(const RequestBasePlan& base, std::optional<CheckpointHan
         const auto image   = c.snapshot.continuation().image;
         const auto& states = p.directory.states();
         const bool own     = resume && resume->snapshot_handle() == h;
-        out.consume_source = (consume || own) && p.checkpoints[h->index].pins == 0 &&
-                             states.can_recover_exclusively(image);
+        if ((consume || own) && p.checkpoints[h->index].pins == 0) {
+            const auto removed = view ? std::ranges::count_if(view->retired_checkpoints(), [&](auto point) {
+                return p.checkpoints.at(point).snapshot.continuation().image == image;
+            }) : 0;
+            out.consume_source = states.can_recover_exclusively(image, removed);
+        }
         out.transfers = c.snapshot.restore_requirements(p.directory);
         if (!out.consume_source && states.device_resident(image) &&
             (!states.host_resident(image) || states.source_pins(image)))
@@ -156,17 +168,21 @@ Session::inspect_source(const RequestBasePlan& base, std::optional<CheckpointHan
             });
     }
     for (const auto point : carried)
-        if ((!h || point != *h || !out.consume_source) && p.source_matches(base, point, resume) &&
+        if ((!h || point != *h || !out.consume_source) && (!view || view->valid_checkpoint(point)) &&
+            p.source_matches(base, point, resume) &&
             p.checkpoints.at(point).frontier() <= out.reused_tokens)
             out.private_points.push_back(point);
     for (const auto point : retired)
-        if ((!h || point != *h) && valid_checkpoint(point) &&
+        if ((!h || point != *h) && (view ? view->valid_checkpoint(point) : valid_checkpoint(point)) &&
             std::find(out.retired_points.begin(), out.retired_points.end(), point) ==
                 out.retired_points.end())
             out.retired_points.push_back(point);
     if (h) {
         const auto& snapshot = p.checkpoints.at(*h).snapshot;
         std::vector<const detail::Snapshot*> retired_snapshots;
+        if (view)
+            for (auto point : view->retired_checkpoints())
+                retired_snapshots.push_back(&p.checkpoints.at(point).snapshot);
         for (auto point : out.retired_points)
             retired_snapshots.push_back(&p.checkpoints.at(point).snapshot);
         if (out.consume_source) retired_snapshots.push_back(&snapshot);
