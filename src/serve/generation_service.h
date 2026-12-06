@@ -6,8 +6,10 @@
 #include "ninfer/engine.h"
 #include "product/config/options.h"
 #include "serve/request.h"
+#include "serve/serving_checkpoints.h"
 
 #include <chrono>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -21,6 +23,7 @@
 
 namespace ninfer::serve {
 
+class CheckpointIdentity;
 struct RequestLifetime;
 struct RequestCapacity;
 
@@ -87,6 +90,7 @@ struct PreparedRequest {
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
     std::shared_ptr<RequestLifetime> lifetime;
+    std::unique_ptr<ResponsePublication> publication;
 };
 
 class GenerationService {
@@ -118,7 +122,9 @@ public:
                                           GenerationConsumerMode consumer_mode,
                                           ninfer::GenerationObservationOptions observation = {},
                                           std::function<bool()> is_cancelled               = {},
-                                          ContextCacheHints context_cache = {}) const;
+                                          ContextCacheHints context_cache = {},
+                                          std::unique_ptr<ResponsePublication> publication = {},
+                                          std::span<ChatTurn> retained_input = {}) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
 
@@ -132,9 +138,21 @@ public:
 
     void warmup();
 
-    void request_stop() noexcept { engine_->request_stop(); }
+    void attach_checkpoints(OpenAIResponsesStore&, const std::string& model, const std::string& instance);
+    SessionCheckpointService* checkpoints() const { return checkpoints_ ? &checkpoints_->service() : nullptr; }
+    std::unique_ptr<ResponsePublication> publication(bool, const std::optional<std::string>&, const std::string&);
+    void request_stop() noexcept;
+    int finish_serving(bool listening_ok) {
+        // HTTP producers are joined. Retire their remaining device work at the
+        // same synchronous Engine boundary used after warmup; keep its control
+        // mailbox alive until all final exports and acknowledgements finish.
+        return serving_exit_status(listening_ok, checkpoints(), [&]{ engine_->reset_measurement_peaks(); });
+    }
 
 private:
+    CheckpointIdentity checkpoint_identity(const std::string& model) const;
+    std::shared_ptr<SessionCheckpointService> build_checkpoint_service(OpenAIResponsesStore&,
+        const std::string& model, const std::string& instance);
     [[nodiscard]] std::function<bool()>
     preparation_cancellation(std::function<bool()> external) const;
 
@@ -152,7 +170,9 @@ private:
     prepare_impl(const GenerationRequest& req, GenerationConsumerMode consumer_mode,
                  ninfer::GenerationObservationOptions observation,
                  std::function<bool()> is_cancelled, ContextCacheHints context_cache,
-                 CacheParticipation cache_participation, DeadlinePolicy deadline_policy) const;
+                 CacheParticipation cache_participation, DeadlinePolicy deadline_policy,
+                 std::unique_ptr<ResponsePublication> publication = {},
+                 std::span<ChatTurn> retained_input = {}) const;
     [[nodiscard]] std::shared_ptr<RequestLifetime>
     acquire_request_lifetime(DeadlinePolicy deadline_policy) const;
 
@@ -160,6 +180,8 @@ private:
     std::optional<std::string> principal_reuse_scope_;
     std::unique_ptr<ninfer::Engine> engine_;
     std::shared_ptr<RequestCapacity> request_capacity_;
+    std::unique_ptr<ServingCheckpoints> checkpoints_;
+    std::atomic<bool> draining_{false};
 };
 
 } // namespace ninfer::serve

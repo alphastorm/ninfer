@@ -59,6 +59,13 @@ public:
                              Now now = Clock::now);
     ~AutomaticCheckpointQueue() override;
     [[nodiscard]] bool stopping() const noexcept { return stopping_.load(); }
+    // request_stop sets the latch under this same lock. Hold only for the RAM
+    // insertion, never for a socket probe, native settlement or notification.
+    [[nodiscard]] std::unique_lock<std::mutex> guard_response_insert() const {
+        std::unique_lock lock(signal_.mutex);
+        if (stopping()) return {};
+        return lock;
+    }
     [[nodiscard]] bool allows_pressure_loss() const noexcept override { return !stopping(); }
     void completed_turn(std::string_view session, std::string_view tag, std::uint64_t order, bool worthwhile) noexcept;
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;

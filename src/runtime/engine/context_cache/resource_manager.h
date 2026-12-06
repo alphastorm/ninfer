@@ -175,6 +175,20 @@ public:
         }
     }
 
+    // Worker command under the session publication latch. Preserve the order
+    // floor so a delayed acknowledgement cannot promote an older candidate.
+    bool retire_name(CheckpointGate& gate, std::string_view tag) {
+        std::lock_guard lock(gate.mutex);
+        if (gate.tag != tag || tag.empty()) return false;
+        for (auto& owner : owners_)
+            if (owner.gate.get() == &gate && !owner.awaiting_store &&
+                owner.publication_order == gate.order && owner.tag == tag) clear_name(owner);
+        gate.tag.clear();
+        gate.advance();
+        ++replacement_revision_;
+        return true;
+    }
+
     std::vector<Handle> export_points(const CheckpointGate& gate) const {
         for (const auto& o : owners_)
             if (o.gate.get() == &gate && !o.awaiting_store && o.publication_order == gate.order &&

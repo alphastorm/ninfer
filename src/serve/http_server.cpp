@@ -6,6 +6,8 @@
 #include "serve/http_transport.h"
 #include "serve/openai_common.h"
 #include "serve/request_log.h"
+#include "serve/request_validation.h"
+#include "serve/session_checkpoint_service.h"
 
 #include <nlohmann/json.hpp>
 
@@ -375,17 +377,48 @@ void HttpServer::stop_stats_reporter() {
     stats_thread_.join();
 }
 
-void register_checkpoint_routes(httplib::Server& server) {
-    const auto unavailable = [](const httplib::Request&, httplib::Response& res) {
-        write_openai_error(res, {.status = 503, .type = "server_error",
-            .message = "Durable checkpoints are unavailable in this build", .code = "checkpoints_unavailable"});
+void register_checkpoint_routes(httplib::Server& server, SessionCheckpointService* checkpoints) {
+    auto handle = [checkpoints](const httplib::Request& req, httplib::Response& res) {
         res.set_header("Cache-Control", "no-store");
+        if (!checkpoints) {
+            write_openai_error(res, {.status = 503, .type = "server_error",
+                .message = "Durable checkpoints are unavailable in this build", .code = "checkpoints_unavailable"});
+            return;
+        }
+        // All routes are behind the same pre-routing API-key check; K5 prohibits an anonymous store.
+        auto session = parse_client_session_header(req, true);
+        const auto accept = [&](std::string_view selector) {
+            auto digest = parse_client_identity_sha256(selector, "session_sha256");
+            if (session && !credential_equal(*session, digest))
+                bad_request("conflicting session capabilities", "session_sha256");
+            session = std::move(digest);
+        };
+        if (req.matches.size() > 1) accept(req.matches[1].str());
+        if (!req.body.empty() || req.method == "POST") {
+            auto body = parse_json_body(req);
+            if (!body.is_object() || body.size() != 1 || !body.contains("session_sha256") ||
+                !body.at("session_sha256").is_string()) bad_request("expected session_sha256", "session_sha256");
+            accept(body.at("session_sha256").get_ref<const std::string&>());
+        }
+        if (!session) bad_request("session capability required", "session_sha256");
+        nlohmann::json body;
+        if (req.method == "POST") {
+            body = checkpoints->save(*session);
+            res.status = body.at("committed").get<bool>() ? 200 : 409;
+        } else if (req.method == "DELETE") {
+            const auto result = checkpoints->erase(*session);
+            if (result.reason != runtime::DurableReason::None) {
+                res.status = 409;
+                body = {{"state","unavailable"}, {"reason",runtime::durable_reason_name(result.reason)}};
+            } else body = {{"state", result.erased ? "deleted" : "missing"}};
+        } else body = checkpoints->status(*session);
+        res.set_content(body.dump(), "application/json");
     };
-    server.Post("/v1/ninfer/checkpoints", unavailable);
-    server.Get("/v1/ninfer/checkpoints/status", unavailable);
-    server.Get(R"(/v1/ninfer/checkpoints/([0-9a-f]{64})/status)", unavailable);
-    server.Delete("/v1/ninfer/checkpoints", unavailable);
-    server.Delete(R"(/v1/ninfer/checkpoints/([0-9a-f]{64}))", unavailable);
+    server.Post("/v1/ninfer/checkpoints", handle);
+    server.Get("/v1/ninfer/checkpoints/status", handle);
+    server.Get(R"(/v1/ninfer/checkpoints/([0-9a-f]{64})/status)", handle);
+    server.Delete("/v1/ninfer/checkpoints", handle);
+    server.Delete(R"(/v1/ninfer/checkpoints/([0-9a-f]{64}))", handle);
 }
 
 void HttpServer::register_routes() {
@@ -406,17 +439,23 @@ void HttpServer::register_routes() {
                         [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
     }
 
-    server_.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+    register_api_auth(server_, options_.api_key);
+    register_monitor_routes();
+    register_application_routes();
+}
+
+void register_api_auth(httplib::Server& server, const std::string& api_key) {
+    server.set_pre_routing_handler([&api_key](const httplib::Request& req, httplib::Response& res) {
         ensure_http_request_id(req, res);
-        if (options_.api_key.empty() || req.path == "/health" || req.method == "OPTIONS") {
+        if (api_key.empty() || req.path == "/health" || req.method == "OPTIONS") {
             return httplib::Server::HandlerResponse::Unhandled;
         }
         // Accept both the OpenAI-style bearer token and the Anthropic-style
         // x-api-key header so OpenAI clients and Claude Code (ANTHROPIC_API_KEY
         // -> x-api-key, ANTHROPIC_AUTH_TOKEN -> Authorization: Bearer) both work.
         const bool bearer_ok =
-            matches_bearer_credential(req.get_header_value("Authorization"), options_.api_key);
-        const bool x_api_key_ok = credential_equal(req.get_header_value("x-api-key"), options_.api_key);
+            matches_bearer_credential(req.get_header_value("Authorization"), api_key);
+        const bool x_api_key_ok = credential_equal(req.get_header_value("x-api-key"), api_key);
         if (!bearer_ok && !x_api_key_ok) {
             ApiError error;
             error.status  = 401;
@@ -434,6 +473,9 @@ void HttpServer::register_routes() {
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
+}
+
+void HttpServer::register_application_routes() {
     server_.set_exception_handler(
         [this](const httplib::Request& req, httplib::Response& res, std::exception_ptr ep) {
             ensure_http_request_id(req, res);
@@ -489,8 +531,6 @@ void HttpServer::register_routes() {
         res.set_content(format_status_json(options_, service_->engine_options(), public_model_id_,
             service_->description(), service_->startup_report(), snapshot.runtime, available), "application/json");
     });
-    register_checkpoint_routes(server_);
-    register_monitor_routes();
     server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
         const bool available = service_ != nullptr && service_->is_available();
         res.status           = available ? 200 : 503;
@@ -582,6 +622,8 @@ void HttpServer::attach(GenerationService& service) {
         throw std::logic_error("loaded artifact model name must not be empty");
     }
     public_model_id_ = options_.model_id_override.value_or(load.model_name);
+    service.attach_checkpoints(openai_responses_store_, public_model_id_, observations_.instance_id());
+    register_checkpoint_routes(server_, service.checkpoints());
     service_         = &service;
     observations_.attach(service.snapshot());
     metrics_.configure(public_model_id_, service.engine_options(), service.startup_report(),

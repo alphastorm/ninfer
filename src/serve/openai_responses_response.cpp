@@ -540,16 +540,21 @@ OpenAIResponsesStreamFinish OpenAIResponsesEventStream::finish(const GenerationO
     return finished;
 }
 
-std::string OpenAIResponsesEventStream::terminal(const BuiltOpenAIResponse& response) {
+std::string OpenAIResponsesEventStream::terminal_candidate(const BuiltOpenAIResponse& response) const {
     if (!impl_->finish_built || impl_->terminal_emitted) {
         throw std::logic_error("invalid Responses terminal event state");
     }
-    impl_->terminal_emitted  = true;
     const std::string status = response.body.at("status").get<std::string>();
     const std::string type   = status == "completed"    ? "response.completed"
                                : status == "incomplete" ? "response.incomplete"
                                                         : "response.failed";
-    return sse(impl_->event(type, Json{{"response", response.body}}));
+    return sse(Json{{"type", type}, {"response", response.body}, {"sequence_number", impl_->sequence}});
+}
+
+std::string OpenAIResponsesEventStream::terminal(const BuiltOpenAIResponse& response) {
+    auto frame = terminal_candidate(response);
+    impl_->terminal_emitted = true;
+    return frame;
 }
 
 std::string OpenAIResponsesEventStream::failed(const ApiError& error) {

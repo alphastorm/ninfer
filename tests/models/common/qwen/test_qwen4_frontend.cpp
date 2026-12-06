@@ -716,6 +716,18 @@ int test_synthetic_qwen4() {
 
 } // namespace
 
+ninfer::models::qwen::LoadedFrontendIdentity qwen4_fixture_loaded_identity(bool vision) {
+    const auto synthetic = synthetic_tokenizer();
+    const auto tokenizer = synthetic.tokenizer.dump();
+    const auto config = synthetic.config.dump();
+    const auto source = read_file(kQwen4Template);
+    qwen::FrontendResources resources{.text = {tokenizer, config, source, synthetic.generation}};
+    qwen::parse_resources(resources, synthetic.rows, {});
+    resources.processor = fi::ProcessorOptions{};
+    return qwen::make_frontend(resources, {.vision_enabled = vision},
+                               qwen::default_sampling_defaults(resources)).loaded_identity();
+}
+
 int test_qwen4_frontend() {
     const int synthetic = test_synthetic_qwen4();
     return synthetic + test_qwen4_golden_ids();

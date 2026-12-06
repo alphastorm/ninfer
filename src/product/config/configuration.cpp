@@ -92,6 +92,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
     for (const auto& spec : fields()) {
         if (!applies_to(spec, out.entry)) continue;
         if ((spec.scope == Scope::Cli && !cli) || (spec.scope == Scope::Serve && !server)) continue;
+        if (spec.field >= Field::CheckpointDirectory && spec.field <= Field::ShutdownReport &&
+            server->checkpoint_directory.empty() && !launch.provenance.fields.contains(spec.key))
+            continue; // Keep the ordinary in-memory launch report unchanged.
         ConfigurationValue value;
         switch (spec.field) {
         case Field::ModelPath:
@@ -292,15 +295,32 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
             value = std::uint64_t{server->response_store_max_bytes};
             break;
         case Field::CheckpointDirectory:
+            value = server->checkpoint_directory.string();
+            break;
         case Field::CheckpointQuota:
+            value = server->checkpoint_quota;
+            break;
         case Field::CheckpointStagingCapacity:
+            value = server->checkpoint_staging_capacity;
+            break;
         case Field::CheckpointWriteBufferCapacity:
+            value = server->checkpoint_write_buffer_capacity;
+            break;
         case Field::CheckpointMinTokens:
+            value = std::uint64_t{server->checkpoint_min_tokens};
+            break;
         case Field::CheckpointAutosave:
+            value = server->checkpoint_autosave;
+            break;
         case Field::CheckpointRequireOriginAuth:
+            value = server->checkpoint_require_origin_auth;
+            break;
         case Field::CheckpointPressureSave:
+            value = server->checkpoint_pressure_save;
+            break;
         case Field::ShutdownReport:
-            continue;
+            value = server->shutdown_report.string();
+            break;
         case Field::LogLevel:
             value = std::string(log_level_name(launch.logging.level));
             break;

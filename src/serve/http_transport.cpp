@@ -94,9 +94,14 @@ void SseTransport::write(const std::vector<std::string>& items, Clock::time_poin
     for (const std::string& item : items) { write(item, now); }
 }
 
+bool SseTransport::disconnected() {
+    if (cancelled_.load(std::memory_order_acquire)) return true;
+    if (sink_.is_writable && !sink_.is_writable()) return mark_cancelled();
+    return false;
+}
+
 bool SseTransport::poll(Clock::time_point now) {
-    if (cancelled_.load(std::memory_order_acquire)) { return true; }
-    if (sink_.is_writable && !sink_.is_writable()) { return mark_cancelled(); }
+    if (disconnected()) { return true; }
     if (now - last_write_ < heartbeat_interval_) { return false; }
     if (!sink_.write(kHeartbeatComment.data(), kHeartbeatComment.size())) {
         return mark_cancelled();

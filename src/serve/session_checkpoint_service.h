@@ -48,6 +48,7 @@ struct SessionCheckpointBindings {
         const runtime::ContinuationCheckpointReader&, const runtime::RuntimeFingerprintV2&,
         const runtime::DurableCheckpointStats&, const runtime::DurableLimits&)> prepare_import;
     std::function<void(std::string_view, std::string_view)> response_stored;
+    std::function<void(std::string_view, std::string_view)> response_deleted;
     std::function<std::uint64_t()> engine_progress;
     std::function<void()> notify_engine;
 
@@ -89,6 +90,9 @@ public:
                              SessionCheckpointServiceOptions, Receipt,
                              AutomaticCheckpointQueue::Now = AutomaticCheckpointQueue::Clock::now);
     ~SessionCheckpointService() override;
+    void observe_responses(OpenAIResponsesStore&);
+    // Retained verifier references may outlive the attachment and its Engine.
+    void detach() noexcept;
 
     [[nodiscard]] runtime::DurableImportResult restore(
         std::string_view session, std::optional<std::string_view> required_response,
@@ -101,6 +105,9 @@ public:
     void publication_changed() noexcept;
     void storage_changed() noexcept;
     void engine_progress_changed() noexcept;
+    void request_stop() noexcept { automatic_.request_stop(); }
+    [[nodiscard]] bool stopping() const noexcept { return automatic_.stopping(); }
+    [[nodiscard]] auto guard_response_insert() const { return automatic_.guard_response_insert(); }
     [[nodiscard]] bool final_save() noexcept;
 
     [[nodiscard]] std::optional<std::uint64_t> terminal_revision() const noexcept override {
@@ -132,6 +139,7 @@ private:
     const SessionCheckpointServiceOptions options_;
     const Receipt emit_;
     std::mutex operations_mutex_, final_mutex_;
+    std::once_flag detached_;
     std::unordered_map<std::string, std::weak_ptr<std::mutex>> operations_;
     std::optional<bool> final_result_;
     AutomaticCheckpointQueue automatic_;

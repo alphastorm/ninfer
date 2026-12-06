@@ -120,7 +120,7 @@ int main() {
 
     {
         httplib::Server server;
-        register_checkpoint_routes(server);
+        register_checkpoint_routes(server, nullptr); // no checkpoint directory
         const int port = server.bind_to_any_port("127.0.0.1");
         if (port < 0) return check(false, "cannot bind checkpoint route test");
         std::thread worker([&] { server.listen_after_bind(); });

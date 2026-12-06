@@ -611,15 +611,32 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
             parsed.serve.response_store_max_bytes = u64();
             break;
         case Field::CheckpointDirectory:
+            parsed.serve.checkpoint_directory = path();
+            break;
         case Field::CheckpointQuota:
+            parsed.serve.checkpoint_quota = u64();
+            break;
         case Field::CheckpointStagingCapacity:
+            parsed.serve.checkpoint_staging_capacity = u64();
+            break;
         case Field::CheckpointWriteBufferCapacity:
+            parsed.serve.checkpoint_write_buffer_capacity = u64();
+            break;
         case Field::CheckpointMinTokens:
+            parsed.serve.checkpoint_min_tokens = u32();
+            break;
         case Field::CheckpointAutosave:
+            parsed.serve.checkpoint_autosave = boolean();
+            break;
         case Field::CheckpointRequireOriginAuth:
+            parsed.serve.checkpoint_require_origin_auth = boolean();
+            break;
         case Field::CheckpointPressureSave:
+            parsed.serve.checkpoint_pressure_save = boolean();
+            break;
         case Field::ShutdownReport:
-            field_error(spec, setting->source, command.config_path, "not available in this build");
+            parsed.serve.shutdown_report = path();
+            break;
         case Field::LogLevel:
             launch.logging.level = parse_log_level(string());
             break;
@@ -717,6 +734,17 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
             parsed.serve.api_key = read_api_key_file(api_key_file);
         } catch (const std::invalid_argument& error) { fail(Field::ApiKeyFile, error.what()); }
     }
+    const auto& server = parsed.serve;
+    if (!server.checkpoint_directory.empty()) {
+        if (server.api_key.empty()) fail(Field::CheckpointDirectory, "requires an API key");
+        if (server.binary_sha256.empty() || server.artifact_sha256.empty() || server.config_sha256.empty())
+            fail(Field::CheckpointDirectory, "requires binary, artifact and config SHA-256 digests");
+        // An omitted Host budget is resolved by model planning. Check the effective pool at attach.
+        if (!engine.context_cache.enabled || engine.context_cache.host_capacity_bytes == 0)
+            fail(Field::CheckpointDirectory, "requires enabled prefix reuse and nonzero Host backing");
+    }
+    if (server.checkpoint_require_origin_auth && (server.checkpoint_directory.empty() || server.api_key.size() < 32))
+        fail(Field::CheckpointRequireOriginAuth, "requires a checkpoint directory and at least 32 API key bytes");
     return parsed;
 }
 
@@ -779,7 +807,6 @@ std::string startup_usage_text(std::string_view executable, EntryPoint entry) {
         if (!spec.negative_flag.empty()) out << " / " << spec.negative_flag;
         if (!spec.argument.empty()) out << ' ' << spec.argument;
         out << "\n      " << spec.description;
-        if (spec.requires_durability) out << " Not available in this build.";
         out << '\n';
     }
     if (entry == EntryPoint::Cli)

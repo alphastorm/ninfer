@@ -120,6 +120,8 @@ public:
     std::vector<std::string> tool_arguments(const ninfer::ToolArgumentsDelta& event);
     std::vector<std::string> tool_end(const ninfer::ToolCallEnd& event);
     OpenAIResponsesStreamFinish finish(const GenerationOutcome& outcome);
+    // Render without consuming the final sequence number: retention can still fail.
+    std::string terminal_candidate(const BuiltOpenAIResponse& response) const;
     std::string terminal(const BuiltOpenAIResponse& response);
     std::string failed(const ApiError& error);
 

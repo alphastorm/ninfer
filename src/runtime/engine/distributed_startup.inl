@@ -116,8 +116,8 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
         capacity.available_after_weights_bytes = prepared.reports.at(rank).free_after_weights_bytes;
         capacity.available_after_startup_bytes = budget.available_after_startup_bytes;
     }
-    load.architecture        = models::architecture_name(setup.architecture());
-    load.model_name          = setup.definition()->info().name;
+    const auto architecture = setup.architecture();
+    describe_loaded_model(load, architecture, setup.definition()->info().name);
     load.prefill_signature   = setup.prefill_signature(options.prefill_chunk);
     load.artifact_bytes_read = setup.definition()->resource_stats().read_bytes;
     load.host_object_count   = setup.definition()->resource_stats().host_object_count;
@@ -145,7 +145,7 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
     load.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     auto instance = std::make_unique<InferenceInstance<Types>>(
-        setup.definition(), std::move(frontend), std::move(executor), std::move(*session),
+        architecture, setup.definition(), std::move(frontend), std::move(executor), std::move(*session),
         std::move(memory));
     return {std::move(instance), std::move(load), std::move(cost.model), std::move(price_refusal)};
 }

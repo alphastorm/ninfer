@@ -45,6 +45,9 @@ public:
     void write(std::string_view item, Clock::time_point now = Clock::now());
     void write(const std::vector<std::string>& items, Clock::time_point now = Clock::now());
 
+    // Check the peer without writing a heartbeat (including at a retention boundary).
+    [[nodiscard]] bool disconnected();
+
     // Called by the Engine wait loop. Besides observing an already-closed socket, a quiet stream
     // periodically writes an SSE comment so TCP_USER_TIMEOUT has traffic with which to detect an
     // unacknowledged peer. A failed probe marks the request for cancellation.

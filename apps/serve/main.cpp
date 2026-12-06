@@ -108,9 +108,14 @@ int main(int argc, char** argv) {
             }
         });
         const bool ok = server.listen();
+        const int status = service.finish_serving(ok);
         if (!ok) {
             operational_log.listen_failure(options.host, options.port);
             return 1;
+        }
+        if (status != 0) {
+            logger->error("Final checkpoint save or shutdown report failed");
+            return status;
         }
         operational_log.server_stopped();
         return 0;

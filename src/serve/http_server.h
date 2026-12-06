@@ -44,7 +44,8 @@ void apply_client_session_header(const httplib::Request& request, bool authentic
                                  GenerationRequest& generation);
 
 // The availability of checkpoint services is independent of route discovery.
-void register_checkpoint_routes(httplib::Server& server);
+void register_checkpoint_routes(httplib::Server&, SessionCheckpointService*);
+void register_api_auth(httplib::Server&, const std::string& api_key);
 
 class HttpServer {
 public:
@@ -87,6 +88,7 @@ private:
     [[nodiscard]] std::shared_ptr<RequestLifecycle> begin_request(RequestLogContext context);
 
     void register_routes();
+    void register_application_routes();
     void register_monitor_routes();
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
     void handle_messages(const httplib::Request& req, httplib::Response& res);
