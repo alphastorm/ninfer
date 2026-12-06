@@ -286,6 +286,38 @@ void reopened_quota(bool making_space) {
     check(root.tree_bytes() <= options.quota_bytes, "reopened scratch cleanup left usage above quota");
 }
 
+void scratch_marker_sync_fit(bool fits) {
+    Temp temp;
+    auto options = store_options(temp.path);
+    const auto queue = std::make_shared<FileReadQueue>();
+    const auto first = save(sv::SessionCheckpointStore(options, identity(), queue), snapshot());
+    check(first.committed(), "could not seed acknowledged current");
+    const auto root = ninfer::io::DurableDirectory::open_root(temp.path, false);
+    const auto live = root.tree_bytes();
+    // Two identical live footprints fit, even if the unlinked marker returns.
+    options.quota_bytes = 2 * live + std::filesystem::file_size(current(temp.path)) - !fits;
+    kill_at_pointer(options, Fault::BeforeRename, "resp-b");
+    sv::SessionCheckpointStore reopened(options, identity(), queue);
+    check(reopened.load(session).checkpoint.value().generation == first.generation, "could not cache current");
+    static bool faulted;
+    faulted = false;
+    hook.store(+[](Fault op, std::string_view name) {
+        if (op == Fault::Sync && name.ends_with(session) && !std::exchange(faulted, true)) return EIO;
+        return 0;
+    });
+    const auto next = save(reopened, snapshot(foreign));
+    hook.store(nullptr);
+    check(faulted, "did not reach marker directory sync");
+    if (fits) {
+        check(next.committed(), "marker sync error skipped independently sufficient tombstone cleanup");
+        check(reopened.load(foreign).checkpoint.value().generation == next.generation, "new current was not retained");
+    } else {
+        check(!next.committed() && next.reason == Reason::IoUnavailable && reopened.load(foreign).state == Load::Missing,
+              "unconfirmed marker unlink proved a fit");
+    }
+    check(reopened.load(session).checkpoint.value().generation == first.generation, "scratch cleanup lost old current");
+}
+
 void retained_marker_credit() {
     Temp temp;
     sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
@@ -381,6 +413,10 @@ int main(int argc, char** argv) {
             const std::string_view name = argv[1];
             if (name == "reopened_gc_quota") return reopened_quota(false);
             if (name == "reopened_save_quota") return reopened_quota(true);
+            if (name == "scratch_marker_sync_fit") {
+                scratch_marker_sync_fit(false);
+                return scratch_marker_sync_fit(true);
+            }
             if (name == "retained_marker_credit") return retained_marker_credit();
             if (name == "durable_marker_cleanup") return durable_marker_cleanup();
             throw std::runtime_error("unknown checkpoint store case");
