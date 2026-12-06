@@ -317,7 +317,6 @@ private:
         for (std::size_t i = 0; i < victims.size(); ++i) {
             if (victims[i].outcome != PressureCheckpointOutcome::Settled) continue;
             const bool terminal = !handler || !oracle || victims[i].reason != DurableReason::None;
-            if ((pending || !denied.empty()) && !terminal) continue;
             auto proof = oracle ? oracle->pin_recoverable(names[i].digest, names[i].tag) : nullptr;
             const auto verification = proof ? verify(*proof, proof->limits()) : Verification::Rejected;
             if (verification != Verification::Covered) {
@@ -329,10 +328,10 @@ private:
                 // this plan rather than parking resident work on a nonexistent producer.
                 if (verification == Verification::Unreadable) {
                     unreadable = true;
-                } else if (terminal) {
+                } else if (terminal ||
+                           handler->invalidate_saved(names[i].digest, names[i].tag) != PressureCheckpointOutcome::Pending) {
                     denied.push_back(names[i]);
                 } else {
-                    handler->invalidate_saved(names[i].digest, names[i].tag);
                     pending = true;
                 }
             } else if (!pending && !unreadable && denied.empty()) {

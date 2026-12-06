@@ -104,11 +104,11 @@ public:
     [[nodiscard]] bool final_save() noexcept;
 
     [[nodiscard]] std::optional<std::uint64_t> terminal_revision() const noexcept override {
-        return storage_.load() + publication_.load();
+        return store_.terminal().revision();
     }
     [[nodiscard]] bool allows_pressure_loss() const noexcept override { return automatic_.allows_pressure_loss(); }
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;
-    void invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
+    runtime::PressureCheckpointOutcome invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
     [[nodiscard]] std::unique_ptr<runtime::ReclaimableSessionProof>
     pin_recoverable(std::string_view session, std::string_view tag) const noexcept override;
 
@@ -131,7 +131,6 @@ private:
     const SessionCheckpointBindings bindings_;
     const SessionCheckpointServiceOptions options_;
     const Receipt emit_;
-    std::atomic<std::uint64_t> publication_{0}, storage_{0};
     std::mutex operations_mutex_, final_mutex_;
     std::unordered_map<std::string, std::weak_ptr<std::mutex>> operations_;
     std::optional<bool> final_result_;

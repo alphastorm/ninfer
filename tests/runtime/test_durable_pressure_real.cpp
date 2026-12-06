@@ -51,8 +51,9 @@ public:
             }
         }
     }
-    void invalidate_saved(std::string_view s, std::string_view t) noexcept override {
+    PressureCheckpointOutcome invalidate_saved(std::string_view s, std::string_view t) noexcept override {
         if (s == digest && t == seed_tag && !generation->invalidated.exchange(true)) stale.release();
+        return PressureCheckpointOutcome::Pending;
     }
 };
 

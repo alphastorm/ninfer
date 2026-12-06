@@ -52,7 +52,8 @@ public:
     void rename(const std::string& name, const DurableDirectory& destination,
                 const std::string& target, bool replace, bool* attempted = nullptr) const;
     // A final symlink is unlinked, never traversed. Syncs the parent on successful removal.
-    [[nodiscard]] bool remove_tree(const std::string& name) const;
+    // Counts regular-file bytes immediately after unlink, even if a later operation fails.
+    [[nodiscard]] bool remove_tree(const std::string& name, std::uint64_t* removed_bytes = nullptr) const;
     void sync() const { file_.sync(); }
     [[nodiscard]] struct stat status() const { return file_.status(); }
     [[nodiscard]] int fd() const noexcept { return file_.fd(); }
@@ -60,7 +61,7 @@ public:
 private:
     DurableDirectory(DurableFile file, dev_t device) noexcept;
     [[nodiscard]] std::uint64_t tree_bytes(unsigned remaining_depth) const;
-    [[nodiscard]] bool remove_tree(const std::string& name, unsigned remaining_depth) const;
+    [[nodiscard]] bool remove_tree(const std::string& name, unsigned remaining_depth, std::uint64_t* removed_bytes) const;
     DurableFile file_;
     dev_t device_;
 };

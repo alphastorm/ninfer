@@ -1,4 +1,6 @@
 #include "test_durable_files.h"
+#include "fixtures/durable/file_faults.h"
+#include "fixtures/durable/store_test.h"
 #include "models/common/qwen/frontend/test_access.h"
 #include "models/qwen4/runtime_types.h"
 #include "models/qwen4/session/session.h"
@@ -7,6 +9,7 @@
 #include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/scheduler.h"
+#include "serve/session_checkpoint_service.h"
 #include "text/tokenizer.h"
 
 #include <future>
@@ -30,6 +33,7 @@ struct AdmissionTestAccess {
         (void)core.try_admit_one(false);
         return core.materializing_.has_value();
     }
+    static void clear_wake(auto& core) { (void)core.consume_admission_check(); }
     static void prefill_residents(auto& core) {
         auto boundary = core.begin_host_phase();
         for (unsigned i = 0; i < 2; ++i) {
@@ -59,6 +63,8 @@ using namespace ninfer::test::durable;
 namespace q4 = models::qwen4;
 namespace ctx = models::context;
 namespace codec = ctx::durable;
+namespace disk = ::durable_test;
+namespace sv = ninfer::serve;
 using Kind = q4::ExecutionUnitKind;
 using Memory = ctx::ContextMemory;
 constexpr unsigned state_bytes = 256, page_bytes = 1024, arena = 10 * page_bytes;
@@ -522,7 +528,9 @@ void pressure_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
                 v.reason = DurableReason::Quota;
             }
         }
-        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+        runtime::PressureCheckpointOutcome invalidate_saved(std::string_view, std::string_view) noexcept override {
+            return runtime::PressureCheckpointOutcome::Settled;
+        }
     };
     std::binary_semaphore settled{0};
     runtime::CheckpointPressure pressure([&](auto& proof, const auto& bound) {
@@ -763,7 +771,9 @@ void resident_pause_before_permission(bool named, const char* root, std::shared_
                 } else ++pending;
             }
         }
-        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+        runtime::PressureCheckpointOutcome invalidate_saved(std::string_view, std::string_view) noexcept override {
+            return runtime::PressureCheckpointOutcome::Settled;
+        }
     };
     auto handler = std::make_shared<Handler>();
     std::counting_semaphore<> verdict{0};
@@ -854,7 +864,9 @@ void admission_history(const char* root, std::shared_ptr<const q4::ModelDefiniti
                 }
             }
         }
-        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+        runtime::PressureCheckpointOutcome invalidate_saved(std::string_view, std::string_view) noexcept override {
+            return runtime::PressureCheckpointOutcome::Settled;
+        }
     };
     auto handler = std::make_shared<Handler>();
     handler->scoped = scoped_epoch;
@@ -1007,6 +1019,335 @@ void admission_history(const char* root, std::shared_ptr<const q4::ModelDefiniti
     if (source) require(core.checkpoint_call(Core::CheckpointCall::Prepare, [&] {
         require(f.s.valid_checkpoint(*source) == (waiter < 100), "native publication did not honor the actual Move/Fork");
     }), "could not inspect published binding");
+}
+
+enum class ServiceEdge { Slot, Status, InvalidateFull, RefusedRestore, Explicit, MixedPending };
+
+// Capture real native bytes before the Engine worker owns the fixture. The disk
+// writer, producer table, proof reader, and live placement still run in the test.
+struct AdmissionExport {
+    fs::path path;
+    DurableCheckpointStats stats;
+    Json files;
+
+    AdmissionExport(Fixture& f, q4::CheckpointHandle point, fs::path path) : path(std::move(path)) {
+        Writer capture(this->path);
+        stats = f.lease(point).write(capture);
+        files = std::move(capture.inventory);
+    }
+    runtime::DurableExportResult deliver(ContinuationCheckpointWriter& writer) const {
+        for (const auto& [name, info] : files.items()) {
+            const auto payload = disk::read(path / name);
+            if (!writer.write_file(name, 0, payload.size(), disk::bytes(payload), info.at(1).get<unsigned>()))
+                return {.reason = DurableReason::IoUnavailable};
+        }
+        return {.state = runtime::DurableExportState::Exported, .reason = DurableReason::None,
+                .stats = stats, .captured_epoch = {1}};
+    }
+};
+
+void service_admission(ServiceEdge event, const char* root, std::shared_ptr<const q4::ModelDefinition> model,
+                       const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
+    using namespace std::chrono_literals;
+    using Access = runtime::AdmissionTestAccess;
+    using Reason = DurableReason;
+    using Publication = sv::CheckpointResponsePublication;
+    const bool pending_peer = event == ServiceEdge::MixedPending;
+    const bool explicit_save = event == ServiceEdge::Explicit;
+    const bool mixed = event == ServiceEdge::InvalidateFull || pending_peer;
+    const bool uncertain = event == ServiceEdge::Status || event == ServiceEdge::RefusedRestore;
+    constexpr char tag[] = "resp-a";
+    const std::string held_digest(64, 'c');
+    Fixture f(root, model, spec, executor, 2, 0, false, (mixed ? 6 : 3) * page_bytes);
+    const auto seed = [&](unsigned n, TokenId token) {
+        const auto seq = f.bind(n, token, 0);
+        f.grant(seq, n);
+        return f.finish(seq);
+    };
+    const unsigned na = mixed ? 191 : 3, nb = mixed ? 127 : 3;
+    const auto a = seed(na, 40), b = seed(nb, 41);
+    std::ranges::fill(f.rank->memory[0], std::byte{});
+    const AdmissionExport export_a(f, a, f.root / "export-a");
+    std::optional<AdmissionExport> export_b;
+    if (mixed) export_b.emplace(f, b, f.root / "export-b");
+
+    auto response_a = disk::snapshot();
+    auto response_b = disk::snapshot(disk::foreign);
+    response_b.records.back().publication_order = 2;
+    const auto response = [&](std::string_view digest) -> const sv::OpenAIResponseStoreSnapshot* {
+        if (digest == disk::session) return &response_a;
+        if (digest == disk::foreign) return &response_b;
+        return nullptr;
+    };
+    std::counting_semaphore<> activity{0};
+    std::binary_semaphore entered{0}, resume{0};
+    std::counting_semaphore<> pin_blocked{0};
+    std::optional<sv::VerifiedSessionCheckpoint> reader;
+    std::atomic<unsigned> verdicts{0}, notices{0}, checked{0}, losses{0};
+    const auto await = [&](auto ready, const char* message) {
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (!ready()) require(activity.try_acquire_until(deadline), message);
+    };
+    struct ClearFault { ~ClearFault() { disk::hook.store(nullptr); } } clear_fault;
+    std::mutex notify_mutex;
+    // Interpose only on the explicit caller, after its real storage notification.
+    static thread_local std::function<void()> on_storage;
+    runtime::CheckpointPressure* coordinator = nullptr;
+    AdmissionInstance instance{{model->resources().text.tokenizer}, &executor, &f.s};
+    EngineOptions options;
+    options.max_context = spec.shape.max_context;
+    options.max_concurrency = spec.shape.max_concurrency;
+    options.context_cache.enabled = true;
+    runtime::EngineCore<AdmissionInstance> core(instance, options, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
+    using Core = decltype(core);
+    auto pressure = std::make_unique<runtime::CheckpointPressure>([&](auto& proof, const auto& bound) {
+        auto reader = proof.reader();
+        require(proof.fingerprint().native_layout == *f.options.checkpoint_layout, "wrong native proof layout");
+        f.s.validate_checkpoint_import(codec::read_index(*reader, bound), *reader, bound);
+        ++checked;
+        return true;
+    }, [&] { core.checkpoint_wake(); ++verdicts; activity.release(); });
+    coordinator = pressure.get();
+    auto fingerprint = disk::identity().runtime();
+    fingerprint.native_layout = *f.options.checkpoint_layout;
+    const sv::CheckpointIdentity identity(std::move(fingerprint));
+    auto storage = disk::store_options(f.root / "store");
+    auto queue = std::make_shared<disk::FileReadQueue>();
+    const std::string pin_key(64, 'e');
+    const auto write_pin_target = [&](const sv::SessionCheckpointStore& store) {
+        auto snapshot = disk::snapshot(pin_key);
+        snapshot.records.front().response["instructions"] = std::string(4096, 'x');
+        return store.save(snapshot, [&](auto& writer) { return export_a.deliver(writer); }, disk::publish).committed();
+    };
+    if (pending_peer) {
+        // Any one endpoint fits. The unrelated generation plus B does not.
+        require(write_pin_target(sv::SessionCheckpointStore(storage, identity, queue)), "could not size quota");
+        storage.quota_bytes = ninfer::io::DurableDirectory::open_root(storage.root, false).tree_bytes() + 512;
+    }
+    sv::SessionCheckpointStore store(storage, identity, queue);
+    struct UnpublishedRestore final : sv::CheckpointResponsesRestore {
+        runtime::DurableImportResult commit(sv::OpenAIResponseStoreSnapshot, runtime::DurableEngineImport*) override {
+            throw std::logic_error("restore of a missing response reached publication");
+        }
+    };
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        store,
+        sv::SessionCheckpointBindings{
+            .session_epoch = [](auto) { return DurableSessionEpoch{1}; },
+            .export_session = [&](auto digest, auto, auto& writer, const auto&, auto) -> runtime::DurableExportResult {
+                if (digest == disk::session) return export_a.deliver(writer);
+                if (digest == disk::foreign && export_b) return export_b->deliver(writer);
+                // The other legal closure really has a producer, awaiting a busy native placement.
+                return {.reason = Reason::Capacity, .reclaim = {.host_shortage = runtime::DurableHostShortage::Busy}};
+            },
+            .publish_export = [](auto, auto, auto epoch, const auto& sync) { return disk::publish(epoch, sync); },
+            .prepare_import = [](const auto&...) -> runtime::DurablePrepareResult {
+                throw std::logic_error("restore of a missing response reached native import");
+            },
+            .response_stored = [](auto, auto) { throw std::logic_error("unexpected response publication"); },
+            .engine_progress = [&] { return core.durable_progress_.load(); },
+            .notify_engine = [&] {
+                {
+                    std::lock_guard lock(notify_mutex);
+                    if (!coordinator) return;
+                    coordinator->notified();
+                    core.checkpoint_wake();
+                    ++notices;
+                    activity.release();
+                }
+                if (auto between = std::exchange(on_storage, {})) between();
+            },
+            .snapshot = [&](auto digest) -> std::optional<sv::OpenAIResponseStoreSnapshot> {
+                if (auto* snapshot = response(digest)) return *snapshot;
+                return {};
+            },
+            .latest_tag = [&](auto digest) -> std::optional<sv::SessionCheckpointBindings::OrderedTag> {
+                if (auto* snapshot = response(digest))
+                    return sv::SessionCheckpointBindings::OrderedTag{snapshot->latest_response_id,
+                                                                    snapshot->records.back().publication_order};
+                return {};
+            },
+            .session_digests = [&] { return std::vector{disk::session, disk::foreign}; },
+            .publication = [&](auto digest, auto) {
+                if (digest == held_digest) {
+                    entered.release();
+                    resume.acquire();
+                    return Publication::Absent; // frees a slot without writing any bytes
+                }
+                return response(digest) ? Publication::Stored : Publication::Publishing;
+            },
+            .begin_restore = [](auto) { return std::make_unique<UnpublishedRestore>(); },
+            .begin_delete = [](auto, auto) -> std::unique_ptr<sv::CheckpointResponsesDelete> {
+                throw std::logic_error("unexpected response deletion");
+            }},
+        sv::SessionCheckpointServiceOptions{.principal_scope = disk::principal},
+        [&](const Json& receipt) {
+            if (receipt.at("state") == "abandoned") ++losses;
+            if (pending_peer && receipt.at("reason") == "quota") pin_blocked.release();
+            return false;
+        },
+        [] { return sv::AutomaticCheckpointQueue::Clock::time_point{}; });
+    struct Disconnect {
+        std::mutex& mutex;
+        runtime::CheckpointPressure*& coordinator;
+        ~Disconnect() { std::lock_guard lock(mutex); coordinator = nullptr; }
+    } disconnect{notify_mutex, coordinator};
+    struct Unblock {
+        std::binary_semaphore& resume;
+        bool held = true;
+        void release() { if (std::exchange(held, false)) resume.release(); }
+        ~Unblock() { release(); }
+    } unblock{resume};
+    pressure->handler(service);
+    pressure->oracle(service);
+    std::optional<Core::Submission> row;
+    require(core.checkpoint_call(Core::CheckpointCall::Control, [&] {
+        auto& cache = Access::catalog(core);
+        Access::next_request(core);
+        Access::install(core, std::move(pressure));
+        publish_endpoint(f, cache, {a}, f.prompt(na,40), 1,
+                         std::make_shared<runtime::CheckpointGate>(disk::session), tag, true);
+        publish_endpoint(f, cache, {b}, f.prompt(nb,41), 2,
+                         std::make_shared<runtime::CheckpointGate>(disk::foreign), tag, true);
+        if (mixed) {
+            runtime::CheckpointPressure::Selection select(coordinator, 99, runtime::CheckpointPressure::Purpose::Admission);
+            await([&] {
+                const auto access = cache.permit({&a, 1}).access;
+                require(access != runtime::CheckpointAccess::Protected, "could not seed a witnessed saved answer");
+                return access == runtime::CheckpointAccess::Granted;
+            }, "witnessed save did not settle");
+            if (pending_peer) {
+                require(service->erase(disk::session).erased && write_pin_target(store), "could not replace saved coverage");
+                reader = store.load(pin_key).checkpoint;
+                require(bool(reader), "unrelated reader did not pin quota");
+                runtime::PressureCheckpointVictim peer{disk::foreign, tag};
+                service->save_before_eviction({&peer, 1});
+                require(pin_blocked.try_acquire_for(3s), "B never reached its reader-blocked refusal");
+            } else {
+                require(service->save(disk::foreign).at("committed") == true, "could not save the independently covered peer");
+            }
+        }
+        if (uncertain) {
+            disk::hook.store(+[](disk::Fault op, std::string_view name) {
+                if (op == disk::Fault::AfterRename && name == "current")
+                    disk::hook.store(+[](disk::Fault op, std::string_view path) {
+                        return op == disk::Fault::Sync && path.ends_with(disk::session) ? EIO : 0;
+                    });
+                return 0;
+            });
+            const auto revision = service->terminal_revision();
+            require(service->save(disk::session).at("committed") == false &&
+                    fs::exists(disk::current(f.root / "store")) && service->terminal_revision() == revision,
+                    "expected a visible but unconfirmed pointer");
+        }
+        std::array<std::string, 64> keys;
+        std::array<runtime::PressureCheckpointVictim, 64> table;
+        for (unsigned i = 0; i < table.size(); ++i) {
+            const auto suffix = std::to_string(i);
+            keys[i] = i == 0 ? held_digest : i == 1 && (!mixed || pending_peer) ? disk::foreign : std::string(64-suffix.size(), 'd') + suffix;
+            table[i] = {keys[i], tag};
+        }
+        const auto occupied = std::span(table).first(explicit_save ? 1 : table.size());
+        service->save_before_eviction(occupied);
+        require(entered.try_acquire_for(3s) && std::ranges::all_of(occupied, [](const auto& v) {
+                    return v.outcome == runtime::PressureCheckpointOutcome::Pending;
+                }), "producer table was not filled behind the held save");
+        if (mixed && !pending_peer) require(service->erase(disk::session).erased, "could not invalidate the saved answer at capacity");
+
+        auto input = prepared(std::vector<TokenId>(mixed ? 319 : 4, 42), false);
+        const auto summary = input.summary();
+        runtime::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = 1;
+        request.execution.allow_prefix_reuse = false;
+        request.output.raw = true;
+        row.emplace(core.submit(std::move(input), summary, 0, request, OutputConsumerMode::Aggregate, {}));
+        const auto checks = checked.load();
+        const auto verdict = verdicts.load();
+        require(!Access::scan(core), "root fit before a live permission");
+        if (explicit_save) {
+            // Fence the single verifier (not the blocked save coordinator) after
+            // each real admission scan. The empty tag needs no producer or proof.
+            auto fence = [&](unsigned id) {
+                runtime::CheckpointPressure::Selection select(coordinator, id, runtime::CheckpointPressure::Purpose::Admission);
+                await([&] {
+                    return coordinator->permit({{std::to_string(id), ""}}, true).access == runtime::CheckpointAccess::Protected;
+                }, "admission verifier did not finish its pending consultation");
+            };
+            fence(101);
+            const auto revision = service->terminal_revision().value();
+            unsigned sampled = 0;
+            on_storage = [&] {
+                require(!Access::scan(core), "admission released an unverified explicit save");
+                fence(102);
+                require(!Access::scan(core) && cache.waiting_for_checkpoint, "admission did not repark on the queued save");
+                sampled = notices.load();
+                Access::clear_wake(core);
+            };
+            const auto saved = service->save(disk::session);
+            on_storage = {};
+            require(saved.at("committed") == true && sampled, "admission did not observe the in-between Pending answer");
+            require(notices > sampled && service->terminal_revision() == revision + 1,
+                    "N1: no answer wake after admission reparked on the explicit save");
+            return; // actual bind, token, exact native retirement below, still holding the coordinator
+        }
+        await([&] { return verdicts > verdict; }, "no verifier verdict: admission parked without a producer");
+        {
+            runtime::CheckpointPressure::Selection select(coordinator, 100, runtime::CheckpointPressure::Purpose::Admission);
+            const std::array closure{a,b};
+            const auto permission = cache.permit(std::span(closure).first(mixed ? 2 : 1), true);
+            require(permission.access == runtime::CheckpointAccess::Protected && permission.denied.size() == 1 &&
+                    permission.denied.front().digest == disk::session && permission.denied.front().tag == tag &&
+                    permission.denied.front().endpoint && permission.denied.front().endpoint->publication_order == 1 &&
+                    permission.denied.front().endpoint->current() && checked == checks + unsigned(mixed && !pending_peer),
+                    "terminal closure failed to protect exactly the original witnessed victim");
+        }
+        cache.waiting_for_checkpoint = false;
+        require(!Access::scan(core) && cache.waiting_for_checkpoint != mixed &&
+                f.s.valid_checkpoint(a) && f.s.valid_checkpoint(b),
+                "refusal did not reach the pending or isolated-capacity admission outcome");
+        if (mixed) return;
+
+        // No retry is injected here: the real service callback must wake the Engine
+        // and invalidate its retained refusal while the other closure is still pending.
+        Access::clear_wake(core);
+        const auto revision = service->terminal_revision().value();
+        const auto notice = notices.load();
+        if (event == ServiceEdge::Slot) {
+            unblock.release();
+            await([&] { return notices > notice; }, "reusable slot did not notify the Engine");
+        } else {
+            disk::hook.store(nullptr);
+            if (event == ServiceEdge::Status) {
+                require(service->status(disk::session).at("state") == "available", "status did not confirm proof");
+            } else {
+                const auto refused = service->restore(disk::session, "missing", disk::principal, true, true);
+                require(refused.state == runtime::DurableImportState::IdentityMismatch &&
+                        refused.reason == Reason::RequiredResponseMissing, "restore did not refuse the missing response");
+            }
+        }
+        require(notices > notice && service->terminal_revision() == revision + 1,
+                "the terminal fact did not wake the Engine and advance the refusal epoch");
+    }), "could not drive real service admission");
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    bool refused = false;
+    try {
+        const auto result = row->wait(nullptr, CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; }));
+        require(!mixed && result.generated_token_ids == std::vector<TokenId>{11},
+                "terminal service wake did not finish the admitted root");
+    } catch (const RequestError& error) {
+        if (error.kind() != RequestErrorKind::Overloaded) throw;
+        refused = true;
+    }
+    require(refused == mixed && core.is_available(), "wrong final admission outcome");
+    require(core.checkpoint_call(Core::CheckpointCall::Prepare, [&] {
+        require(f.s.valid_checkpoint(a) == mixed && f.s.valid_checkpoint(b) && !losses && (!explicit_save || checked),
+                "admission retired an unproved victim or failed to use the verified one");
+        if (pending_peer) {
+            runtime::PressureCheckpointVictim peer{disk::foreign, tag};
+            service->save_before_eviction({&peer, 1});
+            require(reader && peer.outcome == runtime::PressureCheckpointOutcome::Pending, "refusal settled B before pin release");
+        }
+    }), "could not inspect native publication");
 }
 
 void dormant_cold_capture(std::shared_ptr<const q4::ModelDefinition> model,
@@ -1386,7 +1727,9 @@ void cancel_capture_retry(Fixture& f) {
         void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override {
             consulted.count_down(); // default outcome remains Pending
         }
-        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+        runtime::PressureCheckpointOutcome invalidate_saved(std::string_view, std::string_view) noexcept override {
+            return runtime::PressureCheckpointOutcome::Settled;
+        }
     };
     auto handler = std::make_shared<Pending>();
     runtime::CheckpointPressure pressure([](auto&, const auto&) { return false; }, [] {});
@@ -1629,6 +1972,18 @@ void import_cancel(Fixture& f,bool common) {
 void durable_admission(std::string_view name,const char* root,std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec,runtime::Executor<q4::ExecutionTypes>& executor) {
     constexpr unsigned jobs = runtime::kDurableMaxPoints;
+    for (const auto& [test, event] : std::array{
+             std::pair{"service_slot_reopens", ServiceEdge::Slot},
+             std::pair{"service_explicit_settles", ServiceEdge::Explicit},
+             std::pair{"service_mixed_pending", ServiceEdge::MixedPending},
+             std::pair{"service_status_reopens", ServiceEdge::Status},
+             std::pair{"service_invalidated_full", ServiceEdge::InvalidateFull},
+             std::pair{"service_restore_reopens", ServiceEdge::RefusedRestore}}) {
+        if (name == test) {
+            service_admission(event, root, model, spec, executor);
+            return;
+        }
+    }
     if (name == "resident_pause_before_permission" || name == "untagged_resident_replay") {
         resident_pause_before_permission(name == "resident_pause_before_permission", root, model, spec, executor);
         return;

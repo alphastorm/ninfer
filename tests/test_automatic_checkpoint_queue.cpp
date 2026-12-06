@@ -30,7 +30,7 @@ public:
                 return save(session, ordinal);
             },
             [&] { return CheckpointSaveProgress{engine.load(), publication.load(), storage.load()}; },
-            [&] { std::lock_guard lock(mutex_); ++wakeups; seen_.notify_all(); },
+            [&](CheckpointQueueWake) { std::lock_guard lock(mutex_); ++wakeups; seen_.notify_all(); },
             [&](const auto& receipt) {
                 std::unique_lock lock(mutex_);
                 losses_.push_back(receipt);
@@ -55,8 +55,14 @@ public:
         std::lock_guard lock(mutex_);
         return calls_[std::move(key)];
     }
+    ninfer::runtime::PressureEndpoint witness(std::string_view session) {
+        auto& turn = owners_[std::string(session)];
+        if (!turn) turn = std::make_shared<std::atomic<std::uint64_t>>(1);
+        return {1, turn};
+    }
     Victim ask(std::string_view session, std::string_view tag = "tag",
                std::optional<ninfer::runtime::PressureEndpoint> endpoint = {}) {
+        if (!endpoint && tag == "tag") endpoint = witness(session);
         Victim victim{.session_sha256 = session, .checkpoint_tag = tag, .endpoint = std::move(endpoint)};
         queue.save_before_eviction(std::span(&victim, 1));
         return victim;
@@ -93,6 +99,7 @@ private:
     std::mutex mutex_;
     std::condition_variable seen_;
     std::map<std::string, unsigned> calls_;
+    std::map<std::string, std::shared_ptr<std::atomic<std::uint64_t>>> owners_;
     std::vector<PressureAbandonment> losses_;
     unsigned fences_ = 0, wakeups = 0;
     bool block_loss_;
@@ -148,6 +155,7 @@ void bounded_pressure() {
         return AutomaticCheckpointResult{"tag", Reason::Capacity, false, attempt == 3};
     }, true);
     std::array<Victim, 2> plan{{{"saved", "tag"}, {"loss", "tag"}}};
+    plan[1].endpoint = scenario.witness("loss");
     scenario.queue.save_before_eviction(plan);
     scenario.fence();
     scenario.queue.save_before_eviction(plan);
@@ -185,8 +193,8 @@ void bounded_pressure() {
     scenario.fence();
     check(scenario.calls("saved") == 2, "stale proof left a permanent saved answer");
     scenario.queue.drain();
-    check(scenario.ask("loss").outcome == Outcome::Pending &&
-          scenario.ask("saved").outcome == Outcome::Settled, "drain exposed unsaved pressure loss as permission");
+    check(scenario.ask("loss").reason == Reason::Cancelled &&
+          scenario.ask("saved").reason == Reason::Cancelled, "drain exposed stale pressure permission");
 }
 
 void window_and_full_table() {
@@ -277,15 +285,15 @@ void stop_during_loss_receipt() {
     scenario.advance(10'000);
     check(scenario.abandonment().reason == Reason::IoUnavailable, "loss receipt did not enter its barrier");
     std::thread draining([&] { scenario.queue.drain(); });
-    // A retained terminal answer becomes Pending as soon as Stop has latched, while the
+    // A retained terminal answer becomes Cancelled as soon as Stop has latched, while the
     // blocked callback keeps the drain from returning. No sleep orders the two threads.
     const auto deadline = AutomaticCheckpointQueue::Clock::now() + 1500ms;
-    while (scenario.ask("terminal").outcome == Outcome::Settled &&
+    while (scenario.ask("terminal").reason != Reason::Cancelled &&
            AutomaticCheckpointQueue::Clock::now() < deadline) std::this_thread::yield();
-    const bool stopped = scenario.ask("terminal").outcome == Outcome::Pending;
+    const bool stopped = scenario.ask("terminal").reason == Reason::Cancelled;
     scenario.release_loss();
     draining.join();
-    check(stopped && scenario.ask("loss").outcome == Outcome::Pending,
+    check(stopped && scenario.ask("loss").reason == Reason::Cancelled,
           "Stop exposed asynchronously abandoned loss instead of deferring to final save");
 }
 
@@ -367,16 +375,17 @@ void receipt_belongs_to_turn() {
     s.queue.published("owner", "tag");
     s.queue.completed_turn("owner", "tag", 1, true); // duplicate notification, not a new turn
     s.queue.completed_turn("owner", "not-promoted", 2, false);
-    check(s.ask("owner").outcome == Outcome::Settled && s.ask("owner").reason == Reason::None &&
+    const auto ask_owner = [&] { return s.ask("owner", "tag", ninfer::runtime::PressureEndpoint{1, endpoint}); };
+    check(ask_owner().outcome == Outcome::Settled && ask_owner().reason == Reason::None &&
           s.ask("owner", "stale-plan").reason == Reason::TagMismatch, "a consultation replaced a receipted turn");
     for (unsigned i = 0; i < 63; ++i)
         check(s.ask(std::to_string(i)).outcome == Outcome::Pending, "could not fill queue beside receipt");
-    check(s.ask("overflow").reason == Reason::Capacity, "pruned a turn that already spent its loss receipt");
     const auto wakes = s.wakes();
     s.queue.invalidate_saved("owner", "tag");
     s.await_wakes(wakes + 1);
-    check(s.ask("owner").outcome == Outcome::Settled && s.ask("owner").reason == Reason::IoUnavailable &&
+    check(ask_owner().outcome == Outcome::Settled && ask_owner().reason == Reason::IoUnavailable &&
           s.receipts() == 1, "lost the spent receipt at the table bound");
+    check(s.ask("overflow").outcome == Outcome::Pending, "settled live turn retained its producer slot");
     endpoint.reset();
     s.queue.completed_turn("owner", "next", 3, false);
     check(s.ask("overflow").outcome == Outcome::Pending, "fresh response did not retire the old turn's receipt");

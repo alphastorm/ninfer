@@ -364,7 +364,8 @@ actual progress or 1 s from refusal, not every notification. Engine/admission or
 storage changes can rearm `capacity`; Engine/HTTP publication rearms races/transaction busy,
 successful storage changes rearm `io_unavailable` and cached `quota`. A quota wait behind
 generation pins has no timer or loss budget: retry on an observed pin release or storage
-change. An explicit native save settles the matching tag, still subject to exact proof.
+change. An explicit native save that settles pending work wakes admission after updating
+the matching answer. This wake buys no retry; release still requires exact proof.
 External disk reclamation alone has no notification. A new completed turn resets budget.
 Pressure busy (`transaction_busy` or `capacity` behind a leased image) has no budget/window,
 attempts ≥100 ms apart; still-publishing
@@ -373,16 +374,33 @@ Other retryable pressure refusals use six rearms or 10 s of consecutive persiste
 Automatic alone has no window; exhaustion waits for a new turn, promotion, or (for capacity)
 a successful storage change. Promotion of a tagged automatic entry retains spent *persistent*
 rearms, not automatic busy rearms; an untagged first run remains pending. At the
-64-entry bound prune settled entries without outstanding work before refusing new work.
+64-producer bound, a settled turn has no slot: retain its answer and spent-receipt veto
+with the weak native turn, not with the producer. Retirement or supersession drops the
+old turn; a same-turn installation change preserves only its receipt charge, never a grant.
 If the table cannot admit a victim, or pressure saves are disabled, there is no pending
 producer: require exact current coverage or protect the victim.
+This includes a cached save whose proof fails verification: reserve its replacement slot
+before returning pending, otherwise protect that victim until the next reusable-slot edge.
+Classify it even when another victim in its closure is still pending. Stop
+refuses new producer work (`cancelled`); it does not promise a future retry or permit loss.
 Never synchronously invoke a save on the Engine worker. A completion wakeup cannot count as
 observed progress or arm its own retry.
 
 The handler’s optional terminal revision changes on facts that can supersede a terminal
-refusal: storage commit, erase, quota/space progress, proof change, or Responses publication
-(including LRU eviction and restore). The adapter must signal observed changes, not a
-terminal automatic-save failure itself. Without a revision, use the notification epoch.
+refusal: a storage commit, erase or actual quota/space recovery; the first reusable slot
+in a previously full producer table (including retirement); reconciliation confirming an
+unacknowledged pointer after directory sync; or Responses publication (including LRU
+eviction and restore). Each such transition advances the revision and wakes admission
+directly, without waiting for a coordinator turn. Reconciliation in any operation, even
+a refused restore or save, counts once per previously uncertain pointer; loss of verified
+proof also changes the revision. Neither is a storage retry credit. Reclaiming pre-existing
+bytes (including individual unlinks before a failed GC) is storage progress. A refused
+writer can credit independent bytes freed beyond its retained output; it cannot pay for a
+probe by recycling its own or another writer's unselected output. An independent collector
+can return those bytes to the store. One transaction coalesces its disk changes.
+Neither an ordinary reader pin nor a terminal failure itself changes the revision. A
+settled capacity or I/O refusal gets one save probe per observed storage change, not per
+Engine lease return, notification or producer-slot release. Without a revision, use the notification epoch.
 Replacing the handler or oracle invalidates retained refusals regardless of revision.
 
 At the budget or window limit, try an already-signalled recovery before granting loss; do not
@@ -393,12 +411,13 @@ Stop and matching progress. A signal that overtakes the receipt withdraws it: ne
 on that stale receipt. A failed or unacknowledged delivery spends the turn's receipt but grants
 no loss. Later matching storage progress buys a bounded save opportunity, never a second receipt.
 An in-place same-tag native import inherits the turn, not a fresh receipt. An import with no
-live native predecessor for that turn can only save or provide exact proof. Under persistent
+live native predecessor for that turn, and any consultation without a native witness,
+can only save or provide exact proof; neither may issue or consume a loss receipt. Under persistent
 `io_unavailable` it stays resident until exact proof exists or it is natively retired; an
 admission needing its resources can return `Overloaded`. HTTP ordering is not a native promotion.
 Retain the turn's terminal/abandoned answer; never report abandonment as a saved copy.
-In drain, retryable and retained non-success answers
-remain pending for synchronous final save. Successful coverage still requires K3 victim proof.
+During drain, pressure consultation refuses `cancelled`; final save runs synchronously.
+Successful coverage still requires K3 victim proof.
 
 `ninfer-durable-operation/1`: required `operation` (`save`/`restore`/`pressure`), `state`, `reason`,
 `committed`, `origin` (`authenticated`/`unauthenticated`/`not_checked`), unsigned `frontier_tokens`,

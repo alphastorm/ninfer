@@ -4,9 +4,9 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 
 namespace ninfer::serve {
 
@@ -15,6 +15,7 @@ struct CheckpointSaveProgress {
     std::uint64_t publication = 0;
     std::uint64_t storage = 0;
 };
+enum class CheckpointQueueWake { ProducerAnswer, SlotAvailable };
 
 enum class PressureAbandonLimit : std::uint8_t { Budget, Window, DeferralRefused };
 [[nodiscard]] constexpr std::string_view pressure_abandon_limit_name(PressureAbandonLimit limit) noexcept {
@@ -54,14 +55,14 @@ public:
     using Progress = std::function<CheckpointSaveProgress()>;
     using Abandoned = std::function<bool(const PressureAbandonment&)>;
 
-    AutomaticCheckpointQueue(CheckpointQueueSignal&, Save, Progress, std::function<void()> notify_engine, Abandoned,
+    AutomaticCheckpointQueue(CheckpointQueueSignal&, Save, Progress, std::function<void(CheckpointQueueWake)>, Abandoned,
                              Now now = Clock::now);
     ~AutomaticCheckpointQueue() override;
     [[nodiscard]] bool stopping() const noexcept { return stopping_.load(); }
     [[nodiscard]] bool allows_pressure_loss() const noexcept override { return !stopping(); }
     void completed_turn(std::string_view session, std::string_view tag, std::uint64_t order, bool worthwhile) noexcept;
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;
-    void invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
+    runtime::PressureCheckpointOutcome invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
     void published(std::string_view session, std::string_view tag) noexcept;
     // Wake only. Callers publish the actual progress counter before invoking this method.
     void progress_changed() noexcept;
@@ -69,6 +70,7 @@ public:
     void drain() noexcept;
 
 private:
+    class Lock;
     enum class Phase { Ready, Running, Deferred, PinBlocked, Exhausted, RecordLoss, Settled };
     struct Entry {
         std::string tag;
@@ -86,6 +88,7 @@ private:
         bool abandoned = false;
         bool receipt_spent = false;
         bool final_retry_used = false;
+        bool recovery_probe = false;
         CheckpointProgressSource progress = CheckpointProgressSource::None;
         CheckpointSaveProgress observed;
         std::uint64_t observed_releases = 0;
@@ -94,25 +97,30 @@ private:
         std::optional<Clock::time_point> window_from;
         PressureAbandonLimit loss_limit = PressureAbandonLimit::Budget;
         bool retired() const noexcept { return endpoint && endpoint->lifetime.expired(); }
+        bool idle() const noexcept { return phase == Phase::Settled || phase == Phase::Exhausted; }
         bool rearm_if_signalled(CheckpointSaveProgress, std::uint64_t pin_releases) noexcept;
         bool retry_at_limit(CheckpointSaveProgress) noexcept;
     };
-    struct DigestHash {
-        using is_transparent = void;
-        std::size_t operator()(std::string_view value) const noexcept {
-            return std::hash<std::string_view>{}(value);
-        }
-    };
+    using Table = std::map<std::string, Entry, std::less<>>;
+    Entry* lookup(std::string_view);
+    bool activate(std::string_view);
+    void park(std::string_view);
+    void observe_slots();
     [[nodiscard]] bool make_room();
     void run();
 
     Save save_;
     Progress progress_;
-    std::function<void()> notify_engine_;
+    std::function<void(CheckpointQueueWake)> notify_engine_;
     Abandoned abandoned_;
     Now now_;
     CheckpointQueueSignal& signal_;
-    std::unordered_map<std::string, Entry, DigestHash, std::equal_to<>> entries_;
+    // Producer slots include a disposable cache of unwitnessed idle answers. Native
+    // answers (and the spent-turn veto) outlive their slot, never their weak owner.
+    Table entries_, parked_;
+    static constexpr std::size_t slot_limit = 64;
+    bool full_ = false;
+    unsigned slot_wakes_ = 0;
     std::uint64_t next_revision_ = 1;
     std::uint64_t abandoned_total_ = 0;
     std::atomic<bool> stopping_{false};
