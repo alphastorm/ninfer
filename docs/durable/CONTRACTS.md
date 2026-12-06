@@ -379,13 +379,25 @@ producer: require exact current coverage or protect the victim.
 Never synchronously invoke a save on the Engine worker. A completion wakeup cannot count as
 observed progress or arm its own retry.
 
+The handler’s optional terminal revision changes on facts that can supersede a terminal
+refusal: storage commit, erase, quota/space progress, proof change, or Responses publication
+(including LRU eviction and restore). The adapter must signal observed changes, not a
+terminal automatic-save failure itself. Without a revision, use the notification epoch.
+Replacing the handler or oracle invalidates retained refusals regardless of revision.
+
 At the budget or window limit, try an already-signalled recovery before granting loss; do not
 reset the spent budget. If progress keeps arriving through that final attempt, protect the
 endpoint instead of retrying indefinitely. Record **one** pressure abandonment receipt *before*
 loss becomes visible. Invoke the callback outside the coordinator lock, then recheck the turn,
 Stop and matching progress. A signal that overtakes the receipt withdraws it: never grant loss
-on that stale receipt. Logging failure does not block serving. Retain terminal/abandoned answer for
-that turn; never report it as a saved copy. In drain, retryable and retained non-success answers
+on that stale receipt. A failed or unacknowledged delivery spends the turn's receipt but grants
+no loss. Later matching storage progress buys a bounded save opportunity, never a second receipt.
+An in-place same-tag native import inherits the turn, not a fresh receipt. An import with no
+live native predecessor for that turn can only save or provide exact proof. Under persistent
+`io_unavailable` it stays resident until exact proof exists or it is natively retired; an
+admission needing its resources can return `Overloaded`. HTTP ordering is not a native promotion.
+Retain the turn's terminal/abandoned answer; never report abandonment as a saved copy.
+In drain, retryable and retained non-success answers
 remain pending for synchronous final save. Successful coverage still requires K3 victim proof.
 
 `ninfer-durable-operation/1`: required `operation` (`save`/`restore`/`pressure`), `state`, `reason`,

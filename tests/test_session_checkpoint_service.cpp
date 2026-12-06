@@ -33,6 +33,7 @@ public:
     std::atomic<std::uint64_t> epoch{1};
     unsigned native_commits = 0, native_aborts = 0;
     std::function<void()> after_native_prepare;
+    std::function<bool()> publish_native;
     std::function<Reason(std::string_view)> refuse_export;
     bool capacity_unlocked = false;
     unsigned publishing = 0;
@@ -102,6 +103,7 @@ private:
         ~Native() override { abort(); }
         rt::DurableImportResult commit() noexcept override {
             if (owner_.epoch.load() != epoch_) return {Import::IdentityMismatch, Reason::StaleRevision};
+            if (owner_.publish_native && !owner_.publish_native()) return {Import::CapacityRefused, Reason::Capacity};
             ++owner_.epoch;
             ++owner_.native_commits;
             finished_ = true;
@@ -297,7 +299,11 @@ struct PressureObserver {
         check(changed.wait_for(lock, std::chrono::seconds(3), [&] {
             service.save_before_eviction(std::span(&victim, 1));
             return victim.outcome != rt::PressureCheckpointOutcome::Pending;
-        }) && victim.outcome == outcome && victim.reason == reason, "unexpected pressure settlement");
+        }), "pressure did not settle");
+        if (victim.outcome != outcome || victim.reason != reason)
+            throw std::runtime_error("expected " + std::to_string(int(outcome)) + "/" +
+                std::string(rt::durable_reason_name(reason)) + ", got " + std::to_string(int(victim.outcome)) +
+                "/" + std::string(rt::durable_reason_name(victim.reason)));
     }
     void await_saved(sv::SessionCheckpointService& service) {
         await(service, rt::PressureCheckpointOutcome::Settled, Reason::None);
@@ -337,6 +343,18 @@ struct PressureEndpoint {
         native.cache.resolve_candidate(digest, tag, true);
         return h;
     }
+    auto prepare_import(const std::string& tag) {
+        auto h = native.program.add({42}, {}, Role::Continuation);
+        struct Staged { Handle handle; rt::DurablePointRole role; rt::PrefixId prefix; };
+        const std::array staged{Staged{h, rt::DurablePointRole::Continuation, native.program.checkpoint_prefix(h)}};
+        auto plan = native.cache.prepare_adoption(session_gate, tag, 7, {}, staged);
+        return [this, h, plan = std::move(plan)] {
+            if (!native.cache.install_import(*plan, ++native.next_order, [] { return true; })) return false;
+            point = h;
+            return true;
+        };
+    }
+    rt::CheckpointAccess consult() { return native.cache.permit({&point, 1}).access; }
     rt::ReclaimProgress reclaim(std::size_t demand = 1) {
         native.cache.waiting_for_checkpoint = false;
         return native.cache.reclaim(native.program, native.program.pressure(demand));
@@ -873,19 +891,26 @@ void delayed_turn_model() {
 }
 
 enum class DeliveryFault { Construction, Sink, Unacknowledged };
-void receipt_failure_model(DeliveryFault fault) {
+void receipt_failure_model(DeliveryFault fault, Reason refusal = Reason::IoUnavailable, bool retry = false) {
     Temp temp;
     sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
     Authority owner;
     owner.live.emplace(session, snapshot());
-    owner.refuse_export = [](auto) { return Reason::IoUnavailable; };
+    owner.live.emplace(foreign, snapshot(foreign));
+    std::atomic<bool> recovered{false};
+    std::atomic<unsigned> attempts{0};
+    owner.refuse_export = [&](auto key) {
+        if (key != session) return Reason::None;
+        ++attempts;
+        return recovered ? Reason::None : refusal;
+    };
     PressureObserver observer;
     std::atomic<unsigned> allocations_failed{0}, sink_calls{0}, ticks{0};
     auto service = std::make_shared<sv::SessionCheckpointService>(
         store, observer.bind(owner), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
         [&](const Json& r) {
             if (r.at("state") != "abandoned") {
-                if (fault == DeliveryFault::Construction && r.at("reason") == "io_unavailable")
+                if (fault == DeliveryFault::Construction && r.at("reason") == rt::durable_reason_name(refusal))
                     fail_receipt_object = &allocations_failed;
                 return true;
             }
@@ -894,12 +919,489 @@ void receipt_failure_model(DeliveryFault fault) {
             return false;
         }, window_clock(ticks));
     PressureEndpoint endpoint(service);
-    observer.await(*service, rt::PressureCheckpointOutcome::Settled, Reason::IoUnavailable);
+    observer.await(*service, rt::PressureCheckpointOutcome::Settled, refusal);
     check(endpoint.pending(), "failed delivery bypassed verification");
     endpoint.verify(observer);
     check(endpoint.reclaim() == rt::ReclaimProgress::Protected && endpoint.native.program.valid_checkpoint(endpoint.point) &&
           !service->pin_recoverable(session, "resp-a") && allocations_failed == (fault == DeliveryFault::Construction) &&
           sink_calls == (fault != DeliveryFault::Construction), "failed receipt authorized unproved loss");
+    if (retry) {
+        auto before = attempts.load();
+        recovered = true;
+        check(service->save(foreign).at("committed") == true, "foreign recovery did not publish");
+        observer.await_saved(*service);
+        check(attempts == before + 1 && service->pin_recoverable(session, "resp-a") &&
+              allocations_failed + sink_calls == 1, "recovery missed its bounded save or spent another receipt");
+    }
+}
+
+void same_tag_import_regression() {
+    using Outcome = rt::PressureCheckpointOutcome;
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    std::atomic<bool> broken{true};
+    owner.refuse_export = [&](auto) { return broken ? Reason::IoUnavailable : Reason::None; };
+    PressureObserver observer;
+    std::atomic<unsigned> losses{0}, ticks{0};
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        sv::SessionCheckpointStore(store_options(temp.path), identity(), std::make_shared<FileReadQueue>()),
+        observer.bind(owner), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
+        [&](const Json& r) { if (r.at("state") == "abandoned") ++losses; return true; }, window_clock(ticks));
+    PressureEndpoint endpoint(service);
+    (void)endpoint.consult();
+    endpoint.verify(observer);
+    observer.await(*service, Outcome::Abandoned, Reason::IoUnavailable);
+    endpoint.pressure.withdraw(1);
+    broken = false;
+    check(service->save(session).at("committed") == true, "explicit save after cancellation failed");
+    check(endpoint.prepare_import("resp-a")(), "native adoption refused");
+    broken = true;
+    check(service->erase(session).erased, "disk erase after import failed");
+    (void)endpoint.consult();
+    endpoint.verify(observer);
+    observer.await(*service, Outcome::Settled, Reason::IoUnavailable);
+    check(losses == 1 && endpoint.native.program.valid_checkpoint(endpoint.point), "in-place import refunded a receipt");
+}
+
+void terminal_revision_tracks_progress() {
+    Temp temp;
+    Authority owner;
+    owner.live.emplace(session, snapshot());
+    owner.live.emplace(foreign, snapshot(foreign));
+    owner.refuse_export = [](auto key) { return key == session ? Reason::UnsupportedCodec : Reason::None; };
+    PressureObserver observer;
+    sv::SessionCheckpointService service(
+        sv::SessionCheckpointStore(store_options(temp.path), identity(), std::make_shared<FileReadQueue>()),
+        observer.bind(owner), {.principal_scope = principal, .autosave = false}, [](const Json&) { return true; });
+    auto revision = service.terminal_revision();
+    observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::UnsupportedCodec);
+    check(revision && service.terminal_revision() == revision, "terminal producer failure invalidated refusal");
+    const auto advanced = [&] {
+        auto next = service.terminal_revision();
+        check(next > revision, "terminal revision missed real progress");
+        revision = next;
+    };
+    check(service.save(foreign).at("committed") == true, "explicit publication failed");
+    advanced();
+    check(service.erase(foreign).erased, "explicit erase failed");
+    advanced();
+    service.response_stored(session, "resp-a", 65);
+    advanced();
+}
+
+void http_only_advance_regression() {
+    Temp temp;
+    Authority owner;
+    PressureObserver observer;
+    sv::OpenAIResponsesStore lru(2, 64U << 10U);
+    auto bindings = observer.bind(owner);
+    // Read the immutable records from the bounded store; neither reading a row nor
+    // evicting it completes a new native turn.
+    bindings.snapshot = [&](auto) -> std::optional<sv::OpenAIResponseStoreSnapshot> {
+        for (const auto* id : {"resp-b", "resp-a"})
+            if (auto r = lru.get_for_session(id, session))
+                return sv::OpenAIResponseStoreSnapshot{session, id, {*r}};
+        return {};
+    };
+    bindings.publication = [&, original = std::move(bindings.publication)](auto digest, auto tag) {
+        if (digest != session) return original(digest, tag);
+        return lru.get_for_session(std::string(tag), session) ? sv::CheckpointResponsePublication::Stored :
+                                                                 sv::CheckpointResponsePublication::Absent;
+    };
+    std::binary_semaphore refused{0};
+    auto export_native = std::move(bindings.export_session);
+    bindings.export_session = [fn = std::move(export_native)](auto digest, auto tag, auto& w, const auto& l, auto i) {
+        if (tag == "resp-b") return rt::DurableExportResult{.reason = Reason::TagMismatch};
+        return fn(digest, tag, w, l, i);
+    };
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        sv::SessionCheckpointStore(store_options(temp.path), identity(), std::make_shared<FileReadQueue>()),
+        std::move(bindings), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
+        [&](const Json& r) { if (r.at("reason") == "tag_mismatch") refused.release(); return true; },
+        [] { return sv::AutomaticCheckpointQueue::Clock::time_point{}; });
+    PressureEndpoint endpoint(service);
+    lru.put(record(session, "resp-a", endpoint.session_gate->order));
+    auto& f = endpoint.native;
+    auto next = f.program.add({43}, {}, Role::Continuation);
+    f.cache.finished_candidate(f.publish(next), endpoint.session_gate, "resp-b", std::chrono::milliseconds(0));
+    lru.put(record(session, "resp-b", f.next_order));
+    f.cache.resolve_candidate(session, "resp-b", true);
+    check(endpoint.session_gate->tag == "resp-a", "late response promoted natively");
+    auto b = snapshot(session, "resp-b");
+    b.records.back().publication_order = f.next_order;
+    owner.live.emplace(session, std::move(b));
+    service->response_stored(session, "resp-b", 65);
+    check(refused.try_acquire_for(std::chrono::seconds(2)), "late response did not try autosave");
+    check(bool(lru.get_for_session("resp-a", session)), "native response missing from LRU");
+    lru.put(record(foreign, "other"));
+    check(!lru.get_for_session("resp-b", session), "LRU did not remove the nonpromoted response");
+    (void)endpoint.consult();
+    endpoint.verify(observer);
+    check(endpoint.consult() != rt::CheckpointAccess::Protected, "HTTP-only advance refused live native endpoint");
+    observer.await_saved(*service);
+    check(bool(service->pin_recoverable(session, "resp-a")), "native endpoint did not regain exact coverage");
+}
+
+// Quiescent-prefix exploration. The environment has two completed turns, one
+// admission, a one-generation disk quota, and one occurrence of each external
+// action per suffix. Enumerate every enabled suffix, not a list of scenarios.
+// Replay from scratch: equal HTTP/disk state need not mean equal queue state.
+enum class Step { Finish, Miss, Store, Lru, Import, Retire, Save, Erase, Evict, Recover, Ask, Cancel };
+constexpr std::array steps{Step::Finish, Step::Miss, Step::Store, Step::Lru, Step::Import, Step::Retire,
+                          Step::Save, Step::Erase, Step::Evict, Step::Recover, Step::Ask, Step::Cancel};
+constexpr std::array step_names{"finish", "miss", "store", "lru", "import", "retire", "save", "erase",
+                                "quota-evict", "foreign-recovery", "ask", "cancel"};
+using Path = std::vector<Step>;
+
+// Observe the weak identity that the real resource manager gave the verifier.
+// Forward the call unchanged; neither the probe nor a replay can keep a name alive.
+class WitnessTap final : public rt::PressureCheckpointHandler {
+public:
+    explicit WitnessTap(sv::SessionCheckpointService& service) : service(service) {}
+    std::optional<std::uint64_t> terminal_revision() const noexcept override { return service.terminal_revision(); }
+    bool allows_pressure_loss() const noexcept override { return service.allows_pressure_loss(); }
+    void save_before_eviction(std::span<rt::PressureCheckpointVictim> v) noexcept override {
+        for (const auto& item : v)
+            if (item.session_sha256 == session && item.endpoint) {
+                std::lock_guard lock(mutex);
+                witness = item.endpoint;
+            }
+        service.save_before_eviction(v);
+    }
+    void invalidate_saved(std::string_view key, std::string_view tag) noexcept override {
+        service.invalidate_saved(key, tag);
+    }
+    rt::PressureEndpoint copy() {
+        std::lock_guard lock(mutex);
+        return witness.value();
+    }
+private:
+    sv::SessionCheckpointService& service;
+    std::mutex mutex;
+    std::optional<rt::PressureEndpoint> witness;
+};
+
+class Exploration {
+    using Outcome = rt::PressureCheckpointOutcome;
+    using Access = rt::CheckpointAccess;
+    static constexpr std::array tags{"resp-a", "resp-b"};
+    Temp temp;
+    Authority owner;
+    PressureObserver observer;
+    sv::OpenAIResponsesStore lru{2, 64U << 10U};
+    std::atomic<unsigned> ms{0}, automatic_attempts{0}, saving_turn{0};
+    std::array<std::atomic<unsigned>, 2> receipts{}, acks{};
+    std::atomic<Reason> automatic_result;
+    const unsigned delivery; // 0 = acknowledged, 1 = throw, 2 = false
+    std::atomic<unsigned> native_turn{0};
+    std::atomic<bool> resident{true}, block_slots{false};
+    std::counting_semaphore<> queue_fences{0}, slot_finishes{0};
+    std::shared_ptr<sv::SessionCheckpointService> service;
+    std::shared_ptr<WitnessTap> tap;
+    std::unique_ptr<PressureEndpoint> engine;
+    unsigned fences = 0, http_turn = 0;
+    std::uint64_t consulted_order = 0;
+    bool finished = false, stored = false, evicted = false, active = true, orphan = false;
+    Reason terminal = Reason::None;
+    bool granted = false, covered = false;
+
+    const char* native_tag() const { return tags[native_turn]; }
+    bool saveable() const { return resident && http_turn == native_turn; }
+    bool proof() const { return bool(service->pin_recoverable(session, native_tag())); }
+    void fence() {
+        const auto tag = std::to_string(++fences);
+        rt::PressureCheckpointVictim f{"queue-fence", tag};
+        service->save_before_eviction({&f, 1});
+        check(queue_fences.try_acquire_for(std::chrono::seconds(2)), "coordinator fence missed");
+    }
+    void check_permission(const rt::CheckpointPermission& p) {
+        if (p.access == Access::Granted)
+            check((p.guards.size() == 1 && proof()) || (p.guards.empty() && !orphan && acks[native_turn]),
+                  "I2: release without current proof or acknowledged receipt");
+    }
+    auto permit() {
+        auto p = engine->native.cache.permit({&engine->point, 1});
+        check_permission(p);
+        return p;
+    }
+    void check_prefix() {
+        granted = false;
+        if (active && resident) {
+            terminal = Reason::None;
+            (void)permit();
+            engine->verify(observer);
+            auto witness = tap->copy();
+            consulted_order = witness.publication_order;
+            check(witness.publication_order == engine->session_gate->order, "verifier consulted a different order");
+            rt::PressureCheckpointVictim v{.session_sha256 = session, .checkpoint_tag = native_tag(), .endpoint = witness};
+            // Let immediate work settle, then cross the persistent window. Busy
+            // stays deferred; no sleep or advancing clock inside a callback.
+            service->save_before_eviction({&v, 1});
+            fence();
+            ms += sv::kPressureRetryWindow.count();
+            service->engine_progress_changed();
+            fence();
+            for (unsigned pass = 0; pass < 3; ++pass) {
+                engine->pressure.notified();
+                { auto p = permit(); granted = p.access == Access::Granted; }
+                if (!granted) {
+                    engine->verify(observer);
+                    { auto p = permit(); granted = p.access == Access::Granted; }
+                }
+                fence(); // a verifier may have invalidated a stale saved answer
+                service->save_before_eviction({&v, 1});
+                if (v.outcome == Outcome::Pending && automatic_result != Reason::TransactionBusy) {
+                    ms += sv::kPressureRetryWindow.count();
+                    service->engine_progress_changed();
+                    fence();
+                    service->save_before_eviction({&v, 1});
+                }
+                check(!saveable() || v.outcome != Outcome::Settled || v.reason != Reason::TagMismatch,
+                      "I4: HTTP-only ordering refused a saveable native name");
+                if (v.outcome == Outcome::Settled) terminal = v.reason;
+                if (granted || (v.outcome == Outcome::Settled && terminal != Reason::None) ||
+                    (v.outcome == Outcome::Pending && automatic_result == Reason::TransactionBusy)) break;
+            }
+            check(!saveable() || automatic_result != Reason::None || granted, "I4: feasible endpoint had no release");
+            if (orphan && !proof()) check(!granted, "orphan import took the loss path");
+            if (granted) engine->verify(observer); // retire the consumed proof before a quota action
+        } else {
+            if (!resident || consulted_order != engine->session_gate->order) terminal = Reason::None;
+            fence();
+        }
+        covered = bool(service->pin_recoverable(session, tags[http_turn]));
+        for (auto& n : receipts) check(n <= 1, "I1: second receipt for a completed turn");
+    }
+    void check_room() {
+        // After retirement the old weak entry must not displace even the 64th
+        // producer. Park 63 other names, then admit the independent last one.
+        block_slots = true;
+        const auto waiting_tag = "waiting-" + std::to_string(++fences);
+        std::array<std::string, 63> keys;
+        std::vector<rt::PressureCheckpointVictim> waiting;
+        for (unsigned i = 0; i < keys.size(); ++i) {
+            constexpr std::string_view hex = "0123456789abcdef";
+            keys[i] = std::string(62, '0') + hex[i / 16] + hex[i % 16];
+            waiting.push_back({keys[i], waiting_tag});
+        }
+        service->save_before_eviction(waiting);
+        for (auto& v : waiting) check(v.outcome == Outcome::Pending, "I5: dead producer retained a slot");
+        const std::string unrelated(64, 'e');
+        rt::PressureCheckpointVictim last{unrelated, waiting_tag};
+        service->save_before_eviction({&last, 1});
+        check(last.outcome == Outcome::Pending, "I5: retired name starved an independent producer");
+        block_slots = false;
+        service->publication_changed();
+        for (unsigned i = 0; i < keys.size(); ++i)
+            check(slot_finishes.try_acquire_for(std::chrono::seconds(2)), "slot producer did not drain");
+    }
+public:
+    Exploration(std::uint64_t quota, bool seeded, Reason reason, unsigned sink)
+        : automatic_result(reason), delivery(sink) {
+        auto options = store_options(temp.path);
+        options.quota_bytes = quota;
+        owner.live.emplace(session, snapshot());
+        owner.live.emplace(foreign, snapshot(foreign, "away-a"));
+        lru.put(record(session, tags[0]));
+        auto b = observer.bind(owner);
+        b.publication = [&, original = std::move(b.publication)](auto key, auto tag) {
+            if (key == "queue-fence") {
+                queue_fences.release();
+                return sv::CheckpointResponsePublication::Absent;
+            }
+            if (key.starts_with("0000")) {
+                if (block_slots) return sv::CheckpointResponsePublication::Publishing;
+                slot_finishes.release();
+                return sv::CheckpointResponsePublication::Absent;
+            }
+            if (key == session) {
+                saving_turn = tag == tags[1];
+                // Both turns can be Stored even though only one is the latest
+                // snapshot. Publication probes must not implicitly evict the other.
+                return lru.get_for_session(std::string(tag), session) ? sv::CheckpointResponsePublication::Stored :
+                                                                        sv::CheckpointResponsePublication::Absent;
+            }
+            return original(key, tag);
+        };
+        b.export_session = [&, original = std::move(b.export_session)]
+            (auto key, auto tag, auto& w, const auto& limits, auto intent) {
+            if (key == session) {
+                if (!resident || tag != native_tag()) return rt::DurableExportResult{.reason = Reason::TagMismatch};
+                if (intent == rt::DurableSaveIntent::Automatic) {
+                    ++automatic_attempts;
+                    if (automatic_result != Reason::None) return rt::DurableExportResult{.reason = automatic_result.load()};
+                }
+            }
+            return original(key, tag, w, limits, intent);
+        };
+        service = std::make_shared<sv::SessionCheckpointService>(
+            sv::SessionCheckpointStore(options, identity(), std::make_shared<FileReadQueue>()), std::move(b),
+            sv::SessionCheckpointServiceOptions{.principal_scope = principal},
+            [&](const Json& r) {
+                if (r.at("state") != "abandoned") return true;
+                ++receipts[saving_turn];
+                if (delivery == 1) throw std::runtime_error("receipt sink unavailable");
+                if (delivery == 2) return false;
+                ++acks[saving_turn];
+                return true;
+            }, [&] { return sv::AutomaticCheckpointQueue::Clock::time_point{} + std::chrono::milliseconds(ms.load()); });
+        engine = std::make_unique<PressureEndpoint>(service);
+        tap = std::make_shared<WitnessTap>(*service);
+        engine->pressure.handler(tap);
+        if (seeded) check(service->save(session).at("committed") == true, "initial publication failed");
+        check_prefix(); // the initial pressure request and selected save/receipt boundary result
+    }
+    bool enabled(Step s) const {
+        switch (s) {
+        case Step::Finish: case Step::Miss: return !finished;
+        case Step::Store: return finished && !stored;
+        case Step::Lru: return stored && !evicted;
+        case Step::Import: return covered && (!resident || native_turn == http_turn) && !(finished && !stored);
+        case Step::Retire: return granted;
+        case Step::Save: return saveable() && !covered;
+        case Step::Erase: case Step::Evict: return covered;
+        case Step::Recover: return automatic_result != Reason::None;
+        case Step::Ask: return !active && resident;
+        case Step::Cancel: return active;
+        }
+        std::terminate();
+    }
+    void expect_exhausted_import(bool retired) {
+        check(resident && orphan == retired && !proof() && !granted && terminal == Reason::IoUnavailable &&
+              automatic_attempts && receipts[0] == (retired ? 0U : 1U),
+              "import after erase did not protect through I/O exhaustion");
+        // The no-loss veto is not permanent denial: the same import can still
+        // acquire exact proof on a storage signal and retire with that proof.
+        step(Step::Recover);
+        check(covered && granted && receipts[0] == (retired ? 0U : 1U), "import never recovered exact coverage");
+        step(Step::Retire);
+    }
+    void step(Step s) {
+        auto& f = engine->native;
+        switch (s) {
+        case Step::Finish: case Step::Miss: {
+            const auto h = f.program.add({43}, {}, Role::Continuation);
+            f.cache.finished_candidate(f.publish(h), engine->session_gate, tags[1],
+                s == Step::Miss ? std::chrono::seconds(0) : std::chrono::seconds(30));
+            next_point = h;
+            finished = true;
+            break;
+        }
+        case Step::Store: {
+            auto fresh = snapshot(session, tags[1]);
+            fresh.records.back().publication_order = f.next_order;
+            lru.put(fresh.records.back());
+            owner.live.at(session) = std::move(fresh);
+            f.cache.resolve_candidate(session, tags[1], true);
+            if (engine->session_gate->tag == tags[1]) {
+                native_turn = 1; resident = true; orphan = false; engine->point = next_point;
+            }
+            http_turn = 1; stored = true;
+            service->response_stored(session, tags[1], 65);
+            break;
+        }
+        case Step::Lru:
+            check(bool(lru.get_for_session(tags[0], session)), "cannot refresh prior response");
+            lru.put(record(foreign, "lru"));
+            check(!lru.get_for_session(tags[1], session), "LRU failed to evict HTTP successor");
+            owner.live.at(session) = snapshot();
+            http_turn = 0; evicted = true;
+            service->publication_changed(); // an LRU mutation, not a completed turn
+            break;
+        case Step::Import: {
+            auto install = engine->prepare_import(tags[http_turn]);
+            owner.publish_native = [&] {
+                if (!install()) return false;
+                orphan |= !resident;
+                resident = true; native_turn = http_turn;
+                return true;
+            };
+            check(service->restore(session, tags[http_turn], principal, true, true).state == Import::Imported,
+                  "authenticated restore failed");
+            owner.publish_native = {};
+            break;
+        }
+        case Step::Retire: {
+            // A successful probe consumed a permission, not the native point. Get
+            // a fresh real permission and hold its guards over the actual release.
+            (void)permit();
+            engine->verify(observer);
+            auto p = permit();
+            check(p.access == Access::Granted && f.cache.erase_permitted(f.program, engine->point, {}),
+                  "covered/acknowledged endpoint did not retire");
+            resident = false;
+            check_room();
+            break;
+        }
+        case Step::Save: check(service->save(session).at("committed") == true, "own publication failed"); break;
+        case Step::Erase: check(service->erase(session).erased, "disk erase failed"); break;
+        case Step::Evict:
+            check(service->save(foreign).at("committed") == true && !service->pin_recoverable(session, tags[http_turn]),
+                  "quota did not replace the generation");
+            break;
+        case Step::Recover: {
+            const bool owes_attempt = saveable() && !proof() &&
+                (terminal == Reason::Capacity || terminal == Reason::IoUnavailable || terminal == Reason::Quota);
+            const auto before = automatic_attempts.load();
+            automatic_result = Reason::None;
+            check(service->save(foreign).at("committed") == true, "foreign storage progress failed");
+            fence(); // no new pressure consultation between the signal and this assertion
+            if (owes_attempt)
+                check(automatic_attempts == before + 1 && proof(), "I3: storage progress missed its bounded save");
+            break;
+        }
+        case Step::Ask: active = true; break;
+        case Step::Cancel: engine->pressure.withdraw(1); active = false; break;
+        }
+        check_prefix();
+    }
+private:
+    Handle next_point{};
+};
+
+void exhaustive_pressure(unsigned variant, bool seeded) {
+    constexpr std::array refusals{Reason::None, Reason::Quota, Reason::TransactionBusy,
+        Reason::IoUnavailable, Reason::IoUnavailable, Reason::IoUnavailable,
+        Reason::Capacity, Reason::Capacity, Reason::Capacity};
+    const auto start = std::chrono::steady_clock::now();
+    Temp measure;
+    check(save(sv::SessionCheckpointStore(store_options(measure.path), identity(), std::make_shared<FileReadQueue>()),
+               snapshot()).committed(), "measure one checkpoint");
+    const auto quota = ninfer::io::DurableDirectory::open_root(measure.path, false).tree_bytes() +
+                       std::filesystem::file_size(current(measure.path));
+    constexpr unsigned depth = 4; // first request + every enabled suffix of up to three distinct actions
+    std::vector<Path> frontier(1);
+    unsigned states = 0;
+    bool checked_import = false;
+    while (!frontier.empty()) {
+        std::vector<Path> next;
+        for (const auto& path : frontier) {
+            try {
+                Exploration e(quota, seeded, refusals.at(variant), variant < 3 ? 0 : (variant - 3) % 3);
+                for (const auto action : path) e.step(action);
+                if (variant == 3 && path == Path{seeded ? Step::Retire : Step::Save, Step::Import, Step::Erase}) {
+                    e.expect_exhausted_import(seeded);
+                    checked_import = true;
+                }
+                ++states;
+                if (path.size() + 1 == depth) continue;
+                for (const auto action : steps)
+                    if (std::ranges::find(path, action) == path.end() && e.enabled(action)) {
+                        next.push_back(path);
+                        next.back().push_back(action);
+                    }
+            } catch (const std::exception& ex) {
+                std::string what = "variant=" + std::to_string(variant) + (seeded ? ",disk:" : ",empty:");
+                for (auto action : path) what += std::string(" ") + step_names.at(static_cast<unsigned>(action));
+                throw std::runtime_error(what + ": " + ex.what());
+            }
+        }
+        frontier.swap(next);
+    }
+    check(variant != 3 || checked_import, "missing spent or retired import witness");
+    std::cout << "depth=" << depth << " prefix_states=" << states << " elapsed_ms=" <<
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() << '\n';
 }
 
 void mixed_closure_trace(bool pending_first, bool stale_saved_peer) {
@@ -1243,6 +1745,10 @@ void shutdown_retries() {
 
 int main(int argc, char** argv) {
     return run([&] {
+        if (argc == 4 && std::string_view(argv[1]) == "explore") {
+            exhaustive_pressure(std::stoul(argv[2]), std::string_view(argv[3]) == "covered");
+            return;
+        }
         if (argc == 2) {
             const std::string_view name = argv[1];
             if (name == "pinned_quota") pinned_pressure_requires_exact_generation();
@@ -1257,6 +1763,14 @@ int main(int argc, char** argv) {
             else if (name == "model_withdrawn_io") withdrawn_receipt_model(Reason::IoUnavailable);
             else if (name == "model_withdrawn_capacity") withdrawn_receipt_model(Reason::Capacity);
             else if (name == "model_retired_receipts") retired_receipts_model();
+            else if (name == "same_tag_import") same_tag_import_regression();
+            else if (name == "terminal_revision") terminal_revision_tracks_progress();
+            else if (name == "http_only_advance") http_only_advance_regression();
+            else if (name == "delivery_recovery") {
+                for (auto reason : {Reason::IoUnavailable, Reason::Capacity})
+                    for (auto fault : {DeliveryFault::Construction, DeliveryFault::Sink, DeliveryFault::Unacknowledged})
+                        receipt_failure_model(fault, reason, true);
+            }
             else if (name == "model_delayed_turn") delayed_turn_model();
             else if (name == "model_receipt_failure") {
                 for (auto fault : {DeliveryFault::Construction, DeliveryFault::Sink, DeliveryFault::Unacknowledged})

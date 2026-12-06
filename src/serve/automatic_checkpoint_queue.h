@@ -73,8 +73,9 @@ private:
     struct Entry {
         std::string tag;
         std::uint64_t revision = 0;
-        std::uint64_t publication_order = 0;
-        std::optional<std::weak_ptr<const void>> endpoint;
+        // Rejects delayed completion notifications, never native consultations.
+        std::uint64_t notification_floor = 0;
+        std::optional<runtime::PressureEndpoint> endpoint;
         Phase phase = Phase::Ready;
         runtime::DurableReason reason = runtime::DurableReason::None;
         unsigned attempts = 0;
@@ -92,7 +93,7 @@ private:
         Clock::time_point pressed_at{};
         std::optional<Clock::time_point> window_from;
         PressureAbandonLimit loss_limit = PressureAbandonLimit::Budget;
-        bool retired_receipt() const noexcept { return receipt_spent && endpoint && endpoint->expired(); }
+        bool retired() const noexcept { return endpoint && endpoint->lifetime.expired(); }
         bool rearm_if_signalled(CheckpointSaveProgress, std::uint64_t pin_releases) noexcept;
         bool retry_at_limit(CheckpointSaveProgress) noexcept;
     };

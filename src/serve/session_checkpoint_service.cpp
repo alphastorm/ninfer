@@ -175,6 +175,7 @@ runtime::DurableImportResult SessionCheckpointService::restore(
         const auto reason = caught_reason();
         result = {import_state(reason), reason};
     }
+    if (result.state == Import::Imported && result.reason == Reason::None) publication_changed();
     if (replay_only) result.stats = {};
     try {
         auto value = operation("restore", import_name(result.state), result.reason,

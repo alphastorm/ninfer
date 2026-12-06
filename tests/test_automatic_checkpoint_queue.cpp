@@ -357,7 +357,7 @@ void receipt_belongs_to_turn() {
         return key == "owner" ? AutomaticCheckpointResult{"", Reason::IoUnavailable}
                               : AutomaticCheckpointResult{"", Reason::TransactionBusy, true};
     });
-    auto endpoint = std::make_shared<char>();
+    auto endpoint = std::make_shared<std::atomic<std::uint64_t>>(1);
     (void)s.ask("owner", "tag", ninfer::runtime::PressureEndpoint{1, endpoint});
     s.fence();
     s.await_wakes(1); // the fence has settled, so the slot can be pruned below

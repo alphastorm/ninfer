@@ -99,9 +99,13 @@ public:
     [[nodiscard]] SessionCheckpointEraseResult erase_response(std::string_view session, std::string_view id);
     void response_stored(std::string_view session, std::string_view tag, std::uint32_t frontier_tokens) noexcept;
     void publication_changed() noexcept;
+    void storage_changed() noexcept;
     void engine_progress_changed() noexcept;
     [[nodiscard]] bool final_save() noexcept;
 
+    [[nodiscard]] std::optional<std::uint64_t> terminal_revision() const noexcept override {
+        return storage_.load() + publication_.load();
+    }
     [[nodiscard]] bool allows_pressure_loss() const noexcept override { return automatic_.allows_pressure_loss(); }
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;
     void invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
@@ -122,7 +126,6 @@ private:
     void receipt(const nlohmann::json&) const noexcept;
     bool pressure_abandoned(const PressureAbandonment&) const;
     bool write_shutdown_report(const ShutdownCheckpointSummary&) const noexcept;
-    void storage_changed() noexcept;
 
     const SessionCheckpointStore store_;
     const SessionCheckpointBindings bindings_;
