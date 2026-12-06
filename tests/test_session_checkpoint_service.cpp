@@ -1,4 +1,5 @@
 #include "fixtures/durable/file_faults.h"
+#include "fixtures/durable/saturated_reads.h"
 #include "fixtures/durable/store_test.h"
 #include "runtime/resource_manager_fixture.h"
 #include "serve/session_checkpoint_service.h"
@@ -12,11 +13,6 @@
 using namespace durable_test;
 using State = rt::DurableExportState;
 using Import = rt::DurableImportState;
-
-namespace ninfer::runtime {
-std::shared_ptr<ContinuationCheckpointReadQueue> io_uring_checkpoint_test_queue(
-    const io::DurableDirectory&, std::function<void(int, std::span<const ContinuationCheckpointReadRequest>)>);
-}
 
 // Arm on the coordinator thread after its save refusal, for the next JSON object
 // allocation (the loss receipt). No other thread's allocations are affected.
@@ -343,8 +339,12 @@ struct PressureEndpoint {
     std::shared_ptr<rt::CheckpointGate> session_gate = std::make_shared<rt::CheckpointGate>(session);
     unsigned fences = 0;
     explicit PressureEndpoint(const std::shared_ptr<sv::SessionCheckpointService>& service,
-                              std::function<void()> wake = [] {})
-        : pressure([](auto& proof, const auto&) { validate(*proof.reader()); return true; }, std::move(wake)) {
+                              std::function<void()> wake = [] {}, std::function<void()> validated = {})
+        : pressure([done = std::move(validated)](auto& proof, const auto&) {
+              validate(*proof.reader());
+              if (done) done();
+              return true;
+          }, std::move(wake)) {
         pressure.handler(service);
         pressure.oracle(service);
         native.cache.pressure = &pressure;
@@ -657,23 +657,8 @@ void mixed_pinned_refusal(bool pending_first, bool erase_after_fill) {
 void reader_queue_retry(bool exhaust_immediate_retry) {
     using namespace std::chrono_literals;
     Temp temp;
-    std::atomic<bool> hold{false};
-    std::binary_semaphore reading{0}, resume{0};
-    const auto root = ninfer::io::DurableDirectory::open_root(temp.path, false);
-    auto queue = rt::io_uring_checkpoint_test_queue(root, [&](int fd, auto requests) {
-        if (hold.exchange(false)) {
-            reading.release();
-            check(resume.try_acquire_for(2s), "reader worker was never released");
-        }
-        // The production queue owns/pins fd and the borrowed destinations. Only
-        // the device dispatch is substituted; read the same inode using pread.
-        auto buffered = ::open(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_RDONLY | O_CLOEXEC);
-        check(buffered >= 0, "could not open accepted queue file");
-        auto completion = FileReadQueue{}.submit(buffered, requests);
-        ::close(buffered);
-        completion->wait();
-    });
-    with_full_table(temp, queue, [&](const auto& service, auto&, const auto& fill) {
+    SaturatedReads readers(temp.path);
+    with_full_table(temp, readers.queue, [&](const auto& service, auto&, const auto& fill) {
         fill();
         check(service->save(session).at("committed") == true, "exact save could not commit");
         const auto revision = service->terminal_revision();
@@ -687,23 +672,8 @@ void reader_queue_retry(bool exhaust_immediate_retry) {
         };
         // Park the first accepted read in dispatch, then fill the real pending
         // queue. A further submit and the verifier's DirectoryReader see EAGAIN.
-        root.create_file("current-probe").write_exact(durable_test::bytes("x"));
-        auto current_fd = root.open_read("current-probe");
-        std::array<std::byte,17> bytes{};
-        std::vector<std::unique_ptr<rt::ContinuationCheckpointReadCompletion>> jobs;
-        auto submit = [&](std::byte& out) {
-            const rt::ContinuationCheckpointReadRequest read{0,{&out,1}};
-            return queue->submit(current_fd.fd(), {&read,1});
-        };
-        hold = true;
-        jobs.push_back(submit(bytes[0]));
-        check(reading.try_acquire_for(2s), "reader worker did not accept work");
-        for (unsigned i = 1; i < bytes.size(); ++i) jobs.push_back(submit(bytes[i]));
-        bool full = false;
-        std::byte extra;
-        try { (void)submit(extra); }
-        catch (const std::system_error& e) { full = e.code() == std::errc::resource_unavailable_try_again; }
-        check(full && scan() == rt::ReclaimProgress::Deferred && verdict.try_acquire_for(2s),
+        readers.fill();
+        check(scan() == rt::ReclaimProgress::Deferred && verdict.try_acquire_for(2s),
               "full queue did not produce a proof-read verdict");
         if (exhaust_immediate_retry) {
             check(scan() == rt::ReclaimProgress::Deferred && verdict.try_acquire_for(2s) &&
@@ -711,15 +681,61 @@ void reader_queue_retry(bool exhaust_immediate_retry) {
                   endpoint.native.program.valid_checkpoint(endpoint.point),
                   "persistent reader contention spun or authorized release");
         }
-        resume.release();
-        for (auto& job : jobs) job->wait();
-        check(std::ranges::all_of(bytes, [](auto b) { return b == std::byte{'x'}; }) &&
-              revision == service->terminal_revision(), "draining readers changed the proof epoch");
+        readers.drain();
+        check(revision == service->terminal_revision(), "draining readers changed the proof epoch");
         endpoint.pressure.notified();
         check(scan() == rt::ReclaimProgress::Deferred, "transient read became an epoch-stable admission cut");
         check(verdict.try_acquire_for(2s) && scan() == rt::ReclaimProgress::Changed &&
               endpoint.native.program.released == std::vector{endpoint.point},
               "recovered queue failed to authorize just the covered victim");
+    });
+}
+
+void descriptor_pressure(bool attesting, bool mixed, bool pending_first) {
+    using namespace std::chrono_literals;
+    Temp temp;
+    with_full_table(temp, std::make_shared<FileReadQueue>(), [&](const auto& service, auto&, const auto& fill) {
+        fill();
+        check(service->save(session).at("committed") == true, "could not seed exact current");
+        const auto revision = service->terminal_revision();
+        static thread_local bool after_read;
+        static std::atomic<bool> acquisition;
+        acquisition = !attesting;
+        std::counting_semaphore<> wakes{0};
+        PressureEndpoint endpoint(service, [&] { wakes.release(); }, [] { after_read = true; });
+        const auto key = pending_first ? std::string(64, '0') : std::string(62, 'f') + "3f";
+        const std::string absent(64, 'c');
+        std::vector<Handle> closure{endpoint.point};
+        if (mixed) {
+            closure.push_back(endpoint.publish(key, 43));
+            closure.push_back(endpoint.publish(absent, 44));
+        }
+        hook.store(+[](Fault op, std::string_view path) {
+            if (op != Fault::OpenDirectory || !path.ends_with(session)) return 0;
+            if (!acquisition && !std::exchange(after_read, false)) return 0;
+            return EMFILE;
+        });
+        struct Clear { ~Clear() { hook.store(nullptr); } } clear;
+        auto permit = [&] { return endpoint.native.cache.permit(closure, true); };
+        check(permit().access == rt::CheckpointAccess::Pending && wakes.try_acquire_for(2s), "no initial verifier wake");
+        if (mixed) {
+            const auto result = permit();
+            check(result.access == rt::CheckpointAccess::Protected && result.denied.size() == 1 &&
+                  result.denied[0].digest == absent && result.denied[0].endpoint->current(),
+                  "mixed closure denied a transient or pending peer");
+        } else {
+            check(permit().access == rt::CheckpointAccess::Pending && wakes.try_acquire_for(2s),
+                  "descriptor exhaustion installed a terminal cut instead of rechecking");
+            const auto result = permit();
+            check(result.access == rt::CheckpointAccess::Protected && result.denied.empty(),
+                  "exhausted descriptor recheck retained a denial or parked without work");
+        }
+        hook.store(nullptr);
+        endpoint.pressure.notified();
+        closure.resize(1);
+        check(permit().access == rt::CheckpointAccess::Pending && wakes.try_acquire_for(2s) &&
+              permit().guards.size() == 1 && revision == service->terminal_revision(),
+              "ordinary notification did not recover the exact live proof");
     });
 }
 
@@ -1433,7 +1449,7 @@ void reclaimed_on_refusal(CleanupBy via = CleanupBy::SmallerSave) {
     check(bool(service.pin_recoverable(session, "resp-a")), "F1: freed bytes did not recover settled capacity");
 }
 
-void orphan_retry(bool larger_first) {
+void orphan_retry(bool larger_first, bool pre_pointer = false) {
     Temp temp;
     Authority owner;
     owner.live.emplace(session, larger_first ? large_snapshot(session) : snapshot());
@@ -1456,7 +1472,19 @@ void orphan_retry(bool larger_first) {
                                         [](const Json&) { return false; }, window_clock(ticks));
     for (const auto& key : {session, foreign})
         observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::IoUnavailable, key);
-    hook.store(+[](Fault op, std::string_view target) {
+    static thread_local bool fail_cleanup;
+    if (pre_pointer) hook.store(+[](Fault op, std::string_view path) {
+        static thread_local bool named;
+        if (op == Fault::StageNamed) named = true;
+        if (op == Fault::Sync && path.ends_with("/generations") && std::exchange(named, false)) {
+            fail_cleanup = true;
+            return EIO;
+        }
+        if (op == Fault::OpenDirectory && path.ends_with("/generations") && std::exchange(fail_cleanup, false))
+            return EMFILE;
+        return 0;
+    });
+    else hook.store(+[](Fault op, std::string_view target) {
         return op == Fault::BeforeRename && target == "current" ? EIO : 0;
     });
     struct Clear { ~Clear() { hook.store(nullptr); } } clear;
@@ -2458,6 +2486,15 @@ int main(int argc, char** argv) {
                 reader_queue_retry(false);
                 reader_queue_retry(true);
             }
+            else if (name == "descriptor_pressure") {
+                descriptor_pressure(false, false, false);
+                descriptor_pressure(true, false, false);
+            }
+            else if (name == "descriptor_mixed") {
+                for (bool attest : {false, true})
+                    for (bool first : {false, true}) descriptor_pressure(attest, true, first);
+            }
+            else if (name == "pre_pointer_scratch") orphan_retry(false, true);
             else if (name == "explicit_coverage") explicit_save_supersedes_pressure_refusal();
             else if (name == "explicit_handoff") explicit_handoff(false);
             else if (name == "full_pin_blocked") full_pin_blocked_table();
@@ -2502,6 +2539,9 @@ int main(int argc, char** argv) {
                     mixed_pinned_refusal(false, late);
                     mixed_pinned_refusal(true, late);
                     orphan_retry(late); // unequal output sizes, older/larger and younger/larger
+                    orphan_retry(late, true);
+                    descriptor_pressure(late, true, false);
+                    descriptor_pressure(late, true, true);
                     proof_revision(late ? ConfirmBy::RestoreMissing : ConfirmBy::Status);
                 }
                 partial_unlink();

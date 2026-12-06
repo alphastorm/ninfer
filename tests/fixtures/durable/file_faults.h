@@ -14,7 +14,7 @@
 
 namespace durable_test {
 
-enum class Fault { Write, Close, Sync, BeforeRename, AfterRename, OpenDirectory };
+enum class Fault { Write, Close, Sync, BeforeRename, AfterRename, OpenDirectory, StageNamed };
 using FaultHook = int (*)(Fault, std::string_view);
 inline std::atomic<FaultHook> hook = nullptr;
 
@@ -33,6 +33,13 @@ inline int file_fault(Fault fault, int fd) {
 } // namespace durable_test
 
 #ifdef NINFER_TEST_WRAP_OPENAT
+extern "C" int __real_renameat2(int, const char*, int, const char*, unsigned);
+extern "C" int __wrap_renameat2(int source, const char* name, int destination, const char* target, unsigned flags) {
+    const int result = __real_renameat2(source, name, destination, target, flags);
+    if (result == 0 && std::string_view(name).starts_with(".staging-"))
+        if (const auto observe = durable_test::hook.load()) observe(durable_test::Fault::StageNamed, target);
+    return result;
+}
 extern "C" int __real_openat(int, const char*, int, ...);
 extern "C" int __wrap_openat(int fd, const char* name, int flags, ...) {
     if (flags & O_DIRECTORY) {

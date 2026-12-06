@@ -71,6 +71,9 @@ add_executable(ninfer_qwen4_packed_prefill_test "${CMAKE_CURRENT_LIST_DIR}/test_
   "${CMAKE_CURRENT_LIST_DIR}/test_durable_admission.cpp")
 ninfer_test_includes(ninfer_qwen4_packed_prefill_test)
 target_link_libraries(ninfer_qwen4_packed_prefill_test PRIVATE ninfer_checkpoint_store ninfer_durable_test_responses)
+target_sources(ninfer_qwen4_packed_prefill_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/runtime/platform/linux/io_uring_checkpoint_backend.cpp")
+target_compile_definitions(ninfer_qwen4_packed_prefill_test PRIVATE NINFER_IO_URING_TESTING=1)
 target_link_options(ninfer_qwen4_packed_prefill_test PRIVATE "LINKER:--wrap=write,--wrap=close,--wrap=fsync,--wrap=renameat")
 if(NINFER_ENABLE_DISTRIBUTED)
   target_compile_definitions(ninfer_qwen4_packed_prefill_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
@@ -103,7 +106,7 @@ foreach(case IN ITEMS shared_tail_permit export_compaction import_compaction imp
                       unrelated_settlement_alternative terminal_scan_beyond_capacity live_revocation_before_pending
                       admission_wake_geometries resident_pause_before_permission untagged_resident_replay unused_grant service_handoff
                       service_slot_reopens service_status_reopens service_invalidated_full service_restore_reopens
-                      service_explicit_settles service_mixed_pending)
+                      service_explicit_settles service_mixed_pending service_transient_pending exhausted_read_settlement)
   set(test ninfer_qwen4_durable_${case}_test)
   add_test(NAME ${test} COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
     $<TARGET_FILE:ninfer_qwen4_packed_prefill_test> ${case})
