@@ -25,11 +25,17 @@ foreach(part IN ITEMS session_checkpoint_store session_checkpoint_export session
   set_tests_properties(ninfer_${part}_test PROPERTIES TIMEOUT 8)
 endforeach()
 target_link_libraries(ninfer_session_checkpoint_service_test PRIVATE ninfer_resource_manager_test_support)
-target_link_options(ninfer_session_checkpoint_service_test PRIVATE "LINKER:--wrap=_Znwm,--wrap=openat")
+target_link_options(ninfer_session_checkpoint_service_test PRIVATE "LINKER:--wrap=_Znwm,--wrap=openat,--wrap=renameat2")
 target_compile_definitions(ninfer_session_checkpoint_service_test PRIVATE NINFER_TEST_WRAP_OPENAT=1)
 target_sources(ninfer_session_checkpoint_service_test PRIVATE
   "${PROJECT_SOURCE_DIR}/src/runtime/platform/linux/io_uring_checkpoint_backend.cpp")
 target_compile_definitions(ninfer_session_checkpoint_service_test PRIVATE NINFER_IO_URING_TESTING=1)
+foreach(case IN ITEMS reopened_gc_quota reopened_save_quota scratch_marker_sync_fit retained_marker_credit durable_marker_cleanup)
+  set(test ninfer_checkpoint_store_${case}_test)
+  add_test(NAME ${test} COMMAND ninfer_session_checkpoint_store_test ${case})
+  set_tests_properties(${test} PROPERTIES TIMEOUT 8)
+  ninfer_bounded_host_test(${test} ninfer_session_checkpoint_store_test)
+endforeach()
 add_test(NAME ninfer_checkpoint_pressure_reader_queue_retry_test COMMAND ninfer_session_checkpoint_service_test reader_queue_retry)
 set_tests_properties(ninfer_checkpoint_pressure_reader_queue_retry_test PROPERTIES TIMEOUT 8)
 ninfer_bounded_host_test(ninfer_checkpoint_pressure_reader_queue_retry_test ninfer_session_checkpoint_service_test)
@@ -39,7 +45,9 @@ foreach(case IN ITEMS pinned_quota explicit_coverage full_pin_blocked disabled a
                       model_retired_receipts model_delayed_turn model_receipt_failure
                       same_tag_import delivery_recovery http_only_advance terminal_revision
                       capacity_feedback settled_slot slot_revision proof_revision unwitnessed_proof_only
-                      gc_refusal invalidate_full restore_confirmation explicit_handoff mixed_pinned_refusal orphan_retry partial_unlink)
+                      gc_refusal invalidate_full restore_confirmation explicit_handoff mixed_pinned_refusal orphan_retry partial_unlink
+                      descriptor_pressure descriptor_mixed pre_pointer_scratch exact_tag_descriptor
+                      reopened_scratch reopened_partial_scratch)
   set(test ninfer_checkpoint_pressure_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_session_checkpoint_service_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 8)

@@ -40,6 +40,14 @@ def public_methods(header, cls):
 # Read-only getters cannot change a verdict. Pin/attest/quarantine and load are
 # NOT getters for this purpose. The other groups name the behavioural witnesses.
 surfaces = {
+    "ReclaimableSessionOracle": ("runtime/contract/durable_engine_api", {
+        "lifecycle": "~ReclaimableSessionOracle",
+        "descriptor_pressure and descriptor_mixed": "pin_recoverable",
+    }),
+    "ReclaimableSessionProof": ("runtime/contract/durable_engine_api", {
+        "lifecycle and metadata": "~ReclaimableSessionProof reader expected_stats limits fingerprint",
+        "descriptor_pressure and guarded release": "attest try_guard_current",
+    }),
     "CheckpointTerminalSignal": ("session_checkpoint_store", {
         "lifecycle and getters": "listen disconnect revision storage publication",
         "confirmation_surface and explicit_handoff": "publish",
@@ -53,7 +61,7 @@ surfaces = {
     }),
     "SessionCheckpointStore": ("session_checkpoint_store", {
         "lifecycle and getters": "SessionCheckpointStore identity limits terminal may_hold",
-        "confirmation_surface": "load status pin_recoverable",
+        "confirmation_surface": "load load_exact status pin_recoverable",
         "gc_refusal and mutation_orders": "save erase collect_garbage",
         "rejected_native_proof_reexports": "quarantine",
     }),
@@ -69,15 +77,16 @@ surfaces = {
 
 root = Path(__file__).resolve().parents[1]
 for cls, (stem, groups) in surfaces.items():
-    observed = public_methods(root / "src/serve" / (stem + ".h"), cls)
+    path = root / "src" / (stem if "/" in stem else "serve/" + stem)
+    observed = public_methods(path.with_suffix(".h"), cls)
     classified = Counter(name for group in groups.values() for name in group.split())
     if observed != classified:
         sys.exit(f"{cls}: unclassified={observed-classified}, missing={classified-observed}")
 fact_histories = {
-    "Proof": ("confirmation_surface",),
+    "Proof": ("confirmation_surface", "descriptor_pressure", "descriptor_mixed", "exact_tag_descriptor"),
     "Answer": ("explicit_handoff",),
     "Slot": ("mixed_pinned_refusal",),
-    "Storage": ("orphan_retry", "partial_unlink"),
+    "Storage": ("orphan_retry", "pre_pointer_scratch", "partial_unlink", "reopened_scratch", "reopened_partial_scratch"),
     "Publication": ("terminal_revision",),
 }
 signal = (root / "src/serve/session_checkpoint_store.h").read_text()

@@ -20,7 +20,7 @@ class Oracle final : public ReclaimableSessionOracle, public PressureCheckpointH
         auto expected_stats() const noexcept -> const DurableCheckpointStats& override { return generation->stats; }
         auto fingerprint() const noexcept -> const RuntimeFingerprintV2& override { return generation->identity; }
         auto limits() const noexcept -> const DurableLimits& override { return generation->limits; }
-        bool attest() noexcept override { return pinned->verify_complete(); }
+        ProofStatus attest() noexcept override { return pinned->verify_complete() ? ProofStatus::Available : ProofStatus::Rejected; }
         CurrentGenerationGuard try_guard_current() const noexcept override {
             // DELETE wins immediately before the destructive worker turn.
             generation->current = false;
@@ -31,15 +31,14 @@ public:
     bool allows_pressure_loss() const noexcept override { return true; }
     std::shared_ptr<Generation> generation;
     std::binary_semaphore stale{0};
-    std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view s,
-                                                             std::string_view t) const noexcept override {
+    ProofLookup pin_recoverable(std::string_view s, std::string_view t) const noexcept override {
         if (s != digest || t != seed_tag || !generation->current) return {};
         try {
             auto proof = std::make_unique<Proof>();
             proof->generation = generation;
             proof->pinned = std::make_shared<Reader>(generation->root);
-            return proof;
-        } catch (...) { return {}; }
+            return {ProofStatus::Available, std::move(proof)};
+        } catch (...) { return {ProofStatus::Transient}; }
     }
     void save_before_eviction(std::span<PressureCheckpointVictim> victims) noexcept override {
         for (auto& v : victims) {

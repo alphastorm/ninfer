@@ -1,6 +1,6 @@
 #include "test_durable_files.h"
 #include "fixtures/durable/file_faults.h"
-#include "fixtures/durable/store_test.h"
+#include "fixtures/durable/saturated_reads.h"
 #include "models/common/qwen/frontend/test_access.h"
 #include "models/qwen4/runtime_types.h"
 #include "models/qwen4/session/session.h"
@@ -34,6 +34,7 @@ struct AdmissionTestAccess {
         return core.materializing_.has_value();
     }
     static void clear_wake(auto& core) { (void)core.consume_admission_check(); }
+    static void expire_pending(auto& core) { (void)core.expire_pending_requests(); }
     static void prefill_residents(auto& core) {
         auto boundary = core.begin_host_phase();
         for (unsigned i = 0; i < 2; ++i) {
@@ -438,6 +439,7 @@ enum class Peer { None, Exact, Pending, Denied, Unnamed };
 // replanning A+B after A is denied must not consume the generation for B.
 struct PeerStore : ReclaimableSessionOracle {
     fs::path root;
+    bool old = false;
     std::shared_ptr<unsigned> guards = std::make_shared<unsigned>(0);
     struct Proof : ReclaimableSessionProof {
         std::shared_ptr<const Reader> bytes;
@@ -448,25 +450,24 @@ struct PeerStore : ReclaimableSessionOracle {
         const RuntimeFingerprintV2& fingerprint() const noexcept override { return identity; }
         const DurableLimits& limits() const noexcept override { return ::limits; }
         std::shared_ptr<const ContinuationCheckpointReader> reader() const noexcept override { return bytes; }
-        bool attest() noexcept override { return bytes->verify_complete(); }
+        ProofStatus attest() noexcept override { return bytes->verify_complete() ? ProofStatus::Available : ProofStatus::Rejected; }
         CurrentGenerationGuard try_guard_current() const noexcept override {
             ++*guards;
             return {bytes, [](const void*) noexcept {}};
         }
     };
-    std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view digest,
-                                                             std::string_view tag) const noexcept override {
-        if (root.empty() || digest != "peer" || tag != "saved") return {};
+    ProofLookup pin_recoverable(std::string_view digest, std::string_view tag) const noexcept override {
+        if (root.empty() || (old ? digest != "lineage" || tag != "old" : digest != "peer" || tag != "saved")) return {};
         auto proof = std::make_unique<Proof>();
         proof->bytes = std::make_shared<Reader>(root);
         proof->guards = guards;
-        return proof;
+        return {ProofStatus::Available, std::move(proof)};
     }
 };
 
 void pressure_geometry(const char* root, std::shared_ptr<const q4::ModelDefinition> model,
     const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor,
-    unsigned old_pages, bool same_gate, bool stored, Peer peer = Peer::None) {
+    unsigned old_pages, bool same_gate, bool stored, Peer peer = Peer::None, bool unreadable = false) {
     const unsigned peer_pages = peer == Peer::None ? 0 : peer == Peer::Unnamed ? old_pages : 2;
     Fixture f(root, model, spec, executor, 32, 2 * page_bytes, false,
               (old_pages + peer_pages + 1 + bool(peer_pages)) * page_bytes);
@@ -502,6 +503,12 @@ void pressure_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
     const auto old = f.finish(seq);
     publish_endpoint(f, cache, {old}, f.prompt(n, 71), 1, lineage, "old", true);
     auto store = std::make_shared<PeerStore>();
+    if (unreadable) {
+        store->old = true;
+        std::ranges::fill(f.rank->memory[0], std::byte{});
+        (void)f.save(old);
+        store->root = f.root;
+    }
     std::optional<q4::CheckpointHandle> b;
     if (peer_pages) {
         auto length = 64 * peer_pages - 1;
@@ -534,10 +541,11 @@ void pressure_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
     };
     std::binary_semaphore settled{0};
     runtime::CheckpointPressure pressure([&](auto& proof, const auto& bound) {
+        if (unreadable) throw std::system_error(EAGAIN, std::generic_category());
         auto reader = proof.reader();
         auto set = codec::read_index(*reader, bound);
         f.s.validate_checkpoint_import(set, *reader, bound);
-        return true;
+        return ProofStatus::Available;
     }, [&] { settled.release(); });
     auto handler = std::make_shared<OverQuota>();
     handler->peer_pending = peer == Peer::Pending;
@@ -556,6 +564,9 @@ void pressure_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
             settled.try_acquire_for(std::chrono::seconds(3)), "live closure never reached its verifier");
     std::vector<q4::CheckpointHandle> closure{old};
     if (b && peer != Peer::Unnamed) closure.push_back(*b);
+    if (unreadable)
+        require(cache.permit(closure).access == runtime::CheckpointAccess::Pending &&
+                settled.try_acquire_for(std::chrono::seconds(3)), "reader did not get its bounded recheck");
     require(cache.permit(closure).access == runtime::CheckpointAccess::Protected,
             "test did not reach the terminal pressure verdict on the selected closure");
     hold_peer.reset();
@@ -788,7 +799,7 @@ void resident_pause_before_permission(bool named, const char* root, std::shared_
         auto& cache = Access::catalog(core);
         std::optional<q4::CheckpointHandle> a, b;
         if (named) {
-            auto pressure = std::make_unique<runtime::CheckpointPressure>([](auto&, const auto&) { return false; },
+            auto pressure = std::make_unique<runtime::CheckpointPressure>([](auto&, const auto&) { return ProofStatus::Rejected; },
                 [&] { core.checkpoint_wake(); verdict.release(); });
             pressure->handler(handler);
             Access::install(core, std::move(pressure));
@@ -876,7 +887,7 @@ void admission_history(const char* root, std::shared_ptr<const q4::ModelDefiniti
         auto reader = proof.reader();
         auto set = codec::read_index(*reader, bound);
         f.s.validate_checkpoint_import(set, *reader, bound);
-        return true;
+        return ProofStatus::Available;
     }, [&] { wake.release(); });
     pressure.handler(handler);
     pressure.oracle(store);
@@ -1021,7 +1032,7 @@ void admission_history(const char* root, std::shared_ptr<const q4::ModelDefiniti
     }), "could not inspect published binding");
 }
 
-enum class ServiceEdge { Slot, Status, InvalidateFull, RefusedRestore, Explicit, MixedPending };
+enum class ServiceEdge { Slot, Status, InvalidateFull, RefusedRestore, Explicit, MixedPending, TransientPending, MixedDenial, WrongTag };
 
 // Capture real native bytes before the Engine worker owns the fixture. The disk
 // writer, producer table, proof reader, and live placement still run in the test.
@@ -1046,19 +1057,289 @@ struct AdmissionExport {
     }
 };
 
+enum class ScanRecovery { None, Younger, Publication, Frozen };
+
+void exhausted_scan(ScanRecovery recovery, const char* root, std::shared_ptr<const q4::ModelDefinition> model,
+                    const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
+    using namespace std::chrono_literals;
+    using Access = runtime::AdmissionTestAccess;
+    constexpr unsigned owners = runtime::kDurableMaxPoints + 1;
+    const bool frozen = recovery == ScanRecovery::Frozen;
+    const unsigned points_needed = owners + frozen;
+    Fixture f(root, model, spec, executor, points_needed, 0, false,
+              (points_needed + (points_needed + 3) / 4) * page_bytes);
+    disk::SaturatedReads readers(f.root / "queue");
+    struct Oracle final : ReclaimableSessionOracle {
+        sv::SessionCheckpointStore store;
+        explicit Oracle(sv::SessionCheckpointStore store) : store(std::move(store)) {}
+        ProofLookup pin_recoverable(std::string_view key, std::string_view tag) const noexcept override {
+            return store.pin_recoverable(key, tag);
+        }
+    };
+    auto identity = disk::identity().runtime();
+    identity.native_layout = *f.options.checkpoint_layout;
+    const sv::CheckpointIdentity fingerprint(std::move(identity));
+    auto storage = disk::store_options(f.root / "store");
+    auto oracle = std::make_shared<Oracle>(sv::SessionCheckpointStore(storage, fingerprint, readers.queue));
+    std::counting_semaphore<> verdict{0};
+    std::binary_semaphore reading{0}, finish_read{0};
+    std::atomic<unsigned> reads{0};
+    AdmissionInstance instance{{model->resources().text.tokenizer}, &executor, &f.s};
+    EngineOptions options;
+    options.max_context = spec.shape.max_context;
+    options.max_concurrency = spec.shape.max_concurrency;
+    options.context_cache.enabled = true;
+    runtime::EngineCore<AdmissionInstance> core(instance, options, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
+    using Core = decltype(core);
+    auto pressure = std::make_unique<runtime::CheckpointPressure>([&](auto& proof, const auto& bound) {
+        // The last owner's retry fails first. The younger row's new read for
+        // the first owner succeeds, with no publication or native catalog change.
+        if (++reads == 2 * owners + 1 && (recovery == ScanRecovery::Younger || frozen)) {
+            if (frozen) {
+                reading.release();
+                if (!finish_read.try_acquire_for(3s)) throw std::runtime_error("younger read was not released");
+            }
+            readers.drain();
+        }
+        auto reader = proof.reader();
+        f.s.validate_checkpoint_import(codec::read_index(*reader, bound), *reader, bound);
+        return ProofStatus::Available;
+    }, [&] { core.checkpoint_wake(); verdict.release(); });
+    pressure->oracle(oracle); // no producer for any of the alternatives
+    if (recovery == ScanRecovery::Publication) {
+        struct Settled : runtime::PressureCheckpointHandler {
+            const sv::CheckpointTerminalSignal& terminal;
+            explicit Settled(const sv::CheckpointTerminalSignal& terminal) : terminal(terminal) {}
+            std::optional<std::uint64_t> terminal_revision() const noexcept override { return terminal.revision(); }
+            bool allows_pressure_loss() const noexcept override { return false; }
+            void save_before_eviction(std::span<runtime::PressureCheckpointVictim> victims) noexcept override {
+                for (auto& victim : victims) victim.outcome = runtime::PressureCheckpointOutcome::Settled;
+            }
+            runtime::PressureCheckpointOutcome invalidate_saved(std::string_view, std::string_view) noexcept override {
+                return runtime::PressureCheckpointOutcome::Settled;
+            }
+        };
+        pressure->handler(std::make_shared<Settled>(oracle->store.terminal()));
+    }
+    std::optional<Core::Submission> row, younger;
+    require(core.checkpoint_call(Core::CheckpointCall::Control, [&] {
+        auto& cache = Access::catalog(core);
+        Access::install(core, std::move(pressure));
+        Access::next_request(core);
+        std::vector<q4::CheckpointHandle> points;
+        std::optional<AdmissionExport> first_capture, peer_capture;
+        std::optional<q4::CheckpointExport> peer_lease;
+        std::string first_key;
+        const auto key_for = [](unsigned i) {
+            const auto id = std::to_string(i);
+            return std::string(64-id.size(), 'a') + id;
+        };
+        const auto footprint = [&] { return io::DurableDirectory::open_root(storage.root, false).tree_bytes(); };
+        std::ranges::fill(f.rank->memory[0], std::byte{});
+        for (unsigned i = 0; i < points_needed; ++i) {
+            const auto id = std::to_string(i);
+            const auto key = key_for(i);
+            const auto h = f.seed(40+i);
+            points.push_back(h);
+            publish_endpoint(f, cache, {h}, f.prompt(3,40+i), i+1, std::make_shared<runtime::CheckpointGate>(key), "resp-a", true);
+            AdmissionExport capture(f, h, f.root / ("export-" + id));
+            if (frozen && i == 1) {
+                peer_capture.emplace(std::move(capture));
+                // Keep B out of the initial exhaustion scan. When its native
+                // reader leaves it ranks just after A, ahead of other reads.
+                peer_lease.emplace(f.lease(h));
+                continue;
+            }
+            require(oracle->store.save(disk::snapshot(key), [&](auto& w) { return capture.deliver(w); },
+                                       disk::publish).committed(), "could not seed exact generation");
+            if (i == 0 && (recovery == ScanRecovery::Publication || frozen)) {
+                first_key = key;
+                first_capture.emplace(std::move(capture));
+                if (frozen) storage.quota_bytes = footprint() + 128;
+            }
+        }
+        std::vector<sv::VerifiedSessionCheckpoint> pins;
+        std::shared_ptr<sv::AutomaticCheckpointQueue> producer;
+        struct Drain {
+            std::shared_ptr<sv::AutomaticCheckpointQueue>& queue;
+            ~Drain() { if (queue) queue->drain(); }
+        };
+        std::binary_semaphore blocked{0}, saved{0};
+        std::binary_semaphore writer_done{0};
+        std::atomic<unsigned> attempts{0};
+        const auto peer = key_for(1);
+        Drain drain{producer};
+        if (frozen) {
+            // A same-size replacement fits beside pinned A. B's larger snapshot
+            // needs one unpinned current; only A's outside reader will leave.
+            storage.quota_bytes += footprint();
+            cache.pressure->oracle({});
+            oracle.reset();
+            oracle = std::make_shared<Oracle>(sv::SessionCheckpointStore(storage, fingerprint, readers.queue));
+            cache.pressure->oracle(oracle);
+            for (unsigned i = 0; i < points_needed; ++i)
+                if (i != 1) pins.push_back(oracle->store.load(key_for(i)).checkpoint.value());
+            producer = std::make_shared<sv::AutomaticCheckpointQueue>(oracle->store.terminal(),
+                [&](std::string_view digest, auto) -> sv::AutomaticCheckpointResult {
+                    if (digest.starts_with('d')) return {.reason = DurableReason::TagMismatch, .awaiting_publication = true};
+                    if (digest != peer) return {.reason = DurableReason::NoSessionRecords};
+                    if (++attempts == 2 && !writer_done.try_acquire_for(3s)) return {.reason = DurableReason::Cancelled};
+                    auto snapshot = disk::snapshot(peer);
+                    snapshot.records.front().response["instructions"] = std::string(1024, 'x');
+                    const auto result = oracle->store.save(snapshot, [&](auto& w) { return peer_capture->deliver(w); },
+                                                           disk::publish);
+                    if (result.pinned_quota) blocked.release();
+                    if (result.committed()) saved.release();
+                    return {.reason = result.reason, .pinned_quota = result.pinned_quota};
+                }, [&] { return sv::CheckpointSaveProgress{.storage = oracle->store.terminal().storage()}; },
+                [&](auto) { cache.pressure->notified(); core.checkpoint_wake(); verdict.release(); },
+                [](const auto&) { return false; });
+            cache.pressure->handler(producer);
+            // B occupies one real pin-blocked slot. The other 65 owners get
+            // a terminal no-slot answer and must prove their own exact bytes.
+            for (unsigned i = 0; i < 64; ++i) {
+                const auto key = i ? "d" + std::to_string(i) : peer;
+                runtime::PressureCheckpointVictim v{key, "resp-a"};
+                producer->save_before_eviction({&v, 1});
+            }
+            require(blocked.try_acquire_for(3s), "later owner did not reach pinned quota");
+        }
+        const auto submit = [&](TokenId token) {
+            auto input = prepared(std::vector<TokenId>(4, token), false);
+            const auto summary = input.summary();
+            runtime::ResolvedRequestOptions request;
+            request.execution.requested_output_tokens = 1;
+            request.execution.allow_prefix_reuse = false;
+            request.output.raw = true;
+            return core.submit(std::move(input), summary, 0, request, OutputConsumerMode::Aggregate, {});
+        };
+        row.emplace(submit(143));
+        // Every alternative is independently sufficient and still named. Hold the
+        // reader queue full: no proof, catalog or provider revision moves.
+        readers.fill();
+        const auto revision = f.s.checkpoint_catalog_revision();
+        for (unsigned i = 0; i < 2 * owners; ++i) {
+            if (i == 2 * owners - 1 && (recovery == ScanRecovery::Younger || frozen)) younger.emplace(submit(144));
+            require(!Access::scan(core) && verdict.try_acquire_for(2s), "missing queue-full verifier completion");
+        }
+        if (frozen) {
+            require(reading.try_acquire_for(3s), "younger admission did not start its new read");
+            require(!Access::scan(core), "running proof released an owner");
+            younger.reset();
+            Access::expire_pending(core);
+            peer_lease.reset();
+            pins.front() = {}; // the running proof now owns the observed pin
+            finish_read.release();
+            require(verdict.try_acquire_for(3s) && reads == 2 * owners + 1, "cancelled read lost the older waiter");
+
+            static std::binary_semaphore at_pointer{0}, refuse{0};
+            auto writer = std::async(std::launch::async, [&] {
+                disk::hook.store(+[](disk::Fault op, std::string_view name) {
+                    if (op != disk::Fault::BeforeRename || name != "current") return 0;
+                    at_pointer.release();
+                    (void)refuse.try_acquire_for(3s);
+                    return ENOSPC;
+                });
+                const auto result = oracle->store.save(disk::snapshot(first_key),
+                    [&](auto& w) { return first_capture->deliver(w); }, disk::publish);
+                disk::hook.store(nullptr);
+                return result;
+            });
+            const bool held = at_pointer.try_acquire_for(3s);
+            const bool parked = held && !Access::scan(core) && cache.waiting_for_checkpoint;
+            refuse.release();
+            const auto result = writer.get();
+            writer_done.release();
+            require(parked && result.reason == DurableReason::Capacity && f.s.checkpoint_catalog_revision() == revision,
+                    "frozen or failed replacement licensed native release");
+            if (!saved.try_acquire_for(3s)) {
+                require(!verdict.try_acquire(), "another verifier wake remained after the frozen scan");
+                throw std::runtime_error("spent waiter kept the pin blocking the later owner's save");
+            }
+            require(reads == 2 * owners + 1, "spent waiter started another verification before producer progress");
+            bool bound = false;
+            const auto until = std::chrono::steady_clock::now() + 3s;
+            while (!bound && verdict.try_acquire_until(until)) bound = Access::scan(core);
+            require(bound && !f.s.valid_checkpoint(points[1]) &&
+                    std::ranges::count_if(points, [&](auto p) { return !f.s.valid_checkpoint(p); }) == 1,
+                    "later owner's saved generation did not rearm admission");
+            return;
+        } else if (recovery == ScanRecovery::Younger) {
+            require(verdict.try_acquire_for(2s) && reads == 2 * owners + 1 &&
+                    f.s.checkpoint_catalog_revision() == revision, "younger admission did not complete its new read");
+            require(Access::scan(core), "older admission ignored the younger row's ready proof");
+        } else if (recovery == ScanRecovery::Publication) {
+            readers.drain();
+            // The store has published the replacement, but its notification has
+            // not reached pressure. Run the entire next scan inside that window.
+            auto& signal = oracle->store.terminal();
+            const auto epoch = signal.revision();
+            std::binary_semaphore entered{0}, resume{0};
+            sv::CheckpointTerminalSignal::Wake listen = [&] {
+                entered.release();
+                resume.acquire();
+                cache.pressure->notified();
+            };
+            signal.listen(listen);
+            auto writer = std::async(std::launch::async, [&] {
+                return oracle->store.save(disk::snapshot(first_key),
+                    [&](auto& w) { return first_capture->deliver(w); }, disk::publish);
+            });
+            const bool published = entered.try_acquire_for(2s) && signal.revision() != epoch;
+            const bool rechecked = published && !Access::scan(core) && verdict.try_acquire_for(2s);
+            const bool bound = rechecked && Access::scan(core);
+            resume.release();
+            const auto saved = writer.get();
+            signal.disconnect();
+            require(saved.committed() && published, "replacement did not enter its publication listener");
+            require(bound, "old read budget refused admission before the publication listener returned");
+        }
+        if (recovery != ScanRecovery::None) {
+            require(!f.s.valid_checkpoint(points.front()) &&
+                    std::ranges::all_of(points | std::views::drop(1), [&](auto h) { return f.s.valid_checkpoint(h); }),
+                    "recovered admission did not release exactly its first proven owner");
+            return;
+        }
+        cache.waiting_for_checkpoint = false;
+        require(!Access::scan(core) && !cache.waiting_for_checkpoint && reads == 2 * owners &&
+                f.s.checkpoint_catalog_revision() == revision &&
+                std::ranges::all_of(points, [&](auto h) { return f.s.valid_checkpoint(h); }),
+                "exhausted admission restarted a read after verifier eviction");
+    }), "could not drive exhausted admission");
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    if (recovery != ScanRecovery::None) {
+        require(row->wait(nullptr, CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; }))
+                    .generated_token_ids == std::vector<TokenId>{11}, "older admission did not finish");
+        return;
+    }
+    try { (void)row->wait(nullptr, CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; })); }
+    catch (const RequestError& error) { if (error.kind() == RequestErrorKind::Overloaded) return; throw; }
+    throw std::runtime_error("unreadable alternatives did not refuse the submission");
+}
+
 void service_admission(ServiceEdge event, const char* root, std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor) {
     using namespace std::chrono_literals;
     using Access = runtime::AdmissionTestAccess;
     using Reason = DurableReason;
     using Publication = sv::CheckpointResponsePublication;
-    const bool pending_peer = event == ServiceEdge::MixedPending;
+    const bool wrong_tag = event == ServiceEdge::WrongTag;
+    const bool three = event == ServiceEdge::MixedDenial || wrong_tag;
+    const bool transient = event == ServiceEdge::TransientPending || three;
+    const bool recovers = transient && !three;
+    const bool pending_peer = event == ServiceEdge::MixedPending || transient;
     const bool explicit_save = event == ServiceEdge::Explicit;
     const bool mixed = event == ServiceEdge::InvalidateFull || pending_peer;
     const bool uncertain = event == ServiceEdge::Status || event == ServiceEdge::RefusedRestore;
     constexpr char tag[] = "resp-a";
     const std::string held_digest(64, 'c');
-    Fixture f(root, model, spec, executor, 2, 0, false, (mixed ? 6 : 3) * page_bytes);
+    const std::string denied_digest(64, '9');
+    Fixture f(root, model, spec, executor, three ? 3 : 2, 0, false, (three ? 7 : mixed ? 6 : 3) * page_bytes);
+    // The installed service can outlive its local facade through the Engine.
+    std::optional<disk::SaturatedReads> readers;
+    if (transient) readers.emplace(f.root / "queue");
+    std::shared_ptr<runtime::ContinuationCheckpointReadQueue> queue =
+        transient ? readers->queue : std::make_shared<disk::FileReadQueue>();
     const auto seed = [&](unsigned n, TokenId token) {
         const auto seq = f.bind(n, token, 0);
         f.grant(seq, n);
@@ -1066,6 +1347,8 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
     };
     const unsigned na = mixed ? 191 : 3, nb = mixed ? 127 : 3;
     const auto a = seed(na, 40), b = seed(nb, 41);
+    std::optional<q4::CheckpointHandle> c;
+    if (three) c = seed(63, 43);
     std::ranges::fill(f.rank->memory[0], std::byte{});
     const AdmissionExport export_a(f, a, f.root / "export-a");
     std::optional<AdmissionExport> export_b;
@@ -1083,7 +1366,7 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
     std::binary_semaphore entered{0}, resume{0};
     std::counting_semaphore<> pin_blocked{0};
     std::optional<sv::VerifiedSessionCheckpoint> reader;
-    std::atomic<unsigned> verdicts{0}, notices{0}, checked{0}, losses{0};
+    std::atomic<unsigned> verdicts{0}, notices{0}, reads{0}, checked{0}, losses{0};
     const auto await = [&](auto ready, const char* message) {
         const auto deadline = std::chrono::steady_clock::now() + 3s;
         while (!ready()) require(activity.try_acquire_until(deadline), message);
@@ -1101,18 +1384,18 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
     runtime::EngineCore<AdmissionInstance> core(instance, options, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
     using Core = decltype(core);
     auto pressure = std::make_unique<runtime::CheckpointPressure>([&](auto& proof, const auto& bound) {
+        ++reads;
         auto reader = proof.reader();
         require(proof.fingerprint().native_layout == *f.options.checkpoint_layout, "wrong native proof layout");
         f.s.validate_checkpoint_import(codec::read_index(*reader, bound), *reader, bound);
         ++checked;
-        return true;
+        return ProofStatus::Available;
     }, [&] { core.checkpoint_wake(); ++verdicts; activity.release(); });
     coordinator = pressure.get();
     auto fingerprint = disk::identity().runtime();
     fingerprint.native_layout = *f.options.checkpoint_layout;
     const sv::CheckpointIdentity identity(std::move(fingerprint));
     auto storage = disk::store_options(f.root / "store");
-    auto queue = std::make_shared<disk::FileReadQueue>();
     const std::string pin_key(64, 'e');
     const auto write_pin_target = [&](const sv::SessionCheckpointStore& store) {
         auto snapshot = disk::snapshot(pin_key);
@@ -1120,11 +1403,21 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
         return store.save(snapshot, [&](auto& writer) { return export_a.deliver(writer); }, disk::publish).committed();
     };
     if (pending_peer) {
-        // Any one endpoint fits. The unrelated generation plus B does not.
-        require(write_pin_target(sv::SessionCheckpointStore(storage, identity, queue)), "could not size quota");
+        // Leave no space for B while the seed generations are pinned.
+        // In the transient case, unpinning just the unrelated one suffices.
+        sv::SessionCheckpointStore sizing(storage, identity, queue);
+        require(write_pin_target(sizing), "could not size quota");
+        if (wrong_tag) {
+            const AdmissionExport old(f, *c, f.root / "export-c");
+            require(sizing.save(disk::snapshot(denied_digest, "resp-old"),
+                                [&](auto& w) { return old.deliver(w); }, disk::publish).committed(), "missing older generation");
+        }
+        if (transient) require(sizing.save(response_a, [&](auto& w) { return export_a.deliver(w); }, disk::publish).committed(),
+                               "could not size quota with the covered peer");
         storage.quota_bytes = ninfer::io::DurableDirectory::open_root(storage.root, false).tree_bytes() + 512;
     }
     sv::SessionCheckpointStore store(storage, identity, queue);
+    const auto old = wrong_tag ? store.load(denied_digest).checkpoint : std::nullopt;
     struct UnpublishedRestore final : sv::CheckpointResponsesRestore {
         runtime::DurableImportResult commit(sv::OpenAIResponseStoreSnapshot, runtime::DurableEngineImport*) override {
             throw std::logic_error("restore of a missing response reached publication");
@@ -1201,6 +1494,7 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
     pressure->handler(service);
     pressure->oracle(service);
     std::optional<Core::Submission> row;
+    std::optional<sv::VerifiedSessionCheckpoint> covered;
     require(core.checkpoint_call(Core::CheckpointCall::Control, [&] {
         auto& cache = Access::catalog(core);
         Access::next_request(core);
@@ -1209,6 +1503,8 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
                          std::make_shared<runtime::CheckpointGate>(disk::session), tag, true);
         publish_endpoint(f, cache, {b}, f.prompt(nb,41), 2,
                          std::make_shared<runtime::CheckpointGate>(disk::foreign), tag, true);
+        if (c) publish_endpoint(f, cache, {*c}, f.prompt(63,43), 3,
+                                std::make_shared<runtime::CheckpointGate>(denied_digest), tag, true);
         if (mixed) {
             runtime::CheckpointPressure::Selection select(coordinator, 99, runtime::CheckpointPressure::Purpose::Admission);
             await([&] {
@@ -1217,7 +1513,10 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
                 return access == runtime::CheckpointAccess::Granted;
             }, "witnessed save did not settle");
             if (pending_peer) {
-                require(service->erase(disk::session).erased && write_pin_target(store), "could not replace saved coverage");
+                if (transient) {
+                    covered = store.load(disk::session).checkpoint;
+                    require(bool(covered), "missing covered peer");
+                } else require(service->erase(disk::session).erased && write_pin_target(store), "could not replace saved coverage");
                 reader = store.load(pin_key).checkpoint;
                 require(bool(reader), "unrelated reader did not pin quota");
                 runtime::PressureCheckpointVictim peer{disk::foreign, tag};
@@ -1226,19 +1525,6 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
             } else {
                 require(service->save(disk::foreign).at("committed") == true, "could not save the independently covered peer");
             }
-        }
-        if (uncertain) {
-            disk::hook.store(+[](disk::Fault op, std::string_view name) {
-                if (op == disk::Fault::AfterRename && name == "current")
-                    disk::hook.store(+[](disk::Fault op, std::string_view path) {
-                        return op == disk::Fault::Sync && path.ends_with(disk::session) ? EIO : 0;
-                    });
-                return 0;
-            });
-            const auto revision = service->terminal_revision();
-            require(service->save(disk::session).at("committed") == false &&
-                    fs::exists(disk::current(f.root / "store")) && service->terminal_revision() == revision,
-                    "expected a visible but unconfirmed pointer");
         }
         std::array<std::string, 64> keys;
         std::array<runtime::PressureCheckpointVictim, 64> table;
@@ -1254,7 +1540,7 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
                 }), "producer table was not filled behind the held save");
         if (mixed && !pending_peer) require(service->erase(disk::session).erased, "could not invalidate the saved answer at capacity");
 
-        auto input = prepared(std::vector<TokenId>(mixed ? 319 : 4, 42), false);
+        auto input = prepared(std::vector<TokenId>(three ? 383 : mixed ? 319 : 4, 42), false);
         const auto summary = input.summary();
         runtime::ResolvedRequestOptions request;
         request.execution.requested_output_tokens = 1;
@@ -1262,9 +1548,21 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
         request.output.raw = true;
         row.emplace(core.submit(std::move(input), summary, 0, request, OutputConsumerMode::Aggregate, {}));
         const auto checks = checked.load();
+        const auto before_read = reads.load();
         const auto verdict = verdicts.load();
+        if (transient) readers->fill();
+        if (wrong_tag) {
+            // The live owner has a newer tag. Fail only the old generation's payload
+            // descriptors, after its manifest can be authenticated.
+            require(old && old->responses.latest_response_id == "resp-old", "lost older tag before consultation");
+            static std::string unrelated;
+            unrelated = "/" + old->generation;
+            disk::hook.store(+[](disk::Fault op, std::string_view parent) {
+                return op == disk::Fault::OpenDirectory && parent.ends_with(unrelated) ? EMFILE : 0;
+            });
+        }
         require(!Access::scan(core), "root fit before a live permission");
-        if (explicit_save) {
+        if (explicit_save || recovers) {
             // Fence the single verifier (not the blocked save coordinator) after
             // each real admission scan. The empty tag needs no producer or proof.
             auto fence = [&](unsigned id) {
@@ -1274,6 +1572,18 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
                 }, "admission verifier did not finish its pending consultation");
             };
             fence(101);
+            if (recovers) {
+                require(!Access::scan(core) && cache.waiting_for_checkpoint, "first queue-full read released a native victim");
+                fence(102);
+                require(!Access::scan(core) && cache.waiting_for_checkpoint &&
+                        reads == before_read + 2 && checked == checks &&
+                        f.s.valid_checkpoint(a) && f.s.valid_checkpoint(b),
+                        "queue-full peer overrode the live quota-blocked producer");
+                readers->drain();
+                reader.reset();
+                unblock.release();
+                return;
+            }
             const auto revision = service->terminal_revision().value();
             unsigned sampled = 0;
             on_storage = [&] {
@@ -1293,11 +1603,11 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
         await([&] { return verdicts > verdict; }, "no verifier verdict: admission parked without a producer");
         {
             runtime::CheckpointPressure::Selection select(coordinator, 100, runtime::CheckpointPressure::Purpose::Admission);
-            const std::array closure{a,b};
-            const auto permission = cache.permit(std::span(closure).first(mixed ? 2 : 1), true);
+            const std::array closure{a,b,c.value_or(b)};
+            const auto permission = cache.permit(std::span(closure).first(three ? 3 : mixed ? 2 : 1), true);
             require(permission.access == runtime::CheckpointAccess::Protected && permission.denied.size() == 1 &&
-                    permission.denied.front().digest == disk::session && permission.denied.front().tag == tag &&
-                    permission.denied.front().endpoint && permission.denied.front().endpoint->publication_order == 1 &&
+                    permission.denied.front().digest == (three ? denied_digest : disk::session) && permission.denied.front().tag == tag &&
+                    permission.denied.front().endpoint && permission.denied.front().endpoint->publication_order == (three ? 3 : 1) &&
                     permission.denied.front().endpoint->current() && checked == checks + unsigned(mixed && !pending_peer),
                     "terminal closure failed to protect exactly the original witnessed victim");
         }
@@ -1307,6 +1617,22 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
                 "refusal did not reach the pending or isolated-capacity admission outcome");
         if (mixed) return;
 
+        if (uncertain) {
+            // The retained cut above was authoritative: no slot and no current.
+            // A failed fsync during proof acquisition is not such a cut.
+            disk::hook.store(+[](disk::Fault op, std::string_view name) {
+                if (op == disk::Fault::AfterRename && name == "current")
+                    disk::hook.store(+[](disk::Fault op, std::string_view path) {
+                        return op == disk::Fault::Sync && path.ends_with(disk::session) ? EIO : 0;
+                    });
+                return 0;
+            });
+            const auto revision = service->terminal_revision();
+            require(service->save(disk::session).at("committed") == false &&
+                    fs::exists(disk::current(f.root / "store")) && service->terminal_revision() == revision &&
+                    !Access::scan(core) && cache.waiting_for_checkpoint && f.s.valid_checkpoint(a),
+                    "unconfirmed pointer reopened the retained absence");
+        }
         // No retry is injected here: the real service callback must wake the Engine
         // and invalidate its retained refusal while the other closure is still pending.
         Access::clear_wake(core);
@@ -1332,17 +1658,18 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
     bool refused = false;
     try {
         const auto result = row->wait(nullptr, CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; }));
-        require(!mixed && result.generated_token_ids == std::vector<TokenId>{11},
+        require((!mixed || recovers) && result.generated_token_ids == std::vector<TokenId>{11},
                 "terminal service wake did not finish the admitted root");
     } catch (const RequestError& error) {
         if (error.kind() != RequestErrorKind::Overloaded) throw;
         refused = true;
     }
-    require(refused == mixed && core.is_available(), "wrong final admission outcome");
+    require(refused == (mixed && !recovers) && core.is_available(), "wrong final admission outcome");
     require(core.checkpoint_call(Core::CheckpointCall::Prepare, [&] {
-        require(f.s.valid_checkpoint(a) == mixed && f.s.valid_checkpoint(b) && !losses && (!explicit_save || checked),
+        require(f.s.valid_checkpoint(a) == refused && f.s.valid_checkpoint(b) != recovers && !losses &&
+                (!c || f.s.valid_checkpoint(*c)) && (!explicit_save || checked) && (!recovers || checked >= 3),
                 "admission retired an unproved victim or failed to use the verified one");
-        if (pending_peer) {
+        if (pending_peer && !recovers) {
             runtime::PressureCheckpointVictim peer{disk::foreign, tag};
             service->save_before_eviction({&peer, 1});
             require(reader && peer.outcome == runtime::PressureCheckpointOutcome::Pending, "refusal settled B before pin release");
@@ -1732,7 +2059,7 @@ void cancel_capture_retry(Fixture& f) {
         }
     };
     auto handler = std::make_shared<Pending>();
-    runtime::CheckpointPressure pressure([](auto&, const auto&) { return false; }, [] {});
+    runtime::CheckpointPressure pressure([](auto&, const auto&) { return ProofStatus::Rejected; }, [] {});
     pressure.handler(handler);
     runtime::ResourceManager<q4::RuntimeTypes> cache(true, {});
     cache.pressure = &pressure;
@@ -1976,6 +2303,9 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
              std::pair{"service_slot_reopens", ServiceEdge::Slot},
              std::pair{"service_explicit_settles", ServiceEdge::Explicit},
              std::pair{"service_mixed_pending", ServiceEdge::MixedPending},
+             std::pair{"service_transient_pending", ServiceEdge::TransientPending},
+             std::pair{"service_transient_pending_denial", ServiceEdge::MixedDenial},
+             std::pair{"service_wrong_tag_pending", ServiceEdge::WrongTag},
              std::pair{"service_status_reopens", ServiceEdge::Status},
              std::pair{"service_invalidated_full", ServiceEdge::InvalidateFull},
              std::pair{"service_restore_reopens", ServiceEdge::RefusedRestore}}) {
@@ -1990,6 +2320,14 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
     }
     if (name == "terminal_scan_beyond_capacity") {
         admission_history(root, model, spec, executor, jobs+1, Alternative::Unnamed, 0, Progress::None);
+        return;
+    }
+    if (name == "exhausted_scan_beyond_capacity" || name == "spent_ready_handoff" ||
+        name == "spent_frozen_handoff" || name == "spent_publication_handoff") {
+        const auto recovery = name == "spent_ready_handoff" ? ScanRecovery::Younger :
+                              name == "spent_frozen_handoff" ? ScanRecovery::Frozen :
+                              name == "spent_publication_handoff" ? ScanRecovery::Publication : ScanRecovery::None;
+        exhausted_scan(recovery, root, model, spec, executor);
         return;
     }
     if (name == "live_revocation_before_pending") {
@@ -2024,6 +2362,11 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
     }
     if (name == "settled_pressure_refusal") {
         pressure_geometry(root, std::move(model), spec, executor, 5, true, true);
+        return;
+    }
+    if (name == "exhausted_read_settlement") {
+        for (bool related : {true, false})
+            pressure_geometry(root, model, spec, executor, 5, related, true, Peer::None, true);
         return;
     }
     if (name == "settled_takeover_younger_waiter") {

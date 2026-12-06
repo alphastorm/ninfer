@@ -149,6 +149,14 @@ private:
     Release release_ = nullptr;
 };
 
+// Available at a single proof boundary is not eviction authority. All stages
+// and the worker's final current-generation guard must succeed.
+enum class ProofStatus { Available, Transient, Rejected };
+constexpr ProofStatus failed_proof(DurableReason reason) noexcept {
+    return reason == DurableReason::IoUnavailable || reason == DurableReason::Capacity ||
+           reason == DurableReason::TransactionBusy ? ProofStatus::Transient : ProofStatus::Rejected;
+}
+
 class ReclaimableSessionProof {
 public:
     virtual ~ReclaimableSessionProof() = default;
@@ -158,16 +166,21 @@ public:
     [[nodiscard]] virtual const RuntimeFingerprintV2& fingerprint() const noexcept = 0;
     // Off-worker after all native bytes and geometry were validated; checks the live pointer
     // and the pinned, delivered index identity. Nothing may consult mutable Session here.
-    [[nodiscard]] virtual bool attest() noexcept = 0;
+    [[nodiscard]] virtual ProofStatus attest() noexcept = 0;
     // The worker takes all plan guards in digest order and retains them through release.
     // No disk, mutex wait, allocation, or proof from a merely pinned generation.
     [[nodiscard]] virtual CurrentGenerationGuard try_guard_current() const noexcept = 0;
 };
 
+struct ProofLookup {
+    ProofStatus status = ProofStatus::Rejected;
+    std::unique_ptr<ReclaimableSessionProof> proof;
+};
+
 class ReclaimableSessionOracle {
 public:
     virtual ~ReclaimableSessionOracle() = default;
-    [[nodiscard]] virtual std::unique_ptr<ReclaimableSessionProof>
+    [[nodiscard]] virtual ProofLookup
     pin_recoverable(std::string_view session, std::string_view tag) const noexcept = 0;
 };
 

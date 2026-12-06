@@ -767,7 +767,7 @@ public:
         }
         // Only this exact candidate gained proof. Unselected failed publications
         // retain their scratch provenance until they are reclaimed.
-        if (uncertain_pointers.erase(key)) ++catalog.proof_changes;
+        if (scratch_generations.erase(key)) ++catalog.proof_changes;
         return Selection{at->second, std::move(dir)};
     }
 
@@ -866,6 +866,17 @@ public:
                 uncertain = true;
                 out.unavailable = checkpoint_io_reason(error.code());
             }
+            std::optional<DurableDirectory> generations;
+            std::vector<std::string> names;
+            if (session.entry("generations")) {
+                generations.emplace(session.directory("generations"));
+                names = generations->entries();
+            } else if (current) {
+                refuse(Reason::IoUnavailable, "checkpoint current has no generation directory");
+            }
+            // A temporary pointer is written before its output is named and kept until
+            // that output loses its final name: across restart it marks that output scratch.
+            std::unordered_map<std::string_view, std::uint64_t> marked;
             for (const auto& name : session.entries()) {
                 if (name == "generations") continue;
                 const auto entry = session.entry(name);
@@ -874,18 +885,16 @@ public:
                 add_bytes(out.bytes, bytes);
                 if (name.starts_with(".current-")) {
                     const auto suffix = std::string_view(name).substr(9);
-                    if (generation_name(suffix) && !(digest == writing_digest && suffix == writing_name))
-                        out.candidates.push_back({Kind::TemporaryPointer, digest, name, bytes, 0});
+                    if (!generation_name(suffix) || (digest == writing_digest && suffix == writing_name)) continue;
+                    const auto output = std::ranges::find(names, suffix);
+                    if (output != names.end()) marked.emplace(*output, bytes);
+                    else out.candidates.push_back({Kind::TemporaryPointer, digest, name, bytes, 0});
                 }
             }
-            if (!session.entry("generations")) {
-                if (current) refuse(Reason::IoUnavailable, "checkpoint current has no generation directory");
-                continue;
-            }
-            const auto generations = session.directory("generations");
-            for (const auto& name : generations.entries()) {
-                const auto dir = generations.directory(name);
-                const auto bytes = dir.tree_bytes();
+            if (!generations) continue;
+            for (const auto& name : names) {
+                const auto dir = generations->directory(name);
+                auto bytes = dir.tree_bytes();
                 add_bytes(out.bytes, bytes);
                 if (auto reader = pinned(digest, name)) {
                     if (watch_pins) {
@@ -903,8 +912,16 @@ public:
                 } else if (generation_name(name) && !uncertain) {
                     const bool selected = current && current->publication->current.name == name;
                     if (selected && digest == protected_digest) continue;
+                    const auto marker = marked.find(name);
+                    if (!selected && (marker != marked.end() || scratch_generations.contains(pin_key(digest, name)))) {
+                        // Private cleanup may already have unlinked its manifest.
+                        if (marker != marked.end()) add_bytes(bytes, marker->second);
+                        out.candidates.push_back({Kind::Staging, digest, name, bytes, 0});
+                        continue;
+                    }
                     try {
                         const auto manifest = read_manifest(dir, options, identity, digest, name);
+                        if (selected) add_bytes(bytes, size_of(current->publication->current.entry));
                         const auto kind = !selected ? Kind::Stale
                             : manifest.engine.frontier_tokens < options.short_session_tokens
                                 ? Kind::ShortCurrent : Kind::Current;
@@ -926,59 +943,81 @@ public:
         return out;
     }
 
-    bool cleanup(const Candidate& candidate, StorageMutation& mutation, bool collecting = false) {
+    bool cleanup(const Candidate& candidate, std::uint64_t& removed, bool& withdrew_current,
+                 std::optional<std::uint64_t>& failed_marker) {
         try {
-            // An independent collector can release scratch. Producers cannot pay
-            // for each other's attempts by recycling it, even across a partial GC.
-            const auto credit = [&](bool scratch) {
-                return collecting || !scratch ? &mutation.reclaimed : &mutation.recycled;
-            };
             if (candidate.kind == Kind::Tombstone)
-                return tombstones.remove_tree(candidate.name, credit(candidate.name.starts_with(".staging-")));
+                return tombstones.remove_tree(candidate.name, &removed);
             const auto session = sessions.directory(candidate.digest);
-            if (candidate.kind == Kind::TemporaryPointer) return session.remove_tree(candidate.name, credit(true));
+            if (candidate.kind == Kind::TemporaryPointer) {
+                // Visible absence can follow a failed source-directory sync.
+                session.directory("generations").sync();
+                return session.remove_tree(candidate.name, &removed);
+            }
             if (pinned(candidate.digest, candidate.name)) return false;
             const auto generations = session.directory("generations");
             const auto live = confirmed_current(candidate.digest, session);
             const auto key = pin_key(candidate.digest, candidate.name);
-            const bool scratch = candidate.kind == Kind::Staging || uncertain_pointers.contains(key);
+            const bool scratch = candidate.kind == Kind::Staging;
             const auto tomb_name = scratch ? ".staging-" + nonce() : nonce();
             if (live && live->publication->current.name == candidate.name) {
                 if (candidate.kind < Kind::ShortCurrent ||
                     !remove_current(session, live->publication, {}, tomb_name + "-current")) return false;
                 // It is no longer selected even if the physical unlink fails.
-                mutation.withdrew_current = true;
-                (void)tombstones.remove_tree(tomb_name + "-current", &mutation.reclaimed);
+                withdrew_current = true;
+                (void)tombstones.remove_tree(tomb_name + "-current", &removed);
             }
             generations.rename(candidate.name, tombstones, tomb_name, false);
-            uncertain_pointers.erase(key);
+            scratch_generations.erase(key);
             publications.erase(key);
             ++revision;
             generations.sync();
             tombstones.sync();
-            return tombstones.remove_tree(tomb_name, credit(scratch));
+            // The synced tombstone carries scratch provenance independently of
+            // the marker. Its disposal need not wait for the marker's unlink.
+            if (scratch && generation_name(candidate.name)) {
+                try { (void)session.remove_tree(".current-" + candidate.name, &removed); }
+                catch (...) { failed_marker = removed; } // no current was withdrawn for scratch
+            }
+            return tombstones.remove_tree(tomb_name, &removed);
         } catch (...) { return false; }
+    }
+
+    bool reclaim(const Candidate& candidate, std::uint64_t& balance, StorageMutation& mutation, bool collecting,
+                 std::uint64_t* unconfirmed = nullptr) {
+        std::uint64_t removed = 0;
+        std::optional<std::uint64_t> failed_marker;
+        const bool complete = cleanup(candidate, removed, mutation.withdrew_current, failed_marker);
+        // Debit even a partial unlink, never a rename or an estimated footprint.
+        balance -= removed;
+        const bool scratch = candidate.kind == Kind::Staging || candidate.kind == Kind::TemporaryPointer ||
+                             (candidate.kind == Kind::Tombstone && candidate.name.starts_with(".staging-"));
+        add_bytes(scratch && !collecting ? mutation.recycled : mutation.reclaimed, removed);
+        if (unconfirmed) *unconfirmed += complete ? failed_marker.value_or(0) : removed;
+        return complete && !failed_marker;
     }
 
     bool make_space(const std::string& saving, std::uint64_t incoming, std::uint64_t superseded,
                     bool previous_pinned, bool& pinned_quota, StorageMutation& mutation) {
         auto scan = inventory(saving, true);
         bool healthy = true;
+        std::uint64_t unconfirmed = 0;
         for (const auto& candidate : scan.candidates) {
             if (candidate.kind >= Kind::ShortCurrent) break; // no authority withdrawn before ack
-            if (cleanup(candidate, mutation)) scan.bytes -= candidate.bytes;
-            else healthy = false;
+            if (!reclaim(candidate, scan.bytes, mutation, false, &unconfirmed)) healthy = false;
         }
-        if (scan.bytes <= options.quota_bytes) return true;
+        // Partial unlinks move the physical balance and can wake a retry; a
+        // losing cleanup cannot establish a durable fit for this publication.
+        if (scan.bytes <= options.quota_bytes && unconfirmed <= options.quota_bytes - scan.bytes) return true;
         // Only one incoming set may be transiently over quota; failed reclamation
         // never successively loses more victims or repeatedly grows physical usage.
-        auto excess = scan.bytes - options.quota_bytes;
         if (scan.unavailable != Reason::None) refuse(scan.unavailable, "checkpoint space could not be confirmed");
         if (!healthy) refuse(Reason::IoUnavailable, "checkpoint space could not be reclaimed");
         // A verifier can still own its rejected generation when invalidation wakes the retry.
         // Never spend another current or settle quota loss on that temporary obstruction.
         if (scan.rejected_pin) refuse(Reason::TransactionBusy, "rejected checkpoint still has a reader");
         pinned_quota = scan.pinned;
+        auto excess = scan.bytes - options.quota_bytes;
         if (excess > incoming) return false;
         if (excess <= superseded) return true;
         // Unrelated authority is not a reserve for a still-live reader of the replaced bytes.
@@ -997,8 +1036,7 @@ public:
         bool healthy = scan.unavailable == Reason::None;
         for (const auto& candidate : scan.candidates) {
             if (candidate.kind >= Kind::ShortCurrent && (!healthy || scan.bytes <= options.quota_bytes)) break;
-            if (cleanup(candidate, mutation, protect.empty())) scan.bytes -= candidate.bytes;
-            else healthy = false;
+            if (!reclaim(candidate, scan.bytes, mutation, protect.empty())) healthy = false;
         }
     }
 
@@ -1008,7 +1046,7 @@ public:
     const std::shared_ptr<runtime::ContinuationCheckpointReadQueue> queue;
     CheckpointTerminalSignal terminal;
     Catalog catalog{terminal};
-    std::set<std::string> uncertain_pointers;
+    std::set<std::string> scratch_generations;
     std::unordered_map<std::string, std::shared_ptr<Publication>> publications;
     std::string writing_digest, writing_name;
     std::uint64_t revision = 0;
@@ -1040,24 +1078,26 @@ public:
     const runtime::DurableLimits& limits() const noexcept override { return owner_->options.limits; }
     const runtime::RuntimeFingerprintV2& fingerprint() const noexcept override { return owner_->identity.runtime(); }
 
-    bool attest() noexcept override {
+    runtime::ProofStatus attest() noexcept override {
+        using Status = runtime::ProofStatus;
         attested_.store(false);
         try {
             std::lock_guard lock(owner_->catalog);
-            if (!owner_->is_current(*generation_) || !reader_->attest_index()) return false;
+            if (!owner_->is_current(*generation_)) return Status::Rejected;
+            if (!reader_->attest_index()) return runtime::failed_proof(reader_->failure_reason());
             const auto manifest = read_manifest(generation_->dir, owner_->options, owner_->identity,
                                                 generation_->digest, generation_->publication->current.name);
             if (!manifest.authenticated || manifest.replay_only || manifest.tag != tag_ ||
                 manifest.engine.payload_bytes != stats_.payload_bytes ||
                 manifest.engine.frontier_tokens != stats_.frontier_tokens ||
                 manifest.engine.restored_tokens != stats_.restored_tokens)
-                return false;
+                return Status::Rejected;
             const auto index = std::find_if(manifest.files.begin(), manifest.files.end(),
                                             [](const auto& f) { return f.path == kIndex; });
-            if (index == manifest.files.end() || reader_->file_descriptor(kIndex) != *index) return false;
+            if (index == manifest.files.end() || reader_->file_descriptor(kIndex) != *index) return Status::Rejected;
             attested_.store(true, std::memory_order_release);
-            return true;
-        } catch (...) { return false; }
+            return Status::Available;
+        } catch (...) { return runtime::failed_proof(active_reason()); }
     }
     runtime::CurrentGenerationGuard try_guard_current() const noexcept override {
         if (!attested_.load(std::memory_order_acquire) || !generation_->acquire()) return {};
@@ -1113,16 +1153,36 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
     Impl::StorageMutation mutation{store.terminal};
     std::optional<DurableDirectory> session, generations;
     std::string name, staging, temporary;
+    decltype(store.scratch_generations) scratch;
     bool owns_save = false, staged = false, renamed = false, pointer_attempted = false;
     const auto cleanup = [&] {
         if (!owns_save) return;
         std::lock_guard lock(store.catalog);
-        const auto remove = [](const auto& dir, const auto& path) noexcept {
-            try { (void)dir.remove_tree(path); } catch (...) {}
+        const auto remove = [&](const auto& dir, const auto& path) noexcept {
+            std::uint64_t removed = 0;
+            bool complete = false;
+            try {
+                (void)dir.remove_tree(path, mutation.retained ? &removed : nullptr);
+                complete = true;
+            } catch (...) {}
+            mutation.retained -= removed;
+            return complete;
         };
         if (staged && !renamed) remove(*generations, staging);
-        if (renamed && !pointer_attempted) remove(*generations, name);
-        if (session) remove(*session, temporary);
+        // The temporary pointer marks named output as scratch across restart.
+        // Retire it only once that output has durably lost its final name.
+        bool unnamed = !renamed;
+        if (renamed && !pointer_attempted) {
+            unnamed = remove(*generations, name);
+            if (!unnamed) {
+                // A failed sync can follow the final rmdir. Don't leak a key
+                // for an absent name, but fail closed if stat itself fails.
+                bool remains = true;
+                try { remains = generations->entry(name).has_value(); } catch (...) {}
+                if (remains) store.scratch_generations.merge(scratch);
+            }
+        }
+        if (session && unnamed) remove(*session, temporary);
         store.writing_digest.clear();
         store.writing_name.clear();
     };
@@ -1205,11 +1265,13 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
         const auto incoming = stage->tree_bytes();
         if (incoming > options.quota_bytes) refuse(Reason::Quota, "checkpoint exceeds store quota");
         write_synced(*session, temporary, name + "\n");
+        session->sync(); // the pointer marks the output as scratch before it is named
         const auto staged_current = session->entry(temporary);
         if (!staged_current) refuse(Reason::IoUnavailable, "temporary checkpoint pointer disappeared");
         const auto staged_dir_id = stage->status();
         auto transient = incoming;
         add_bytes(transient, size_of(*staged_current));
+        mutation.retained = transient; // private cleanup subtracts only successful unlinks
 
         std::uint64_t plan_revision;
         {
@@ -1226,14 +1288,15 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
                 result.pinned_quota = pinned_quota;
                 refuse(Reason::Quota, "checkpoint storage quota refused");
             }
+            // Reserve provenance before the output loses its staging name.
+            scratch.emplace(pin_key(digest, name));
             generations->rename(staging, *generations, name, false);
             renamed = true;
             generations->sync();
             plan_revision = store.revision;
         }
-        // Preallocate success and uncertain-rename bookkeeping before the epoch gate.
+        // Preallocate the success response before the epoch gate.
         result.generation = name;
-        decltype(store.uncertain_pointers) uncertain{pin_key(digest, name)};
         bool invoked = false, ack = false;
         Reason failure = Reason::None;
         const auto publication = publish(std::move(exported.captured_epoch), [&] {
@@ -1281,8 +1344,17 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
             } catch (...) {
                 failure = active_reason();
                 if (pointer_attempted) {
-                    store.uncertain_pointers.merge(uncertain);
-                    mutation.retained = incoming;
+                    store.scratch_generations.merge(scratch);
+                    if (previous) {
+                        // A failed replace can still have consumed the marker
+                        // and unlinked the predecessor's pointer. Credit only
+                        // the observed displacement, never publication itself.
+                        try {
+                            const auto current = session->entry("current");
+                            if (current && io::same_file(*current, *staged_current))
+                                add_bytes(mutation.reclaimed, size_of(previous->current.entry));
+                        } catch (...) {} // Unknown displacement earns no credit.
+                    }
                 }
                 store.failed_rename(*session, previous, prior, pointer_attempted);
             }
@@ -1314,6 +1386,15 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
 
 SessionCheckpointLoadResult SessionCheckpointStore::load(
     std::string_view digest, std::optional<std::string_view> required) const {
+    return read_checkpoint(digest, required, false);
+}
+
+SessionCheckpointLoadResult SessionCheckpointStore::load_exact(std::string_view digest, std::string_view tag) const {
+    return read_checkpoint(digest, tag, true);
+}
+
+SessionCheckpointLoadResult SessionCheckpointStore::read_checkpoint(
+    std::string_view digest, std::optional<std::string_view> required, bool exact) const {
     if (!checkpoint_digest(digest) || (required && !checkpoint_response_id(*required))) return {};
     auto& store = *impl_;
     SessionCheckpointVersion version;
@@ -1327,6 +1408,11 @@ SessionCheckpointLoadResult SessionCheckpointStore::load(
             refuse(known, "checkpoint generation was proved corrupt");
         if (manifest.engine.frontier_tokens > store.identity.runtime().engine.max_context)
             refuse(Reason::InvalidIndex, "checkpoint frontier exceeds active context");
+        // The manifest already answers an exact-latest query: no payload can add that
+        // coverage, and a payload I/O failure must not hide this refusal.
+        if (exact && (manifest.replay_only || manifest.tag != *required))
+            return {.state = Load::Missing, .reason = Reason::RequiredResponseMissing};
+        if (exact && !manifest.authenticated) return {.state = Load::Incompatible, .reason = Reason::OriginRequired};
         if (!manifest.replay_only && !store.queue->available())
             refuse(Reason::IoUnavailable, "checkpoint read queue unavailable");
         DirectoryReader::Inventory native;
@@ -1453,16 +1539,17 @@ void SessionCheckpointStore::quarantine(const SessionCheckpointVersion& version,
     } catch (...) {}
 }
 
-std::unique_ptr<runtime::ReclaimableSessionProof>
+runtime::ProofLookup
 SessionCheckpointStore::pin_recoverable(std::string_view digest, std::string_view tag) const noexcept {
     try {
-        auto loaded = load(digest, tag);
-        if (loaded.native_coverage(tag) != Reason::None) return {};
+        auto loaded = load_exact(digest, tag);
+        if (const auto reason = loaded.native_coverage(tag); reason != Reason::None)
+            return {runtime::failed_proof(reason)};
         auto& found = *loaded.checkpoint;
-        return std::make_unique<Proof>(impl_, found.version.generation_,
+        return {runtime::ProofStatus::Available, std::make_unique<Proof>(impl_, found.version.generation_,
             std::static_pointer_cast<const DirectoryReader>(found.engine), found.expected_engine,
-            std::move(found.responses.latest_response_id));
-    } catch (...) { return {}; }
+            std::move(found.responses.latest_response_id))};
+    } catch (...) { return {runtime::failed_proof(active_reason())}; }
 }
 
 void SessionCheckpointStore::collect_garbage() const {
