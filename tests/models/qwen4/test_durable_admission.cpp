@@ -13,6 +13,25 @@
 #include <latch>
 #include <numeric>
 #include <semaphore>
+#include <set>
+
+namespace ninfer::runtime {
+// Execute real scheduler passes on the worker, with verifier and response events
+// delivered between passes rather than racing the worker against a wall clock.
+struct AdmissionTestAccess {
+    static auto& catalog(auto& core) { return core.resources_; }
+    static void next_request(auto& core) {
+        core.next_request_id_ = 100;
+        core.next_publication_order_ = 1000;
+    }
+    static bool scan(auto& core) {
+        ++core.admission_generation_;
+        core.scheduler_.begin_admission_scan();
+        (void)core.try_admit_one(false);
+        return core.materializing_.has_value();
+    }
+};
+}
 
 namespace {
 using namespace ninfer;
@@ -26,7 +45,7 @@ constexpr unsigned state_bytes = 256, page_bytes = 1024, arena = 10 * page_bytes
 constexpr DurableLimits limits{.staging_bytes = 23};
 
 struct Rank : q4::DurableRank {
-    std::array<std::array<std::byte, arena>, 2> memory{};
+    std::array<std::vector<std::byte>, 2> memory;
     struct Barrier {
         std::latch accepted{1}, resume{1};
         bool entered = false; // only the transfer thread enters
@@ -37,7 +56,7 @@ struct Rank : q4::DurableRank {
         }
     };
     Barrier* barrier = nullptr;
-    Rank() {
+    explicit Rank(unsigned bytes = arena) : memory{std::vector<std::byte>(bytes), std::vector<std::byte>(bytes)} {
         for (auto& bank : memory)
             for (std::size_t i = 0; i < bank.size(); ++i)
                 bank[i] = std::byte((i * 11 + i / state_bytes) % 251);
@@ -81,7 +100,8 @@ q4::SessionPlan plan(const q4::WorkContract& spec, const std::shared_ptr<Rank>& 
     codec::finalize_layout(*layout);
     q4::SessionPlan result{spec.shape, spec.batches};
     result.context = {.ranks={{0,device_bytes,host_bytes}}, .state={states,{{0,{{0,state_bytes,16}}}}},
-                      .pools={{0,64,32,6,2,{{0,{page_bytes,16}}}}}, .metadata_budget_bytes=8<<20};
+                      .pools={{0,std::max(64U,states+2),std::max(32U,states+2),6,2,{{0,{page_bytes,16}}}}},
+                      .metadata_budget_bytes=8<<20};
     result.checkpoint_layout=std::move(layout);
     result.checkpoint_rank=rank;
     return result;
@@ -105,14 +125,15 @@ template<class Event> Event next(q4::Session& session) {
     throw std::runtime_error("Session event missing");
 }
 struct Fixture {
-    std::shared_ptr<Rank> rank = std::make_shared<Rank>();
+    std::shared_ptr<Rank> rank;
     q4::SessionPlan options;
     q4::Session s;
     fs::path root;
     Fixture(const char* root, std::shared_ptr<const q4::ModelDefinition> model, const q4::WorkContract& spec,
             runtime::Executor<q4::ExecutionTypes>& executor, unsigned states = 32, unsigned host_bytes = arena,
             bool draft = false, unsigned device_bytes = arena)
-        : options(plan(spec,rank,states,host_bytes,draft,device_bytes)),
+        : rank(std::make_shared<Rank>(std::max({arena, host_bytes, device_bytes}))),
+          options(plan(spec,rank,states,host_bytes,draft,device_bytes)),
           s(q4::prepare_session(std::move(model),options),executor), root(root) {}
     q4::RequestBasePlan prompt(unsigned count, TokenId token, unsigned output = 1) {
         return s.plan_request(prepared(std::vector<TokenId>(count,token)),
@@ -192,10 +213,10 @@ BindOutcome bind_after_reclaim(Fixture& f, Cache& cache, Cache::ReclaimCursor& c
         const auto revision = f.s.residency_revision();
         const auto catalog = f.s.checkpoint_catalog_revision();
         cache.retain_source(f.s, request, *choice);
-        auto result = cache.reclaim(f.s, placed.assessment, excluded, cursor, 1, [&](const auto& view, const auto& settlement) {
+        auto result = cache.reclaim(f.s, placed.assessment, excluded, cursor, 1, {[&](const auto& view, const auto& settlement) {
             return cache.assess_settled_binding(view, settlement, base, *choice, cursor.rights, nullptr,
                 [&](const auto& source) { return view.assess_binding(base, {0}, source, nullptr, Kind::Prefill, n); });
-        });
+        }});
         if (result == runtime::ReclaimProgress::Transferring) ++moves;
         if (result == runtime::ReclaimProgress::Transferring || result == runtime::ReclaimProgress::Changed ||
             result == runtime::ReclaimProgress::Retry) {
@@ -464,7 +485,7 @@ void pressure_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
         auto gate = peer == Peer::Unnamed ? nullptr : std::make_shared<runtime::CheckpointGate>("peer");
         publish_endpoint(f, cache, {*b}, f.prompt(length, 79), 2, gate, "saved", bool(gate));
         if (peer == Peer::Exact || peer == Peer::Pending) {
-            f.rank->memory[0].fill({});
+            std::ranges::fill(f.rank->memory[0], std::byte{});
             (void)f.save(*b);
             store->root = f.root;
         }
@@ -499,12 +520,17 @@ void pressure_geometry(const char* root, std::shared_ptr<const q4::ModelDefiniti
     auto base = f.prompt(peer == Peer::Unnamed ? n : n + 64 * peer_pages, 77);
     unsigned moves = 0;
     auto cursor = cache.begin_reclaim(f.s, {}, {runtime::ReclaimPurpose::FreshAdmission, 100});
+    // Make the first permission necessary. Returning the peer's reader later
+    // exposes it as a live alternative while A's terminal result is outstanding.
+    std::optional<q4::CheckpointExport> hold_peer;
+    if (peer == Peer::Unnamed) hold_peer.emplace(f.lease(*b));
     require(bind_after_reclaim(f, cache, cursor, base, {}, moves) == BindOutcome::Deferred &&
             settled.try_acquire_for(std::chrono::seconds(3)), "live closure never reached its verifier");
     std::vector<q4::CheckpointHandle> closure{old};
     if (b && peer != Peer::Unnamed) closure.push_back(*b);
     require(cache.permit(closure).access == runtime::CheckpointAccess::Protected,
             "test did not reach the terminal pressure verdict on the selected closure");
+    hold_peer.reset();
     auto quote = bind_after_reclaim(f, cache, cursor, base, {}, moves);
     if (peer == Peer::Unnamed) {
         require(quote == BindOutcome::Bound && !moves && !f.s.valid_checkpoint(*b) &&
@@ -689,6 +715,206 @@ struct ObservedSession : q4::Session {
     }
 };
 struct ObservedModel : q4::RuntimeTypes { using Session = ObservedSession; };
+
+enum class Alternative { Unnamed, PinnedQuota, Callback, Exact };
+enum class Progress { None, Store, Retire, Proof, ReplaceOracle };
+
+void admission_history(const char* root, std::shared_ptr<const q4::ModelDefinition> model,
+                       const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor,
+                       unsigned refusals, Alternative alternative, unsigned waiter, Progress event,
+                       bool scoped_epoch = false, bool before_scan = false) {
+    using namespace std::chrono_literals;
+    using Access = runtime::AdmissionTestAccess;
+    const unsigned owners = refusals + 1 + bool(waiter) + (event == Progress::Retire);
+    Fixture f(root, model, spec, executor, owners, 0, false,
+              (owners + (owners + 3) / 4) * page_bytes);
+    struct Instance {
+        using ModelContract = q4::RuntimeTypes;
+        RawFrontend frontend;
+        runtime::Executor<q4::ExecutionTypes>* executor;
+        q4::Session* session;
+    } instance{{model->resources().text.tokenizer}, &executor, &f.s};
+    struct Handler : runtime::PressureCheckpointHandler {
+        std::counting_semaphore<> pending{0};
+        std::mutex mutex;
+        std::set<std::string> terminals;
+        bool repeated = false;
+        bool scoped = false;
+        std::atomic<std::uint64_t> revision{0};
+        std::pair<unsigned, bool> observations() {
+            std::lock_guard lock(mutex);
+            return {unsigned(terminals.size()), repeated};
+        }
+        std::optional<std::uint64_t> terminal_revision() const noexcept override {
+            return scoped ? std::optional(revision.load()) : std::nullopt;
+        }
+        bool allows_pressure_loss() const noexcept override { return false; }
+        void save_before_eviction(std::span<runtime::PressureCheckpointVictim> victims) noexcept override {
+            for (auto& v : victims) {
+                if (v.checkpoint_tag == "pinned") {
+                    pending.release(); // the disk reader is not released by this history
+                } else {
+                    std::lock_guard lock(mutex);
+                    repeated |= !terminals.emplace(v.session_sha256).second;
+                    v.outcome = runtime::PressureCheckpointOutcome::Settled;
+                    v.reason = DurableReason::Quota;
+                }
+            }
+        }
+        void invalidate_saved(std::string_view, std::string_view) noexcept override {}
+    };
+    auto handler = std::make_shared<Handler>();
+    handler->scoped = scoped_epoch;
+    auto store = std::make_shared<PeerStore>();
+    std::counting_semaphore<> wake{0};
+    runtime::CheckpointPressure pressure([&](auto& proof, const auto& bound) {
+        auto reader = proof.reader();
+        auto set = codec::read_index(*reader, bound);
+        f.s.validate_checkpoint_import(set, *reader, bound);
+        return true;
+    }, [&] { wake.release(); });
+    pressure.handler(handler);
+    pressure.oracle(store);
+    EngineOptions options;
+    options.max_context = spec.shape.max_context;
+    options.max_concurrency = spec.shape.max_concurrency;
+    options.context_cache.enabled = true;
+    runtime::EngineCore<Instance> core(instance, options, {.prefill = {.token_ns_q32 = runtime::kContextCostQ32One}});
+    using Core = decltype(core);
+    std::optional<Core::Submission> row;
+    std::optional<q4::CheckpointHandle> source;
+    require(core.checkpoint_call(Core::CheckpointCall::Control, [&] {
+        auto& cache = Access::catalog(core);
+        Access::next_request(core);
+        cache.pressure = &pressure;
+        const bool exact = alternative == Alternative::Exact;
+        auto first = std::make_shared<runtime::CheckpointGate>(exact ? "first" : "peer");
+        std::vector<q4::CheckpointHandle> refused;
+        for (unsigned i = 0; i < refusals; ++i) {
+            auto point = f.seed(40 + i);
+            publish_endpoint(f, cache, {point}, f.prompt(3, 40+i), i+1,
+                i ? std::make_shared<runtime::CheckpointGate>(std::to_string(i)) : first, "saved", true);
+            refused.push_back(point);
+        }
+        const auto b = f.seed(140);
+        auto gate = alternative == Alternative::Unnamed ? nullptr :
+            event == Progress::Store ? first : std::make_shared<runtime::CheckpointGate>(exact ? "peer" : "alternative");
+        publish_endpoint(f, cache, {b}, f.prompt(3,140), refusals+1, gate, exact ? "saved" : "pinned",
+                         alternative == Alternative::PinnedQuota || exact);
+        std::optional<q4::CheckpointHandle> borrowed;
+        std::optional<q4::CheckpointExport> pin, source_reader;
+        if (event == Progress::Retire) {
+            borrowed = f.seed(141);
+            publish_endpoint(f, cache, {*borrowed}, f.prompt(3,141), refusals+2, {}, "", false);
+            pin.emplace(f.lease(*borrowed));
+        }
+        const bool proof_event = event == Progress::Proof || event == Progress::ReplaceOracle;
+        if (proof_event || exact) {
+            std::ranges::fill(f.rank->memory[0], std::byte{});
+            (void)f.save(exact ? b : refused.front());
+            if (exact) store->root = f.root;
+        }
+        if (waiter) {
+            source = f.seed(142);
+            auto base = f.prompt(4,142);
+            publish_endpoint(f, cache, {*source}, base, refusals+3, {}, "", false);
+            auto choice = cache.candidates(f.s, base, UINT32_MAX, {}, waiter).front();
+            require(choice.source.checkpoint == source && cache.prepare_source(f.s, base, choice, waiter),
+                    "waiting reference missed its live source");
+            cache.retain_source(f.s, waiter, choice);
+            // A terminal result must already exist before the Move becomes
+            // available. Releasing its native reader is not permission for B.
+            if (waiter > 100) source_reader.emplace(f.lease(*source));
+        }
+        auto input = prepared(std::vector<TokenId>(4, waiter ? 142 : 143));
+        auto summary = input.summary();
+        runtime::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = 1;
+        request.execution.allow_prefix_reuse = true;
+        request.output.raw = true;
+        row.emplace(core.submit(std::move(input), summary, 0, request, OutputConsumerMode::Aggregate, {}));
+
+        const auto advance = [&] {
+            if (event == Progress::Proof) {
+                store->root = f.root;
+                ++handler->revision;
+                pressure.notified();
+            } else if (event == Progress::ReplaceOracle) {
+                store = std::make_shared<PeerStore>();
+                store->root = f.root;
+                pressure.oracle(store); // handler revision unchanged
+            } else if (event == Progress::Store) {
+                cache.resolve_candidate(first->digest, "pinned", true);
+            } else {
+                pin.reset();
+            }
+        };
+        if (before_scan) advance();
+        const auto revision = f.s.checkpoint_catalog_revision();
+        const auto residency = f.s.residency_revision();
+        const auto bound = [&] { return Access::scan(core); };
+        bool placed = bound();
+        for (unsigned i = 0; !placed && i < refusals + exact; ++i) {
+            require(wake.try_acquire_for(2s), "admission parked on an unrelated pending permission");
+            require(f.s.checkpoint_catalog_revision() == revision && f.s.residency_revision() == residency &&
+                    !*store->guards, "an ungranted scan changed native ownership");
+            // A root has one independently sufficient victim per job. With a
+            // retained source the Fork and root may consult overlapping closures
+            // in the same pass, before either terminal result can be consumed.
+            const auto [unique, repeated] = handler->observations();
+            if (!unique || (!waiter && (unique != i+1 || repeated))) {
+                throw std::runtime_error("unexpected terminal consultations: unique=" +
+                    std::to_string(unique) + " repeated=" + std::to_string(repeated) +
+                    " wake=" + std::to_string(i+1) + " refusals=" + std::to_string(refusals) +
+                    " alternative=" + std::to_string(int(alternative)) + " waiter=" + std::to_string(waiter) +
+                    " progress=" + std::to_string(int(event)) + " scoped=" + std::to_string(scoped_epoch));
+            }
+            // The service announces completion of terminal saves on the same
+            // notification channel as a commit. The proof revision did not change.
+            if (scoped_epoch) for (unsigned j = 0; j < 3; ++j) pressure.notified();
+            source_reader.reset();
+            placed = bound();
+            if (!before_scan && event != Progress::None && unique == refusals) break;
+        }
+        if (event == Progress::None) {
+            require(placed, waiter ? "pending alternative hid live revoking bind" :
+                                     "terminal scan never reached legal unnamed release");
+            require(*store->guards == unsigned(exact) && (!exact || handler->observations() == std::pair{refusals+1,false}),
+                    "legal alternative did not follow the complete terminal scan");
+        } else if (before_scan) {
+            require(placed && *store->guards == unsigned(proof_event),
+                    "admission waited for progress already delivered");
+        } else {
+            require(!placed && handler->observations().first == refusals &&
+                    f.s.checkpoint_catalog_revision() == revision && !*store->guards &&
+                    std::ranges::all_of(refused, [&](auto h){ return f.s.valid_checkpoint(h); }),
+                    "request did not wait for the required progress");
+            if (alternative == Alternative::PinnedQuota)
+                require(handler->pending.try_acquire_for(2s), "missing pinned-quota permission");
+            require(!bound(), "spurious wake released protected capacity");
+            advance();
+            placed = bound();
+            for (unsigned i = 0; !placed && i <= refusals; ++i) {
+                require(wake.try_acquire_for(2s), "relevant progress left admission parked");
+                placed = bound();
+            }
+            require(placed && *store->guards == unsigned(proof_event),
+                    "progress did not bind with exactly the required live proof");
+        }
+        require(f.s.valid_checkpoint(b) == (!exact && (alternative != Alternative::Unnamed || waiter > 100)) &&
+                (!source || (bool(cache.retained_source(waiter)) == (waiter < 100) &&
+                 cache.source_revocations(waiter) == unsigned(waiter > 100))) &&
+                (!borrowed || !f.s.valid_checkpoint(*borrowed)), "wrong live release or source revocation");
+        for (unsigned i = 0; i < refused.size(); ++i)
+            require(f.s.valid_checkpoint(refused[i]) == (i || (!proof_event && event != Progress::Store)),
+                    "terminal owner was released without proof or supersession");
+    }), "could not drive engine admission");
+    require(row->wait(nullptr, {}).generated_token_ids == std::vector<TokenId>{11},
+            "admitted native binding did not finish");
+    if (source) require(core.checkpoint_call(Core::CheckpointCall::Prepare, [&] {
+        require(f.s.valid_checkpoint(*source) == (waiter < 100), "native publication did not honor the actual Move/Fork");
+    }), "could not inspect published binding");
+}
 
 void dormant_cold_capture(std::shared_ptr<const q4::ModelDefinition> model,
                           const q4::WorkContract& spec, runtime::Executor<q4::ExecutionTypes>& executor,
@@ -1309,6 +1535,33 @@ void import_cancel(Fixture& f,bool common) {
 
 void durable_admission(std::string_view name,const char* root,std::shared_ptr<const q4::ModelDefinition> model,
                        const q4::WorkContract& spec,runtime::Executor<q4::ExecutionTypes>& executor) {
+    constexpr unsigned jobs = runtime::kDurableMaxPoints;
+    if (name == "terminal_scan_beyond_capacity") {
+        admission_history(root, model, spec, executor, jobs+1, Alternative::Unnamed, 0, Progress::None);
+        return;
+    }
+    if (name == "live_revocation_before_pending") {
+        admission_history(root, model, spec, executor, 1, Alternative::PinnedQuota, 101, Progress::None);
+        return;
+    }
+    if (name == "admission_wake_geometries") {
+        for (bool scoped : {false, true}) {
+            for (unsigned n : {1U, jobs, jobs+1}) {
+                admission_history(root, model, spec, executor, n, Alternative::PinnedQuota, 0, Progress::Proof, scoped);
+                admission_history(root, model, spec, executor, n, Alternative::Callback, 0, Progress::Store, scoped);
+            }
+            admission_history(root, model, spec, executor, jobs+1, Alternative::Exact, 0, Progress::None, scoped);
+            admission_history(root, model, spec, executor, 2, Alternative::PinnedQuota, 0, Progress::ReplaceOracle, scoped);
+            admission_history(root, model, spec, executor, 2, Alternative::PinnedQuota, 0, Progress::Proof, scoped, true);
+            admission_history(root, model, spec, executor, 2, Alternative::Callback, 0, Progress::Store, scoped, true);
+        }
+        for (auto alternative : {Alternative::PinnedQuota, Alternative::Callback}) {
+            admission_history(root, model, spec, executor, 2, alternative, 101, Progress::None);
+            admission_history(root, model, spec, executor, 2, alternative, 99, Progress::Retire);
+        }
+        admission_history(root, model, spec, executor, 2, Alternative::Unnamed, 99, Progress::None);
+        return;
+    }
     if (name == "shared_tail_settlement") {
         shared_tail_geometry(root, std::move(model), spec, executor, 3, 4, true);
         return;
@@ -1340,7 +1593,7 @@ void durable_admission(std::string_view name,const char* root,std::shared_ptr<co
         const auto point = f.seed('A');
         for (auto offset : {22, 32}) {
             auto& device = f.rank->memory.at(static_cast<unsigned>(Memory::Device));
-            device.fill(std::byte{});
+            std::ranges::fill(device, std::byte{});
             for (std::size_t base = 0; base < device.size(); base += state_bytes) {
                 device[base + offset] = offset == 22 ? std::byte{0x80} : std::byte{};
                 device[base + offset + 1] = offset == 22 ? std::byte{0x7f} : std::byte{0x7c};

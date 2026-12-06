@@ -2,6 +2,7 @@
 
 #include "runtime/engine/checkpoint_control.h"
 
+#include <array>
 #include <condition_variable>
 #include <thread>
 #include <tuple>
@@ -46,6 +47,7 @@ struct CheckpointPermission {
 class CheckpointPressure {
 public:
     enum class Purpose { Admission, Execution, Capture };
+    using ScanEpoch = std::array<std::uint64_t, 4>;
 private:
     struct Demand {
         std::uint64_t request;
@@ -60,6 +62,7 @@ private:
         const Names names;
         State state = State::Queued;
         std::uint64_t revision = 0;
+        ScanEpoch terminal_epoch{};
         std::optional<std::uint64_t> guard_retry;
         Proofs proofs;
         Names denied;
@@ -115,6 +118,18 @@ public:
         retire_jobs();
     }
     bool configured() const noexcept { return configured_.load(); }
+    // Worker-only. Native and publication changes re-open old jobs. A verifier
+    // wake (or a producer reporting another terminal result) is not new coverage.
+    std::optional<ScanEpoch> scan_epoch(std::uint64_t catalog, std::uint64_t replacement) {
+        if (!selection_ || !configured()) return {};
+        std::lock_guard lock(mutex_);
+        const std::pair native{catalog, replacement};
+        if (native_ != native) {
+            native_ = native;
+            ++revision_;
+        }
+        return terminal_epoch_locked();
+    }
     void notified() {
         std::lock_guard lock(mutex_);
         ++revision_;
@@ -166,7 +181,8 @@ public:
         });
         if (waiter == job.waiters.end()) job.waiters.push_back(*selection_);
         else waiter->pass = selection_->pass;
-        if ((job.state == State::Pending || job.state == State::Protected) && job.revision != revision_) {
+        if ((job.state == State::Pending && job.revision != revision_) ||
+            (job.state == State::Protected && job.terminal_epoch != terminal_epoch_locked())) {
             job.state = State::Queued;
             cv_.notify_one();
         }
@@ -188,6 +204,7 @@ public:
                     job.revision = revision_;
                     if (!handler_) {
                         // Oracle-only jobs have one proof per name in guard order.
+                        job.terminal_epoch = terminal_epoch_locked();
                         job.denied = {job.names[result.guards.size()]};
                         result.denied = job.denied;
                     }
@@ -223,6 +240,10 @@ public:
     }
 
 private:
+    ScanEpoch terminal_epoch_locked() const noexcept {
+        const auto proof = handler_ ? handler_->terminal_revision() : std::nullopt;
+        return {providers_, proof.value_or(revision_), native_.first, native_.second};
+    }
     template<class Abandoned>
     void withdraw_if(Abandoned abandoned) {
         if (!has_jobs_) return;
@@ -246,6 +267,7 @@ private:
         for (auto& job : jobs_) retire_locked(std::move(job));
         jobs_.clear();
         has_jobs_ = false;
+        ++providers_;
         ++revision_;
         cv_.notify_one();
     }
@@ -312,6 +334,7 @@ private:
             if (stopping_) return;
             job->state = State::Running;
             job->revision = revision_;
+            job->terminal_epoch = terminal_epoch_locked();
             auto handler = handler_;
             auto oracle = oracle_;
             auto proofs = std::move(job->proofs);
@@ -351,6 +374,8 @@ private:
     std::shared_ptr<PressureCheckpointHandler> handler_;
     std::shared_ptr<const ReclaimableSessionOracle> oracle_;
     std::uint64_t revision_ = 0;
+    std::uint64_t providers_ = 0;
+    std::pair<std::uint64_t, std::uint64_t> native_{};
     bool stopping_ = false;
     std::thread verifier_;
 };

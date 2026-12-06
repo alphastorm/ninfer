@@ -134,6 +134,9 @@ public:
         owner->pressure_save_only = false;
         owner->awaiting_store = Clock::now() + timeout;
         if (next_settlement_) next_settlement_ = std::min(*next_settlement_, *owner->awaiting_store);
+        // A retained owner may finish a new turn. Its previous name is not a
+        // refusal of this publication, even before the producer's next signal.
+        for (auto& [_, denied] : denied_scans_) denied.erase(token);
     }
 
     Clock::time_point settlement_deadline() {
@@ -162,6 +165,7 @@ public:
                 return;
             }
             retire_settlement(owner);
+            if (gate->order) ++replacement_revision_;
             gate->tag.swap(tag);
             gate->order = owner.publication_order;
             gate->advance();
@@ -308,7 +312,8 @@ public:
         bool protected_named = false;
         bool settling_named = false;
         std::optional<Settlement> settlement; // Read-only projection; never a grant.
-        std::span<const OwnerToken> denied;
+        bool unnamed_only = false;
+        const std::unordered_set<OwnerToken>* denied = nullptr;
         // Only a native adapter supporting durable checkpoints needs a mutable
         // placement overlay. Its API deliberately cannot execute a transaction.
         template<class S> static auto view_type(int) -> decltype(std::declval<S&>().project_reclaim());
@@ -370,7 +375,8 @@ public:
             protected_named = false;
             settling_named = false;
             settlement.reset();
-            denied = {};
+            unnamed_only = false;
+            denied = nullptr;
             view = nullptr;
             retained.reset();
             recovery.reset();
@@ -760,6 +766,7 @@ public:
     void binding_started(std::uint64_t request, std::span<const Handle> retired,
                          std::optional<Handle> consumed) {
         if (pressure) pressure->withdraw(request);
+        denied_scans_.erase(request);
         if (auto* waiting = find_waiting(request)) { waiting->binding = true; }
         for (const auto handle : retired) { forget(handle); }
         if (consumed) {
@@ -778,6 +785,7 @@ public:
 
     void release_source(Session& session, std::uint64_t request) {
         if (pressure) pressure->withdraw(request);
+        denied_scans_.erase(request);
         const auto found = waiting_lookup_.find(request);
         if (found == waiting_lookup_.end()) return;
         auto held = std::move(found->second->held);
@@ -1711,8 +1719,11 @@ public:
 
     // Borrowed for this synchronous decision only. Execution-unit demands are fixed;
     // a binding must instead be priced from the ownership left by each move.
-    using BindingReplan = std::function<std::optional<ContextAssessment>(
-        const typename Evaluation::View&, const Settlement&)>;
+    struct BindingReplan {
+        std::function<std::optional<ContextAssessment>(const typename Evaluation::View&, const Settlement&)> assess;
+        // Live admission only. True means start_binding actually reserved the row.
+        std::function<bool()> try_revocation;
+    };
 
     [[nodiscard]] ReclaimProgress reclaim(Session& session, const ContextAssessment& assessment,
                                           std::span<const Handle> excluded, ReclaimCursor& cursor,
@@ -1726,7 +1737,7 @@ public:
         if (current.waiting()) return ReclaimProgress::Deferred;
         // The selected checkpoint is excluded from victim selection. Clearing its
         // name can still change the demand itself (a Fork can become a Move).
-        const bool named_source = replan && touches_named(excluded);
+        const bool named_source = replan.assess && touches_named(excluded);
         if (current.impossible() && !named_source) return ReclaimProgress::Blocked;
         prune(session);
         std::vector<Handle> allowed, all_host_allowed;
@@ -1763,21 +1774,47 @@ public:
             return {};
         };
 
-        // A verifier refusal belongs to the exact live endpoint. Replan the remaining
-        // rights now, not after an unrelated callback. No verifier job is run in a quote.
-        std::vector<OwnerToken> denied_owners;
+        // Keep negative facts, never plans or permission, for the pending request.
+        // Physical selection (including pins, waiter rights and source placement)
+        // is rebuilt on every wake. A temporary native reader does not change a
+        // terminal disk verdict, but returning it can expose a new live release.
+        std::unordered_set<OwnerToken> local_denials;
+        auto* denials = &local_denials;
+        bool remember_denials = false;
+        if (replan.assess && pressure && cursor.rights.request) {
+            if (auto epoch = pressure->scan_epoch(session.checkpoint_catalog_revision(), replacement_revision_)) {
+                if (denial_epoch_ != epoch) {
+                    denied_scans_.clear();
+                    denial_epoch_ = epoch;
+                }
+                remember_denials = true;
+                if (auto scan = denied_scans_.find(cursor.rights.request); scan != denied_scans_.end())
+                    denials = &scan->second;
+            }
+        }
+        // A producer can replace a proof while this worker ranks another closure.
+        // Never combine negatives from opposite sides of that change to reject a row.
+        const auto terminal = [&](ReclaimProgress result) {
+            if (remember_denials && !denials->empty() &&
+                pressure->scan_epoch(session.checkpoint_catalog_revision(), replacement_revision_) != denial_epoch_)
+                return ReclaimProgress::Retry;
+            return result;
+        };
+        bool permission_pending = false;
         const auto authorize = [&](std::span<const Handle> handles) {
             auto permission = permit(handles);
+            permission_pending = permission.access == CheckpointAccess::Pending;
             if (!permission.denied.empty()) {
+                if (remember_denials && denials == &local_denials)
+                    denials = &denied_scans_[cursor.rights.request];
                 // Use the live catalog's verifier identity, including any native
                 // publication witness. The quote needs only the affected owners.
                 std::vector<CheckpointVictim> names;
                 std::vector<OwnerToken> origins;
                 named_access(handles, true, &names, {}, {}, &origins);
                 for (std::size_t i = 0; i < names.size(); ++i) {
-                    if (std::ranges::find(permission.denied, names[i]) != permission.denied.end() &&
-                        std::ranges::find(denied_owners, origins[i]) == denied_owners.end())
-                        denied_owners.push_back(origins[i]);
+                    if (std::ranges::find(permission.denied, names[i]) != permission.denied.end())
+                        denials->insert(origins[i]);
                 }
             }
             return permission;
@@ -2255,19 +2292,31 @@ public:
         bool settling = false, protected_named = false, denied = false;
         if (!current.impossible()) {
             if (auto watermark_assessment = watermark_for(session, current)) {
-                Evaluation watermark{.cursor = &cursor};
+                Evaluation watermark{.cursor = &cursor, .denied = denials};
                 if (auto progress = trial(session, cursor, current, *watermark_assessment, true, watermark)) return *progress;
             }
             for (;;) {
-                Evaluation actual{.cursor = &cursor, .denied = denied_owners};
-                const auto prior = denied_owners.size();
+                Evaluation actual{.cursor = &cursor, .denied = denials};
+                const auto prior = denials->size();
                 auto progress = trial(session, cursor, current, current, false, actual);
                 settling = actual.settling_named;
                 protected_named = actual.protected_named;
                 if (!progress) break;
+                if (replan.assess && (permission_pending || *progress == ReclaimProgress::Protected)) {
+                    if (!excluded.empty() && !waiting_.empty() && replan.try_revocation && replan.try_revocation())
+                        return ReclaimProgress::Transferring;
+                    if (permission_pending) {
+                        // The selected closure needs permission. Another complete
+                        // placement may need none, even while this job stays pending.
+                        Evaluation immediate{.cursor = &cursor, .unnamed_only = true};
+                        if (auto step = trial(session, cursor, current, current, false, immediate))
+                            return *step;
+                        return ReclaimProgress::Deferred;
+                    }
+                }
                 if (*progress != ReclaimProgress::Protected) return *progress;
                 denied = true;
-                if (prior == denied_owners.size()) return ReclaimProgress::Protected;
+                if (prior == denials->size()) return terminal(ReclaimProgress::Protected);
             }
             protected_named |= denied;
         }
@@ -2275,12 +2324,12 @@ public:
             if constexpr (requires { session.project_reclaim(); }) {
                 auto view = session.project_reclaim();
                 const Settlement settlement{promoted};
-                auto need = replan ? replan(view, settlement) : std::optional(current);
+                auto need = replan.assess ? replan.assess(view, settlement) : std::optional(current);
                 if (!need || need->impossible() || need->waiting()) return false;
                 if (need->feasible()) {
                     // A revoking bind that already fits is the live fallback, not a
                     // reason to sleep. No physical move has been quoted at this point.
-                    auto unchanged = replan(view, Settlement{.abandon = false});
+                    auto unchanged = replan.assess(view, Settlement{.abandon = false});
                     return !unchanged || !unchanged->feasible();
                 }
                 prepare_ledger(session, cursor);
@@ -2292,7 +2341,7 @@ public:
                 do {
                     const auto step = [&](const ContextAssessment& target, bool watermark) {
                         Evaluation projected{.cursor = &decision, .settlement = settlement,
-                                             .denied = denied_owners, .view = &view};
+                                             .denied = denials, .view = &view};
                         return trial(view, decision, *need, target, watermark, projected);
                     };
                     std::optional<ReclaimProgress> progress;
@@ -2302,14 +2351,14 @@ public:
                     // Direct retirement is quoted only for a complete placement. Each
                     // other step dropped a Device or redundant Host replica in this view.
                     if (*progress == ReclaimProgress::Deferred) break;
-                    need = replan ? replan(view, settlement) : std::optional(view.assess(current.demand));
+                    need = replan.assess ? replan.assess(view, settlement) : std::optional(view.assess(current.demand));
                     if (!need || need->impossible() || need->waiting()) return false;
                 } while (!need->feasible());
             } else {
                 // Without a durable move adapter the only quotable settlement is
                 // a complete direct release; never enter native execution for it.
                 Evaluation projection{.cursor = &cursor, .settlement = Settlement{promoted},
-                                      .denied = denied_owners};
+                                      .denied = denials};
                 const auto plan = session.plan_releases(allowed, excluded, current.demand);
                 const std::array<const Admission*, 1> admissions{cursor.admission ? &*cursor.admission : nullptr};
                 ReclaimSelection<ResourceManager> selection(*this, session, current, cursor, projection,
@@ -2333,7 +2382,7 @@ public:
             waiting_for_checkpoint = true;
             return ReclaimProgress::Deferred;
         }
-        return settling || protected_named ? ReclaimProgress::Protected : ReclaimProgress::Blocked;
+        return terminal(settling || protected_named ? ReclaimProgress::Protected : ReclaimProgress::Blocked);
     }
 
     void release_all(Session& session) noexcept {
@@ -2346,6 +2395,7 @@ public:
         owner_lookup_.clear();
         shared_lookup_.clear();
         waiting_lookup_.clear();
+        denied_scans_.clear();
         references_.clear();
         demand_lookup_.clear();
         demand_frontiers_.clear();
@@ -2418,7 +2468,7 @@ private:
     CheckpointAccess named_access(std::span<const Handle> handles, bool can_prove,
                                   std::vector<CheckpointVictim>* names = nullptr,
                                   const std::optional<Settlement>& projection = {},
-                                  std::span<const OwnerToken> denied = {},
+                                  const std::unordered_set<OwnerToken>* denied = nullptr,
                                   std::vector<OwnerToken>* origins = nullptr) const {
         auto access = CheckpointAccess::Granted;
         for (auto h : handles) {
@@ -2427,7 +2477,7 @@ private:
             for (auto id : refs->second.owners) {
                 const auto& owner = *find_owner(id);
                 if (!owner.gate || (projection && projection->clears(owner))) continue;
-                if (std::ranges::find(denied, id) != denied.end()) return CheckpointAccess::Protected;
+                if (denied && denied->contains(id)) return CheckpointAccess::Protected;
                 if (origins && !owner.awaiting_store) origins->push_back(id);
                 if (owner.awaiting_store) access = CheckpointAccess::Pending;
                 else if (!can_prove) return CheckpointAccess::Protected;
@@ -3443,6 +3493,9 @@ private:
     std::unordered_map<std::uint64_t, typename std::list<Shared>::iterator> shared_lookup_;
     std::unordered_map<std::uint64_t, typename std::list<WaitingSource>::iterator> waiting_lookup_;
     std::unordered_map<Handle, References, HandleHash> references_;
+    std::optional<CheckpointPressure::ScanEpoch> denial_epoch_;
+    std::unordered_map<std::uint64_t, std::unordered_set<OwnerToken>> denied_scans_;
+    std::uint64_t replacement_revision_ = 0;
     std::size_t demand_capacity_ = 256;
     std::list<Demand> demand_;
     std::map<DemandKey, typename std::list<Demand>::iterator> demand_lookup_;

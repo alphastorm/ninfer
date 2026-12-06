@@ -399,7 +399,7 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
                                               const typename ResourceManagement::BindingReplan& replan) {
     if (assessment.ready()) return ReclaimProgress::Retry;
     if (assessment.waiting()) return ReclaimProgress::Deferred;
-    if (assessment.impossible() && (!replan || excluded.empty())) return ReclaimProgress::Blocked;
+    if (assessment.impossible() && (!replan.assess || excluded.empty())) return ReclaimProgress::Blocked;
     if (checkpoint_boundary()) return ReclaimProgress::Deferred;
     if (!assessment.impossible() && instance_.session->reclaim_capture_reservation(assessment)) {
         request_admission_check();
@@ -912,21 +912,11 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                             return binding(source, [&](auto&&... args) { return view.assess_binding(args...); });
                         });
                 };
-                const auto reclaimed = reclaim(assessment, restoring, excluded, &*decision.reclaim, replan);
-                if (reclaimed == ReclaimProgress::Transferring) return true;
-                if (reclaimed == ReclaimProgress::Deferred) {
-                    wait_for_checkpoint_retirement();
-                    if (!waiting_choice) { waiting_choice = choice; }
-                    deferred = true;
-                    ++decision.current;
-                    continue;
-                }
-                if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry)
-                    continue;
-                decision.protected_capacity |= reclaimed == ReclaimProgress::Protected;
                 // Another waiting reference may be the only obstacle to a Move.
                 // Grant its revocation only when the resulting complete bind succeeds.
-                {
+                bool tried_revocation = false;
+                const auto try_revocation = [&] {
+                    if (std::exchange(tried_revocation, true)) return bool(reservation);
                     auto transferable = choice;
                     if (resources_.prepare_source(*instance_.session, *request->base_plan,
                                                   transferable, request->id, rights,
@@ -944,7 +934,22 @@ bool EngineCore<Instance>::try_admit_one(bool restoring, bool spare_only) {
                             choice          = std::move(transferable);
                         }
                     }
+                    return bool(reservation);
+                };
+                const auto reclaimed = reclaim(assessment, restoring, excluded, &*decision.reclaim,
+                                               {std::cref(replan), std::cref(try_revocation)});
+                if (reclaimed == ReclaimProgress::Transferring && !reservation) return true;
+                if (reclaimed == ReclaimProgress::Deferred) {
+                    wait_for_checkpoint_retirement();
+                    if (!waiting_choice) { waiting_choice = choice; }
+                    deferred = true;
+                    ++decision.current;
+                    continue;
                 }
+                if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry)
+                    continue;
+                decision.protected_capacity |= reclaimed == ReclaimProgress::Protected;
+                if (!reservation) try_revocation();
                 if (!reservation) {
                     // A checkpoint borrow can hide the only useful physical closure,
                     // even with no resident rows. Retirement starts a new admission scan.
