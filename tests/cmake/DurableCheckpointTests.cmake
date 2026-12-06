@@ -39,7 +39,8 @@ endforeach()
 add_test(NAME ninfer_checkpoint_pressure_reader_queue_retry_test COMMAND ninfer_session_checkpoint_service_test reader_queue_retry)
 set_tests_properties(ninfer_checkpoint_pressure_reader_queue_retry_test PROPERTIES TIMEOUT 8)
 ninfer_bounded_host_test(ninfer_checkpoint_pressure_reader_queue_retry_test ninfer_session_checkpoint_service_test)
-foreach(case IN ITEMS pinned_quota explicit_coverage full_pin_blocked disabled abandoned stop busy_promotion
+foreach(case IN ITEMS pinned_quota explicit_coverage full_pin_blocked disabled abandoned
+                      stop shutdown_report_durability busy_promotion
                       model_saved model_quota model_capacity model_busy model_io
                       model_withdrawn_io model_withdrawn_capacity model_mixed_closure
                       model_retired_receipts model_delayed_turn model_receipt_failure
