@@ -77,16 +77,13 @@ Json operation(std::string_view kind, std::string_view state, Reason reason, boo
 bool covers_records(const OpenAIResponseStoreSnapshot& live, const OpenAIResponseStoreSnapshot& disk) {
     // Records are immutable by public ID. Disk and live publication orders are incomparable.
     if (live.replay_only != disk.replay_only) return false;
-    if (live.replay_only) {
-        // Plain RAM eviction preserves the order of the survivors. This is
-        // Responses coverage only; replay data never proves a native victim.
-        auto i = live.records.begin();
-        for (const auto& saved : disk.records)
-            if (i != live.records.end() && saved.id == i->id) ++i;
-        return i == live.records.end();
-    }
-    return live.latest_response_id == disk.latest_response_id &&
-           std::ranges::equal(live.records, disk.records, {}, &StoredOpenAIResponse::id, &StoredOpenAIResponse::id);
+    if (!live.replay_only && live.latest_response_id != disk.latest_response_id) return false;
+    // Plain eviction preserves survivor order. For native coverage it must
+    // also preserve the disk endpoint; reclaim still needs its own exact proof.
+    auto i = live.records.begin();
+    for (const auto& saved : disk.records)
+        if (i != live.records.end() && saved.id == i->id) ++i;
+    return i == live.records.end();
 }
 
 bool lacks_native_endpoint(Reason reason) {
@@ -118,8 +115,18 @@ SessionCheckpointService::SessionCheckpointService(SessionCheckpointStore store,
 }
 
 SessionCheckpointService::~SessionCheckpointService() {
-    automatic_.drain();
-    store_.terminal().disconnect();
+    detach();
+}
+
+void SessionCheckpointService::observe_responses(OpenAIResponsesStore& responses) {
+    responses.observe_publications([this] { publication_changed(); }, bindings_.response_deleted);
+}
+
+void SessionCheckpointService::detach() noexcept {
+    std::call_once(detached_, [this] {
+        automatic_.drain();
+        store_.terminal().disconnect();
+    });
 }
 
 void SessionCheckpointService::receipt(const Json& value) const noexcept {

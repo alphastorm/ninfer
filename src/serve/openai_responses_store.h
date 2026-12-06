@@ -15,7 +15,6 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace ninfer::serve {
@@ -59,12 +58,17 @@ public:
     // another request evicts or deletes their public store entry.
     std::shared_ptr<const StoredOpenAIResponse>
     get_for_session(const std::string& id, const std::optional<std::string>& session);
-    void put(StoredOpenAIResponse response);
+    void put(StoredOpenAIResponse response, const std::function<void()>& before_insert = {});
     bool erase_for_session(const std::string& id, const std::optional<std::string>& session);
 
-    // Installed before HTTP admission; callbacks are never invoked under the DAG mutex.
+    // Installed before HTTP admission. Progress notifications run outside the
+    // DAG lock; exact native retirement is ordered with restore and publication.
     void bind_checkpoints(SessionCheckpointBindings&);
-    void observe_publications(std::function<void()> changed) { changed_ = std::move(changed); }
+    using Retire = std::function<void(std::string_view, std::string_view)>;
+    void observe_publications(std::function<void()> changed, Retire retire = {}) {
+        changed_ = std::move(changed);
+        retire_ = std::move(retire);
+    }
     using Restore = std::function<void(std::string_view, std::optional<std::string_view>)>;
     void on_miss(Restore restore) { restore_ = std::move(restore); }
     void restore_if_empty(const std::optional<std::string>& session);
@@ -90,7 +94,8 @@ private:
     struct Revision {
         std::uint64_t version = 0;
         std::size_t guards = 0;
-        std::unordered_set<std::string> publishing;
+        // True if LRU discarded the row before its native acknowledgement finished.
+        std::unordered_map<std::string, bool> publishing;
     };
     void prune_locked(const std::string& session);
     void changed_locked(const StoredOpenAIResponse&);
@@ -101,10 +106,12 @@ private:
     void swap_records(OpenAIResponsesStore&) noexcept;
     std::unordered_map<std::string, Revision> revisions_;
     std::function<void()> changed_;
+    Retire retire_;
     Restore restore_;
     void retain_context_locked(const OpenAIResponseContext& context);
     void release_context_locked(const OpenAIResponseContext& context);
-    void erase_locked(const std::string& id);
+    void retire_evicted_locked(const StoredOpenAIResponse&);
+    void erase_locked(const std::string& id, bool evicted = false);
 
     std::size_t max_records_ = 0;
     std::size_t max_bytes_   = 0;

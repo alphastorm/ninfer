@@ -72,6 +72,8 @@ surfaces = {
         "capacity_feedback and slot_revision": "engine_progress_changed save_before_eviction",
         "invalidate_full": "invalidate_saved",
         "ingress_stop": "request_stop",
+        "eviction_before_ack and eviction_after_ack": "observe_responses",
+        "late_proof_detach": "detach",
         "shutdown_reconciles_eviction": "final_save",
     }),
 }

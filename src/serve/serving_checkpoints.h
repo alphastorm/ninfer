@@ -29,7 +29,7 @@ public:
     ResponsePublication(const ResponsePublication&) = delete;
     ResponsePublication& operator=(const ResponsePublication&) = delete;
     void submitted(const GenerationHandle& generation);
-    void put(StoredOpenAIResponse, std::uint32_t frontier);
+    void put(StoredOpenAIResponse, std::uint32_t frontier, const std::function<void()>& check_connection = {});
     const std::string& tag() const { return tag_; }
 private:
     OpenAIResponsesStore& store_;

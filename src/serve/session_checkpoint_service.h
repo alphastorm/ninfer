@@ -90,6 +90,9 @@ public:
                              SessionCheckpointServiceOptions, Receipt,
                              AutomaticCheckpointQueue::Now = AutomaticCheckpointQueue::Clock::now);
     ~SessionCheckpointService() override;
+    void observe_responses(OpenAIResponsesStore&);
+    // Retained verifier references may outlive the attachment and its Engine.
+    void detach() noexcept;
 
     [[nodiscard]] runtime::DurableImportResult restore(
         std::string_view session, std::optional<std::string_view> required_response,
@@ -134,6 +137,7 @@ private:
     const SessionCheckpointServiceOptions options_;
     const Receipt emit_;
     std::mutex operations_mutex_, final_mutex_;
+    std::once_flag detached_;
     std::unordered_map<std::string, std::weak_ptr<std::mutex>> operations_;
     std::optional<bool> final_result_;
     AutomaticCheckpointQueue automatic_;

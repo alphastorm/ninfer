@@ -71,7 +71,8 @@ OpenAIResponseContext terminal_context(OpenAIResponseContext previous,
 void commit_stored_response(OpenAIResponsesStore& store, PendingResponseStorage pending,
                             std::string id, const Json& response,
                             std::vector<ChatTurn> output_history,
-                            PreparedRequest& prepared, const GenerationOutcome& outcome) {
+                            PreparedRequest& prepared, const GenerationOutcome& outcome,
+                            const std::function<void()>& check_connection = {}) {
     if (!pending.enabled) { return; }
     if (prepared.publication && outcome.finish_reason == FinishReason::Cancelled) return;
     if (pending.session_key.empty()) {
@@ -88,7 +89,8 @@ void commit_stored_response(OpenAIResponsesStore& store, PendingResponseStorage 
     stored.client_session_sha256 = std::move(pending.client_session_sha256);
     stored.preserve_thinking = prepared.preserve_thinking;
     if (prepared.publication)
-        prepared.publication->put(std::move(stored), static_cast<std::uint32_t>(outcome.prompt_tokens) + outcome.completion_tokens);
+        prepared.publication->put(std::move(stored), static_cast<std::uint32_t>(outcome.prompt_tokens) + outcome.completion_tokens,
+                                  check_connection);
     else store.put(std::move(stored));
 }
 
@@ -478,13 +480,16 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 }
                 std::optional<OpenAIResponsesStreamFinish> finished;
                 const bool durable = bool(stream->prepared.publication);
+                const auto check_connection = [&] {
+                    if (service_->draining() || transport.disconnected()) throw ClientDisconnected();
+                };
                 std::string terminal;
                 try {
                     finished.emplace(stream->encoder->finish(outcome));
                     if (durable) {
                         transport.write(finished->events_before_terminal);
                         terminal = stream->encoder->terminal_candidate(finished->response);
-                        if (service_->draining() || transport.poll()) throw ClientDisconnected();
+                        check_connection();
                     }
                 } catch (const ClientDisconnected&) {
                     lifecycle->response_failure(
@@ -506,7 +511,11 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     commit_stored_response(openai_responses_store_, std::move(stream->storage), id,
                                            finished->response.body,
                                            std::move(finished->response.output_history),
-                                           stream->prepared, outcome);
+                                           stream->prepared, outcome, check_connection);
+                } catch (const ClientDisconnected&) {
+                    lifecycle->response_failure(
+                        make_client_disconnected_failure(RequestFailurePhase::Transport));
+                    return false;
                 } catch (const ApiException& exception) {
                     const ApiError error = responses_error(exception.error());
                     lifecycle->response_failure(

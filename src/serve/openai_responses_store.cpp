@@ -111,7 +111,7 @@ std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::get_for_sessio
     return found->second.response;
 }
 
-void OpenAIResponsesStore::put(StoredOpenAIResponse response) {
+void OpenAIResponsesStore::put(StoredOpenAIResponse response, const std::function<void()>& before_insert) {
     if (response.id.empty() || response.session_key.empty() ||
         response.session_key.size() > kMaximumContextCacheSessionKeyBytes ||
         !response.response.is_object()) {
@@ -129,11 +129,12 @@ void OpenAIResponsesStore::put(StoredOpenAIResponse response) {
     if (records_.contains(owned->id)) {
         throw std::logic_error("duplicate response id in response store");
     }
+    if (before_insert) before_insert();
     insert_locked(owned, envelope_bytes);
     changed_locked(*owned);
     while (records_.size() > max_records_ || current_bytes_ > max_bytes_) {
         // The new entry fits alone and is at the front.
-        erase_locked(lru_.back());
+        erase_locked(lru_.back(), true);
     }
     lock.unlock();
     if (changed_) changed_();
@@ -258,12 +259,28 @@ void OpenAIResponsesStore::release_context_locked(const OpenAIResponseContext& c
     }
 }
 
-void OpenAIResponsesStore::erase_locked(const std::string& id) {
+void OpenAIResponsesStore::retire_evicted_locked(const StoredOpenAIResponse& row) {
+    const auto& session = *row.client_session_sha256;
+    if (auto state = revisions_.find(session); state != revisions_.end()) {
+        auto pending = state->second.publishing.find(row.id);
+        if (pending != state->second.publishing.end()) {
+            pending->second = true;
+            return;
+        }
+    }
+    // Exact Engine Control, never a proof read or a save. Holding the DAG
+    // lock excludes a same-ID reimport until the discarded name is settled.
+    retire_(session, row.id);
+}
+
+void OpenAIResponsesStore::erase_locked(const std::string& id, bool evicted) {
     const auto found = records_.find(id);
     if (found == records_.end()) { return; }
     if (current_bytes_ < found->second.envelope_bytes) {
         throw std::logic_error("response envelope byte accounting underflowed");
     }
+    if (evicted && retire_ && !found->second.replay_only && found->second.response->client_session_sha256)
+        retire_evicted_locked(*found->second.response);
     current_bytes_ -= found->second.envelope_bytes;
     changed_locked(*found->second.response);
     release_context_locked(found->second.response->context);
@@ -287,7 +304,7 @@ void OpenAIResponsesStore::begin_publication(const std::string& session, const s
     std::lock_guard lock(mutex_);
     auto& state = revisions_[session];
     try {
-        if (!state.publishing.insert(id).second) throw std::logic_error("duplicate publication");
+        if (!state.publishing.emplace(id, false).second) throw std::logic_error("duplicate publication");
     } catch (...) {
         prune_locked(session);
         throw;
@@ -299,7 +316,9 @@ void OpenAIResponsesStore::end_publication(const std::string& session, const std
     {
         std::lock_guard lock(mutex_);
         auto& state = revisions_.at(session);
-        state.publishing.erase(id);
+        auto pending = state.publishing.find(id);
+        if (pending->second) retire_(session, id);
+        state.publishing.erase(pending);
         ++state.version;
         prune_locked(session);
     }
@@ -433,9 +452,22 @@ public:
         std::lock_guard lock(store_.mutex_);
         if (auto r = check_locked(); r != Reason::None) return {Import::Unavailable, r};
         const auto latest = store_.latest_locked(session_);
-        if (latest && latest->response->id != snapshot.latest_response_id)
-            return {Import::IdentityMismatch, Reason::StaleRevision};
         const bool replay = snapshot.replay_only;
+        if (latest && latest->response->id != snapshot.latest_response_id) {
+            if (!replay) return {Import::IdentityMismatch, Reason::StaleRevision};
+            // A GET can keep an older replay row hotter than its endpoint.
+            // Accept only replay survivors in the authenticated order. The
+            // membership check below still rejects any extra local row.
+            std::uint64_t prior = 0;
+            for (const auto& r : snapshot.records) {
+                const auto found = store_.records_.find(r.id);
+                if (found == store_.records_.end()) continue;
+                const auto& e = found->second;
+                if (!e.replay_only || e.response->publication_order <= prior)
+                    return {Import::IdentityMismatch, Reason::StaleRevision};
+                prior = e.response->publication_order;
+            }
+        }
         if (auto r = stage_locked(std::move(snapshot), false); r != Reason::None)
             return {Import::IdentityMismatch, r};
         for (const auto& [id, e] : store_.records_)

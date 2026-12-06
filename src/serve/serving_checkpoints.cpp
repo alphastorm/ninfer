@@ -48,10 +48,11 @@ ResponsePublication::~ResponsePublication() {
 void ResponsePublication::submitted(const GenerationHandle& generation) {
     order_ = Access::publication_order(generation);
 }
-void ResponsePublication::put(StoredOpenAIResponse response, std::uint32_t frontier) {
+void ResponsePublication::put(StoredOpenAIResponse response, std::uint32_t frontier,
+                              const std::function<void()>& check_connection) {
     if (!order_) throw std::runtime_error("stored response has no Engine publication order");
     response.publication_order = order_;
-    store_.put(std::move(response));
+    store_.put(std::move(response), check_connection);
     service_.response_stored(session_, tag_, frontier);
     store_.end_publication(session_, tag_);
     pending_ = false;
@@ -59,14 +60,15 @@ void ResponsePublication::put(StoredOpenAIResponse response, std::uint32_t front
 ServingCheckpoints::ServingCheckpoints(std::shared_ptr<SessionCheckpointService> service,
     OpenAIResponsesStore& responses, Set handler, Set oracle)
     : service_(std::move(service)), responses_(responses), handler_(std::move(handler)), oracle_(std::move(oracle)) {
-    responses_.observe_publications([s = service_.get()] { s->publication_changed(); });
+    service_->observe_responses(responses_);
     try {
         handler_(service_);
         try { oracle_(service_); }
-        catch (...) { handler_(nullptr); throw; }
-    } catch (...) { responses_.observe_publications({}); throw; }
+        catch (...) { service_->detach(); handler_(nullptr); throw; }
+    } catch (...) { service_->detach(); responses_.observe_publications({}); throw; }
 }
 ServingCheckpoints::~ServingCheckpoints() {
+    service_->detach();
     oracle_(nullptr);
     handler_(nullptr);
     responses_.observe_publications({});
