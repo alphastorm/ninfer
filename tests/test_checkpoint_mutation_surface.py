@@ -66,7 +66,7 @@ surfaces = {
         "rejected_native_proof_reexports": "quarantine",
     }),
     "SessionCheckpointService": ("session_checkpoint_service", {
-        "lifecycle and getters": "SessionCheckpointService ~SessionCheckpointService terminal_revision allows_pressure_loss",
+        "lifecycle and getters": "SessionCheckpointService ~SessionCheckpointService terminal_revision allows_pressure_loss stopping",
         "confirmation_surface": "save status restore erase_response pin_recoverable",
         "terminal_revision and mutation_orders": "erase response_stored publication_changed storage_changed",
         "capacity_feedback and slot_revision": "engine_progress_changed save_before_eviction",

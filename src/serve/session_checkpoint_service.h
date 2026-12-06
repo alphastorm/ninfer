@@ -106,6 +106,7 @@ public:
     void storage_changed() noexcept;
     void engine_progress_changed() noexcept;
     void request_stop() noexcept { automatic_.request_stop(); }
+    [[nodiscard]] bool stopping() const noexcept { return automatic_.stopping(); }
     [[nodiscard]] bool final_save() noexcept;
 
     [[nodiscard]] std::optional<std::uint64_t> terminal_revision() const noexcept override {

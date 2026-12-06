@@ -142,7 +142,6 @@ public:
     SessionCheckpointService* checkpoints() const { return checkpoints_ ? &checkpoints_->service() : nullptr; }
     std::unique_ptr<ResponsePublication> publication(bool, const std::optional<std::string>&, const std::string&);
     void request_stop() noexcept;
-    bool draining() const noexcept { return draining_.load(); }
     int finish_serving(bool listening_ok) {
         // HTTP producers are joined. Retire their remaining device work at the
         // same synchronous Engine boundary used after warmup; keep its control
