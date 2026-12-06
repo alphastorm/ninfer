@@ -631,10 +631,16 @@ void mixed_pinned_refusal(bool pending_first, bool erase_after_fill) {
         if (!erase_after_fill) check(service->erase(session).erased, "could not invalidate saved owner");
         fill();
         if (erase_after_fill) check(service->erase(session).erased, "could not invalidate saved owner at capacity");
-        auto permit = [&] { return endpoint.native.cache.permit(closure, true); };
-        check(permit().access == rt::CheckpointAccess::Pending && verdicts.try_acquire_for(2s),
-              "N2: stale saved owner parked on its pinned peer");
-        const auto result = permit();
+        const auto result = [&] {
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            for (;;) {
+                auto permission = endpoint.native.cache.permit(closure, true);
+                if (permission.access != rt::CheckpointAccess::Pending) return permission;
+                // Late erase can trigger independent GC between a verdict and consumption.
+                // Consume its real recheck; never release the pin or inject a notification.
+                check(verdicts.try_acquire_until(deadline), "N2: stale saved owner parked on its pinned peer");
+            }
+        }();
         check(result.access == rt::CheckpointAccess::Protected && result.denied.size() == 1 &&
               result.denied.front().digest == session && result.denied.front().tag == "resp-a" &&
               result.denied.front().endpoint && result.denied.front().endpoint->current() &&
