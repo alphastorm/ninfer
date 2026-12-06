@@ -71,9 +71,9 @@ void publication_faults() {
     const auto old = save(store, snapshot());
     check(old.committed(), "initial checkpoint was not published");
     const auto anchor = read(current(temp.path));
-    auto proof = store.pin_recoverable(session, "resp-a");
+    auto proof = store.pin_recoverable(session, "resp-a").proof;
     validate(*proof->reader());
-    check(proof->attest(), "seed generation guard before rename failures");
+    check(proof->attest() == rt::ProofStatus::Available, "seed generation guard before rename failures");
     for (const int mode : {1, 2, 3}) {
         pointer_renamed = false;
         failure = mode;
@@ -203,12 +203,12 @@ void pinned_current_and_quota() {
     const auto first = save(sv::SessionCheckpointStore(options, identity(), queue), snapshot());
     options.quota_bytes = 2 * ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes();
     sv::SessionCheckpointStore store(options, identity(), queue);
-    auto proof = store.pin_recoverable(session, "resp-a");
+    auto proof = store.pin_recoverable(session, "resp-a").proof;
     check(first.committed() && proof && !proof->try_guard_current(), "generation pin alone authorized reclaim");
-    check(!store.pin_recoverable(session, "different-tag") && !store.pin_recoverable(foreign, "resp-a"),
+    check(!store.pin_recoverable(session, "different-tag").proof && !store.pin_recoverable(foreign, "resp-a").proof,
           "store granted proof for a wrong owner/tag");
     validate(*proof->reader());
-    check(proof->attest(), "complete same-tag proof failed re-attestation");
+    check(proof->attest() == rt::ProofStatus::Available, "complete same-tag proof failed re-attestation");
     auto guard = proof->try_guard_current();
     check(static_cast<bool>(guard), "complete proof failed to acquire exclusion");
     const auto prior = store.load(session);
@@ -223,7 +223,7 @@ void pinned_current_and_quota() {
           "quota revoked an outstanding proof pin");
     guard = {};
     check(save(store, snapshot(session, "resp-b"), new_state).committed(), "valid replacement refused");
-    check(!proof->try_guard_current() && !proof->attest() &&
+    check(!proof->try_guard_current() && proof->attest() == rt::ProofStatus::Rejected &&
           store.erase(session, prior.checkpoint->version).reason == Reason::StaleRevision,
           "freshness guard still authorized a replaced generation");
     auto reread = proof->reader()->fresh_reader();
@@ -265,9 +265,9 @@ void export_proof_survives_quota_planning() {
     options.quota_bytes = 9000;
     sv::SessionCheckpointStore store(options, identity(), std::make_shared<FileReadQueue>());
     check(save(store, snapshot()).committed(), "could not seed quota victim proof");
-    auto proof = store.pin_recoverable(session, "resp-a");
+    auto proof = store.pin_recoverable(session, "resp-a").proof;
     validate(*proof->reader());
-    check(proof->attest(), "victim proof could not re-attest");
+    check(proof->attest() == rt::ProofStatus::Available, "victim proof could not re-attest");
     auto only_pin = proof->reader();
     proof.reset();
     const std::string large(4000, 'l');

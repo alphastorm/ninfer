@@ -168,18 +168,20 @@ void CheckpointEngineAccess::initialize_pressure(Engine& engine) {
              effective = engine_identity(engine)](ReclaimableSessionProof& proof, const DurableLimits& cap) {
                 const auto& f = proof.fingerprint();
                 if (f.native_layout != *session.checkpoint_layout() || f.frontend != frontend ||
-                    f.engine != effective) return false;
+                    f.engine != effective) return ProofStatus::Rejected;
                 auto reader = proof.reader();
-                if (!reader) return false;
+                if (!reader) return ProofStatus::Rejected;
                 auto limits = proof.limits();
                 limits.staging_bytes = std::min(limits.staging_bytes, cap.staging_bytes);
                 limits.manifest_bytes = std::min(limits.manifest_bytes, cap.manifest_bytes);
                 limits.max_files = std::min(limits.max_files, cap.max_files);
                 limits.max_points = std::min(limits.max_points, cap.max_points);
-                auto set = native::read_index(*reader, limits);
-                (void)checkpoint_stats(set, *reader, proof.expected_stats());
-                session.validate_checkpoint_import(set, *reader, limits);
-                return true;
+                try {
+                    auto set = native::read_index(*reader, limits);
+                    (void)checkpoint_stats(set, *reader, proof.expected_stats());
+                    session.validate_checkpoint_import(set, *reader, limits);
+                    return ProofStatus::Available;
+                } catch (const CheckpointError& e) { return failed_proof(e.reason); }
             }, [&core] { core.checkpoint_wake(); });
         using Call = Engine::Impl::DurableCore::CheckpointCall;
         if (!core.checkpoint_call(Call::Control, [&] {

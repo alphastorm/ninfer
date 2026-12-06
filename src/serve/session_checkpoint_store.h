@@ -118,7 +118,7 @@ public:
     [[nodiscard]] SessionCheckpointEraseResult erase(std::string_view digest,
                                                      const SessionCheckpointVersion&) const;
     void quarantine(const SessionCheckpointVersion&, runtime::DurableReason) const noexcept;
-    [[nodiscard]] std::unique_ptr<runtime::ReclaimableSessionProof>
+    [[nodiscard]] runtime::ProofLookup
     pin_recoverable(std::string_view digest, std::string_view tag) const noexcept;
     void collect_garbage() const;
 

@@ -415,7 +415,7 @@ runtime::PressureCheckpointOutcome SessionCheckpointService::invalidate_saved(st
     return automatic_.invalidate_saved(session, tag);
 }
 
-std::unique_ptr<runtime::ReclaimableSessionProof>
+runtime::ProofLookup
 SessionCheckpointService::pin_recoverable(std::string_view session, std::string_view tag) const noexcept {
     return store_.pin_recoverable(session, tag);
 }

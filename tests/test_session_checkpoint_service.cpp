@@ -1,6 +1,5 @@
 #include "fixtures/durable/file_faults.h"
 #include "fixtures/durable/saturated_reads.h"
-#include "fixtures/durable/store_test.h"
 #include "runtime/resource_manager_fixture.h"
 #include "serve/session_checkpoint_service.h"
 
@@ -280,15 +279,16 @@ void unconfirmed_pointer_is_not_coverage() {
     const auto result = service.save(session);
     check(result.at("committed") == false && std::filesystem::exists(current(temp.path)),
           "expected visible, unacknowledged publication");
-    check(!service.pin_recoverable(session, "resp-a") && store.load(session).reason == Reason::IoUnavailable,
+    check(service.pin_recoverable(session, "resp-a").status == rt::ProofStatus::Transient &&
+          store.load(session).reason == Reason::IoUnavailable,
           "unsynced pointer supplied durable coverage");
     check(!service.final_save() && Json::parse(read(temp.path / "stop.json")).at("refused") == 1,
           "unconfirmed pointer authorized successful Stop");
     hook.store(nullptr);
-    auto proof = service.pin_recoverable(session, "resp-a");
+    auto proof = service.pin_recoverable(session, "resp-a").proof;
     check(bool(proof), "could not reconcile visible publication after storage recovered");
     validate(*proof->reader());
-    check(proof->attest() && proof->try_guard_current(), "reconciled publication did not support reclaim");
+    check(proof->attest() == rt::ProofStatus::Available && proof->try_guard_current(), "reconciled publication did not support reclaim");
 }
 
 struct PressureObserver {
@@ -343,7 +343,7 @@ struct PressureEndpoint {
         : pressure([done = std::move(validated)](auto& proof, const auto&) {
               validate(*proof.reader());
               if (done) done();
-              return true;
+              return rt::ProofStatus::Available;
           }, std::move(wake)) {
         pressure.handler(service);
         pressure.oracle(service);
@@ -394,6 +394,11 @@ struct PressureEndpoint {
     rt::ReclaimProgress reclaim(std::size_t demand = 1) {
         native.cache.waiting_for_checkpoint = false;
         return native.cache.reclaim(native.program, native.program.pressure(demand));
+    }
+    rt::ReclaimProgress scan() {
+        auto cursor = native.cache.begin_reclaim(native.program, {}, {rt::ReclaimPurpose::FreshAdmission, 1});
+        return native.cache.reclaim(native.program, native.program.pressure(1), {}, cursor, 1, {
+            [&](const auto&, const auto&) { return native.program.pressure(1); }});
     }
     void verify(PressureObserver& observer) {
         // The service cannot check publication for this distinct job until the single
@@ -524,7 +529,7 @@ void explicit_handoff(bool running) {
     inspect = {};
     check(saved.at("committed") == true && observed == std::vector{rt::PressureCheckpointOutcome::Pending,
           rt::PressureCheckpointOutcome::Settled} && victim.reason == Reason::None &&
-          service.pin_recoverable(session, "resp-a"), "N1: queued answer lost its post-publication wake");
+          service.pin_recoverable(session, "resp-a").proof, "N1: queued answer lost its post-publication wake");
 }
 
 // Two ordinary generations fit. With the foreign one pinned, a larger response
@@ -664,12 +669,7 @@ void reader_queue_retry(bool exhaust_immediate_retry) {
         const auto revision = service->terminal_revision();
         std::counting_semaphore<> verdict{0};
         PressureEndpoint endpoint(service, [&] { verdict.release(); });
-        const auto scan = [&] {
-            auto& f = endpoint.native;
-            auto cursor = f.cache.begin_reclaim(f.program, {}, {rt::ReclaimPurpose::FreshAdmission, 1});
-            return f.cache.reclaim(f.program, f.program.pressure(1), {}, cursor, 1, {
-                [&](const auto&, const auto&) { return f.program.pressure(1); }});
-        };
+        const auto scan = [&] { return endpoint.scan(); };
         // Park the first accepted read in dispatch, then fill the real pending
         // queue. A further submit and the verifier's DirectoryReader see EAGAIN.
         readers.fill();
@@ -717,21 +717,28 @@ void descriptor_pressure(bool attesting, bool mixed, bool pending_first) {
         });
         struct Clear { ~Clear() { hook.store(nullptr); } } clear;
         auto permit = [&] { return endpoint.native.cache.permit(closure, true); };
-        check(permit().access == rt::CheckpointAccess::Pending && wakes.try_acquire_for(2s), "no initial verifier wake");
         if (mixed) {
+            check(permit().access == rt::CheckpointAccess::Pending && wakes.try_acquire_for(2s), "no initial verifier wake");
             const auto result = permit();
             check(result.access == rt::CheckpointAccess::Protected && result.denied.size() == 1 &&
                   result.denied[0].digest == absent && result.denied[0].endpoint->current(),
                   "mixed closure denied a transient or pending peer");
         } else {
-            check(permit().access == rt::CheckpointAccess::Pending && wakes.try_acquire_for(2s),
+            check(endpoint.scan() == rt::ReclaimProgress::Deferred && wakes.try_acquire_for(2s), "no admission verifier wake");
+            check(endpoint.scan() == rt::ReclaimProgress::Deferred && wakes.try_acquire_for(2s),
                   "descriptor exhaustion installed a terminal cut instead of rechecking");
-            const auto result = permit();
-            check(result.access == rt::CheckpointAccess::Protected && result.denied.empty(),
+            check(endpoint.scan() == rt::ReclaimProgress::Protected && permit().denied.empty() &&
+                  endpoint.native.program.released.empty(),
                   "exhausted descriptor recheck retained a denial or parked without work");
         }
         hook.store(nullptr);
         endpoint.pressure.notified();
+        if (!mixed) {
+            check(endpoint.scan() == rt::ReclaimProgress::Deferred && wakes.try_acquire_for(2s) &&
+                  endpoint.scan() == rt::ReclaimProgress::Changed && endpoint.native.program.released == std::vector{endpoint.point} &&
+                  revision == service->terminal_revision(), "ordinary wake did not reopen the admission scan");
+            return;
+        }
         closure.resize(1);
         check(permit().access == rt::CheckpointAccess::Pending && wakes.try_acquire_for(2s) &&
               permit().guards.size() == 1 && revision == service->terminal_revision(),
@@ -802,7 +809,7 @@ void pressure_model_trace(Reason refusal, Stimulus event, bool promote_first) {
         }
         check(attempts == expected_attempts, "missing recovery attempt or spurious retry");
         check(receipts == unsigned(lost), "loss receipt without persistent exhaustion");
-        if (saved) check(bool(service->pin_recoverable(session, "resp-a")), "settled tag has no exact generation");
+        if (saved) check(bool(service->pin_recoverable(session, "resp-a").proof), "settled tag has no exact generation");
         if (!pressed) return; // A query here would itself promote the automatic entry.
         const auto v = ask();
         const auto expected = stopped || saved ? Outcome::Settled : lost ? Outcome::Abandoned : Outcome::Pending;
@@ -975,12 +982,12 @@ void withdrawn_receipt_trace(Reason initial, Reason retry, bool signal_in_retry,
     observer.await(*service, Outcome::Settled, retry, session, "resp-a", endpoint.witness(service));
     check(attempts == exhausted + 1 && receipts == 1 && signals_ok,
           "progress across exhaustion and its receipt did not buy exactly one final retry");
-    check(service->save(session).at("committed") == true && service->pin_recoverable(session, "resp-a"),
+    check(service->save(session).at("committed") == true && service->pin_recoverable(session, "resp-a").proof,
           "same-turn explicit save did not provide exact coverage");
     observer.await_saved(*service);
     if (quota_evict) check(service->save(foreign).at("committed") == true, "quota replacement did not commit");
     else check(service->erase(session).erased, "explicit erase did not commit");
-    check(!service->pin_recoverable(session, "resp-a"), "stale current survived disk removal");
+    check(!service->pin_recoverable(session, "resp-a").proof, "stale current survived disk removal");
     check(endpoint.pending(), "worker used a cached save without a generation proof");
     endpoint.verify(observer); // missing exact proof invalidates the saved answer
     observer.await(*service, Outcome::Settled, Reason::IoUnavailable);
@@ -1048,10 +1055,10 @@ void retired_receipts_model() {
     }
     recovered = true;
     service->response_stored(automatic, "resp-a", 65);
-    check(saves.try_acquire_for(std::chrono::seconds(2)) && service->pin_recoverable(automatic, "resp-a"),
+    check(saves.try_acquire_for(std::chrono::seconds(2)) && service->pin_recoverable(automatic, "resp-a").proof,
           "retired receipts starved unrelated autosave after recovery");
     release(endpoint.publish(foreign, 200));
-    check(service->pin_recoverable(foreign, "resp-a") && receipts == 64,
+    check(service->pin_recoverable(foreign, "resp-a").proof && receipts == 64,
           "recovered pressure admission did not produce exact coverage");
 }
 
@@ -1141,14 +1148,14 @@ void receipt_failure_model(DeliveryFault fault, Reason refusal = Reason::IoUnava
     check(endpoint.pending(), "failed delivery bypassed verification");
     endpoint.verify(observer);
     check(endpoint.reclaim() == rt::ReclaimProgress::Protected && endpoint.native.program.valid_checkpoint(endpoint.point) &&
-          !service->pin_recoverable(session, "resp-a") && allocations_failed == (fault == DeliveryFault::Construction) &&
+          !service->pin_recoverable(session, "resp-a").proof && allocations_failed == (fault == DeliveryFault::Construction) &&
           sink_calls == (fault != DeliveryFault::Construction), "failed receipt authorized unproved loss");
     if (retry) {
         auto before = attempts.load();
         recovered = true;
         check(service->save(foreign).at("committed") == true, "foreign recovery did not publish");
         observer.await_saved(*service);
-        check(attempts == before + 1 && service->pin_recoverable(session, "resp-a") &&
+        check(attempts == before + 1 && service->pin_recoverable(session, "resp-a").proof &&
               allocations_failed + sink_calls == 1, "recovery missed its bounded save or spent another receipt");
     }
 }
@@ -1349,7 +1356,7 @@ void proof_revision(ConfirmBy via = ConfirmBy::Status) {
                                          [](const Json&) { return true; });
     hook.store(fail_published_sync);
     const auto before = service.terminal_revision().value();
-    const bool failed = service.save(session).at("committed") == false && !service.pin_recoverable(session, "resp-a");
+    const bool failed = service.save(session).at("committed") == false && !service.pin_recoverable(session, "resp-a").proof;
     const auto uncertain = service.terminal_revision();
     hook.store(nullptr);
     check(failed && uncertain == before && std::filesystem::exists(current(temp.path)), "failed rename was called a commit");
@@ -1362,7 +1369,7 @@ void proof_revision(ConfirmBy via = ConfirmBy::Status) {
     case ConfirmBy::RestoreMissing:
         check(service.restore(session, "missing", principal, true, true).reason == Reason::RequiredResponseMissing &&
               !owner.native_commits, "unexpected restore commit"); break;
-    case ConfirmBy::Pin: check(bool(service.pin_recoverable(session, "resp-a")), "oracle did not reconcile"); break;
+    case ConfirmBy::Pin: check(bool(service.pin_recoverable(session, "resp-a").proof), "oracle did not reconcile"); break;
     case ConfirmBy::LoadMissing:
         check(store.load(session, "missing").reason == Reason::RequiredResponseMissing, "unexpected disk response"); break;
     case ConfirmBy::Inventory: store.collect_garbage(); break;
@@ -1377,14 +1384,14 @@ void proof_revision(ConfirmBy via = ConfirmBy::Status) {
     check(service.terminal_revision() == before + 1 && wakes == 1,
           "F3: directory sync confirmed coverage without waking admission exactly once");
     for (unsigned i = 0; i < 3; ++i) {
-        auto proof = service.pin_recoverable(session, "resp-a");
+        auto proof = service.pin_recoverable(session, "resp-a").proof;
         check(bool(proof), "confirmed pointer missing proof");
         validate(*proof->reader());
-        check(proof->attest() && proof->try_guard_current() && service.terminal_revision() == before + 1 && wakes == 1,
+        check(proof->attest() == rt::ProofStatus::Available && proof->try_guard_current() && service.terminal_revision() == before + 1 && wakes == 1,
               "I7: reader pin changed the terminal revision");
     }
     if (via == ConfirmBy::Pin) {
-        auto proof = service.pin_recoverable(session, "resp-a");
+        auto proof = service.pin_recoverable(session, "resp-a").proof;
         auto generation = read(current(temp.path));
         generation.pop_back(); // current ends in '\n'
         write(generations(temp.path) / generation / "engine/state/0.bin", std::string(16, 'x'));
@@ -1446,7 +1453,7 @@ void reclaimed_on_refusal(CleanupBy via = CleanupBy::SmallerSave) {
     }
     check(!std::filesystem::exists(stale), "old generation was not reclaimed");
     observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing, "fence", "gc");
-    check(bool(service.pin_recoverable(session, "resp-a")), "F1: freed bytes did not recover settled capacity");
+    check(bool(service.pin_recoverable(session, "resp-a").proof), "F1: freed bytes did not recover settled capacity");
 }
 
 void orphan_retry(bool larger_first, bool pre_pointer = false) {
@@ -1495,7 +1502,7 @@ void orphan_retry(bool larger_first, bool pre_pointer = false) {
     service.storage_changed(); // one externally reported recovery for both settled producers
     observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing, "fence", "after");
     check(calls[0] == 1 && calls[1] == 1 && store.terminal().storage() == before + 1 &&
-          !store.may_hold(session) && !store.may_hold(foreign), "N3: refused pointer renames funded another producer probe");
+          !store.may_hold(session) && !store.may_hold(foreign), "recycling failed output funded another producer probe");
     opportunities = 2;
     store.collect_garbage(); // an independent collector really frees the final orphan
     observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing, "fence", "collected");
@@ -1562,7 +1569,7 @@ void partial_unlink() {
     check(service.save(foreign).at("reason") == "io_unavailable" && removed && deny_walk,
           "smaller writer did not refuse after partial old-byte reclamation");
     observer.await(service, rt::PressureCheckpointOutcome::Settled, Reason::RequiredResponseMissing, "fence", "partial");
-    check(bool(service.pin_recoverable(session, "resp-a")), "N4: credited no old bytes after unlink and failed walk");
+    check(bool(service.pin_recoverable(session, "resp-a").proof), "N4: credited no old bytes after unlink and failed walk");
 }
 
 void unwitnessed_proof_only() {
@@ -1578,7 +1585,7 @@ void unwitnessed_proof_only() {
         observer.bind(owner), sv::SessionCheckpointServiceOptions{.principal_scope = principal},
         [&](const Json& r) { if (r.at("state") == "abandoned") ++receipts; return true; }, window_clock(ticks));
     observer.await(*service, rt::PressureCheckpointOutcome::Settled, Reason::IoUnavailable);
-    rt::CheckpointPressure p([](auto& proof, const auto&) { validate(*proof.reader()); return true; }, [] {});
+    rt::CheckpointPressure p([](auto& proof, const auto&) { validate(*proof.reader()); return rt::ProofStatus::Available; }, [] {});
     p.handler(service);
     p.oracle(service);
     rt::CheckpointPressure::Selection selection(&p, 1, rt::CheckpointPressure::Purpose::Admission);
@@ -1647,7 +1654,7 @@ void http_only_advance_regression() {
     endpoint.verify(observer);
     check(endpoint.consult() != rt::CheckpointAccess::Protected, "HTTP-only advance refused live native endpoint");
     observer.await_saved(*service);
-    check(bool(service->pin_recoverable(session, "resp-a")), "native endpoint did not regain exact coverage");
+    check(bool(service->pin_recoverable(session, "resp-a").proof), "native endpoint did not regain exact coverage");
 }
 
 // Quiescent-prefix exploration. The environment has two completed turns, one
@@ -1719,7 +1726,7 @@ class Exploration {
 
     const char* native_tag() const { return tags[native_turn]; }
     bool saveable() const { return resident && http_turn == native_turn; }
-    bool proof() const { return bool(service->pin_recoverable(session, native_tag())); }
+    bool proof() const { return bool(service->pin_recoverable(session, native_tag()).proof); }
     void fence() {
         const auto tag = std::to_string(++fences);
         rt::PressureCheckpointVictim f{"queue-fence", tag};
@@ -1781,7 +1788,7 @@ class Exploration {
             if (!resident || consulted_order != engine->session_gate->order) terminal = Reason::None;
             fence();
         }
-        covered = bool(service->pin_recoverable(session, tags[http_turn]));
+        covered = bool(service->pin_recoverable(session, tags[http_turn]).proof);
         for (auto& n : receipts) check(n <= 1, "I1: second receipt for a completed turn");
     }
     void check_room() {
@@ -1977,7 +1984,7 @@ public:
             ++storage_events;
             break;
         case Step::Evict:
-            check(service->save(foreign).at("committed") == true && !service->pin_recoverable(session, tags[http_turn]),
+            check(service->save(foreign).at("committed") == true && !service->pin_recoverable(session, tags[http_turn]).proof,
                   "quota did not replace the generation");
             break;
         case Step::Recover: {
@@ -2257,7 +2264,7 @@ void receipted_pressure_and_stop(bool stop) {
     };
     const bool saved = service->final_save();
     check(no_new_loss, "Stop exposed abandonment while enumerating its final saves");
-    check(unused_revoked && saved && store.pin_recoverable(session, "resp-a"),
+    check(unused_revoked && saved && store.pin_recoverable(session, "resp-a").proof,
           "ready abandonment outlived Stop and lost the final native export");
 }
 
@@ -2287,7 +2294,7 @@ void exhausted_automatic_save_recovers_under_pressure() {
     check(endpoint.pending(), "promoted save bypassed verification");
     endpoint.verify(observer);
     endpoint.expect_release();
-    check(store.pin_recoverable(session, "resp-a") && attempts == 2 + sv::kCheckpointRetryRearms,
+    check(store.pin_recoverable(session, "resp-a").proof && attempts == 2 + sv::kCheckpointRetryRearms,
           "busy promotion did not save the endpoint on its first pressure retry");
 }
 
@@ -2308,7 +2315,7 @@ void absent_response_retries_pointer_sync() {
         return EIO; // Only the first pressure reconciliation fails.
     });
     observer.await_saved(service);
-    check(!hook.load() && service.pin_recoverable(session, "resp-a"), "disk-only retry failed to recover native coverage");
+    check(!hook.load() && service.pin_recoverable(session, "resp-a").proof, "disk-only retry failed to recover native coverage");
 }
 
 void rejected_native_proof_reexports(bool retain_pin) {
@@ -2332,7 +2339,7 @@ void rejected_native_proof_reexports(bool retain_pin) {
             return true;
         });
     observer.await_saved(service);
-    auto proof = service.pin_recoverable(session, "resp-a");
+    auto proof = service.pin_recoverable(session, "resp-a").proof;
     check(bool(proof), "expected initial pressure proof");
     std::array<std::byte, 16> delivered;
     write(generations(temp.path) / first.generation / "engine/state/0.bin", std::string(delivered.size(), 'x'));
@@ -2353,10 +2360,10 @@ void rejected_native_proof_reexports(bool retain_pin) {
     }
     observer.await_saved(service);
     check(read(current(temp.path)) != first.generation + "\n", "pressure retry reused the rejected generation");
-    auto fresh = service.pin_recoverable(session, "resp-a");
+    auto fresh = service.pin_recoverable(session, "resp-a").proof;
     check(bool(fresh), "retry did not produce a new proof");
     validate(*fresh->reader());
-    check(fresh->attest() && fresh->try_guard_current(), "newly exported proof could not authorize reclaim");
+    check(fresh->attest() == rt::ProofStatus::Available && fresh->try_guard_current(), "newly exported proof could not authorize reclaim");
 }
 
 void restore_during_snapshot_to_export() {
@@ -2421,9 +2428,9 @@ void guarded_restore_and_delete() {
 
     // The DELETE authority only has the endpoint in RAM. It must preserve authenticated disk-only siblings.
     owner.live[session] = snapshot(session, "latest");
-    auto proof = store.pin_recoverable(session, "latest");
+    auto proof = store.pin_recoverable(session, "latest").proof;
     validate(*proof->reader());
-    check(proof->attest(), "seed proof for guarded DELETE");
+    check(proof->attest() == rt::ProofStatus::Available, "seed proof for guarded DELETE");
     auto exclusion = proof->try_guard_current();
     const auto denied = service.erase_response(session, "latest");
     check(!denied.erased && denied.reason == Reason::TransactionBusy &&
@@ -2434,7 +2441,7 @@ void guarded_restore_and_delete() {
           "DELETE dropped the persisted survivor");
     const auto reloaded = store.load(session);
     check(reloaded.checkpoint && reloaded.checkpoint->responses.replay_only && !reloaded.checkpoint->engine &&
-          !store.pin_recoverable(session, "disk-only") &&
+          !store.pin_recoverable(session, "disk-only").proof &&
           store.load(session, "latest").reason == Reason::RequiredResponseMissing,
           "DELETE survivor exposed a wrong native owner or resurrected the deleted public ID");
     owner.live.clear();

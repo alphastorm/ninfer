@@ -37,6 +37,8 @@ struct CheckpointPermission {
     CheckpointAccess access;
     // Terminal facts only, never authority to spend a proof or an abandonment.
     std::vector<CheckpointVictim> denied;
+    // Excluded only from this planning pass, never from the request's retained cut.
+    std::vector<CheckpointVictim> unavailable;
     std::shared_ptr<CheckpointProofPins> pins;
     void* owner = nullptr;
     void (*retire)(void*, std::shared_ptr<CheckpointProofPins>) noexcept = nullptr;
@@ -58,6 +60,10 @@ private:
     using Names = std::vector<CheckpointVictim>;
     using Proofs = std::vector<std::unique_ptr<ReclaimableSessionProof>>;
     enum class State { Queued, Running, Pending, Unreadable, Protected, Ready };
+    struct HeldProof {
+        std::size_t victim;
+        std::unique_ptr<ReclaimableSessionProof> proof;
+    };
     struct Job : CheckpointProofPins {
         explicit Job(Names targets) : names(std::move(targets)) {}
         const Names names;
@@ -66,8 +72,9 @@ private:
         ScanEpoch terminal_epoch{};
         std::optional<std::uint64_t> guard_retry;
         std::optional<std::uint64_t> read_retry;
-        Proofs proofs;
+        std::vector<HeldProof> proofs;
         Names denied;
+        Names unavailable;
         std::vector<Demand> waiters;
     };
 public:
@@ -96,7 +103,7 @@ public:
     void withdraw(std::uint64_t request) {
         withdraw_if([&](const Demand& d) { return d.request == request; });
     }
-    using Validate = std::function<bool(ReclaimableSessionProof&, const DurableLimits&)>;
+    using Validate = std::function<ProofStatus(ReclaimableSessionProof&, const DurableLimits&)>;
     CheckpointPressure(Validate validate, std::function<void()> wake)
         : validate_(std::move(validate)), wake_(std::move(wake)), verifier_([this] { run(); }) {}
     ~CheckpointPressure() {
@@ -147,9 +154,9 @@ public:
         }
         if (!oracle) return false;
         for (const auto& name : names) {
-            auto proof = oracle->pin_recoverable(name.digest, name.tag);
-            if (!proof || verify(*proof, limits) != Verification::Covered) return false;
-            out.push_back(std::move(proof));
+            auto found = oracle->pin_recoverable(name.digest, name.tag);
+            if (found.status != ProofStatus::Available || verify(*found.proof, limits) != ProofStatus::Available) return false;
+            out.push_back(std::move(found.proof));
         }
         return true;
     }
@@ -186,11 +193,16 @@ public:
         // Only a participating admission scan coalesces terminal completion
         // notifications. A direct permission probe must retry on its notification
         // even during publication, before the producer updates its epoch.
-        if (job.state == State::Unreadable) {
+        if (job.state == State::Unreadable || (job.state == State::Pending && !job.unavailable.empty())) {
             // One fresh reader per notification epoch, including one immediate
             // retry. Persistent I/O failure grants nothing, but is not a fact to
             // retain in the request's terminal scan or a producer to wait on.
-            if (job.read_retry == revision_) return {CheckpointAccess::Protected};
+            if (job.read_retry == revision_) {
+                if (job.state == State::Pending) return {CheckpointAccess::Pending};
+                CheckpointPermission result{CheckpointAccess::Protected};
+                result.unavailable = job.unavailable.empty() ? job.names : job.unavailable;
+                return result;
+            }
             job.read_retry = revision_;
             job.state = State::Queued;
             cv_.notify_one();
@@ -208,27 +220,24 @@ public:
         if (job.state != State::Ready) return {CheckpointAccess::Pending};
         CheckpointPermission result;
         result.guards.reserve(job.proofs.size());
-        for (const auto& proof : job.proofs) {
+        for (const auto& [victim, proof] : job.proofs) {
             auto guard = proof->try_guard_current();
             if (!guard) {
-                // Re-attest off-worker. A stale or absent generation will stay Pending
-                // awaiting an external notification, not wake itself back into verification.
+                // A writer can freeze a valid generation. Re-attest once; a
+                // second failed guard neither proves absence nor promises a producer.
                 if (job.guard_retry == revision_) {
-                    job.state = handler_ ? State::Pending : State::Protected;
-                    job.revision = revision_;
-                    if (!handler_) {
-                        // Oracle-only jobs have one proof per name in guard order.
-                        job.terminal_epoch = terminal_epoch_locked();
-                        job.denied = {job.names[result.guards.size()]};
-                        result.denied = job.denied;
-                    }
+                    job.state = State::Unreadable;
+                    job.read_retry = revision_;
+                    job.unavailable = {job.names[victim]};
+                    result.unavailable = job.unavailable;
+                    cv_.notify_one(); // drop this unspendable pin off-worker
                 } else {
                     job.guard_retry = revision_;
                     job.state = State::Queued;
                     cv_.notify_one();
                 }
                 result.guards.clear();
-                result.access = job.state == State::Protected ? CheckpointAccess::Protected : CheckpointAccess::Pending;
+                result.access = job.state == State::Unreadable ? CheckpointAccess::Protected : CheckpointAccess::Pending;
                 return result;
             }
             result.guards.push_back(std::move(guard));
@@ -285,27 +294,27 @@ private:
         ++revision_;
         cv_.notify_one();
     }
-    enum class Verification { Covered, Rejected, Unreadable };
-    Verification verify(ReclaimableSessionProof& proof, const DurableLimits& limits) const noexcept {
+    ProofStatus verify(ReclaimableSessionProof& proof, const DurableLimits& limits) const noexcept {
         // Reader/codec exceptions describe the victim's generation, not the incoming
         // import or export. A corrupt victim must never quarantine a healthy target.
         try {
-            if (validate_(proof, limits) && proof.attest()) return Verification::Covered;
-        } catch (const std::system_error& error) {
-            if (error.code() == std::errc::resource_unavailable_try_again)
-                return Verification::Unreadable;
+            const auto read = validate_(proof, limits);
+            return read == ProofStatus::Available ? proof.attest() : read;
+        } catch (const std::system_error&) {
+            return ProofStatus::Transient;
+        } catch (const std::bad_alloc&) {
+            return ProofStatus::Transient;
         } catch (...) {}
         const auto reader = proof.reader();
-        return reader && reader->failure_reason() == DurableReason::IoUnavailable
-            ? Verification::Unreadable : Verification::Rejected;
+        return reader ? failed_proof(reader->failure_reason()) : ProofStatus::Rejected;
     }
     static bool settled(const PressureCheckpointVictim& v) noexcept {
         return v.outcome == PressureCheckpointOutcome::Settled ||
                (v.outcome == PressureCheckpointOutcome::Abandoned && v.reason != DurableReason::None);
     }
     State resolve(const Names& names, const std::shared_ptr<PressureCheckpointHandler>& handler,
-                 const std::shared_ptr<const ReclaimableSessionOracle>& oracle, Proofs& out,
-                 Names& denied) {
+                 const std::shared_ptr<const ReclaimableSessionOracle>& oracle, std::vector<HeldProof>& out,
+                 Names& denied, Names& unavailable) {
         std::vector<PressureCheckpointVictim> victims;
         victims.reserve(names.size());
         for (const auto& name : names)
@@ -313,33 +322,33 @@ private:
         if (handler) handler->save_before_eviction(victims);
         else for (auto& victim : victims) victim.outcome = PressureCheckpointOutcome::Settled;
         bool pending = !std::ranges::all_of(victims, settled);
-        bool unreadable = false;
         for (std::size_t i = 0; i < victims.size(); ++i) {
             if (victims[i].outcome != PressureCheckpointOutcome::Settled) continue;
             const bool terminal = !handler || !oracle || victims[i].reason != DurableReason::None;
-            auto proof = oracle ? oracle->pin_recoverable(names[i].digest, names[i].tag) : nullptr;
-            const auto verification = proof ? verify(*proof, proof->limits()) : Verification::Rejected;
-            if (verification != Verification::Covered) {
+            auto found = oracle ? oracle->pin_recoverable(names[i].digest, names[i].tag) : ProofLookup{};
+            const auto verification = found.status == ProofStatus::Available ?
+                verify(*found.proof, found.proof->limits()) : found.status;
+            if (verification != ProofStatus::Available) {
                 // Invalidation can start a quota-limited replacement before it returns.
-                proof.reset();
+                found.proof.reset();
                 out.clear();
                 // A terminal refusal is not permission, nor a promise of a later save.
                 // Independently proved current bytes can supersede it; otherwise reject
                 // this plan rather than parking resident work on a nonexistent producer.
-                if (verification == Verification::Unreadable) {
-                    unreadable = true;
+                if (verification == ProofStatus::Transient) {
+                    unavailable.push_back(names[i]);
                 } else if (terminal ||
                            handler->invalidate_saved(names[i].digest, names[i].tag) != PressureCheckpointOutcome::Pending) {
                     denied.push_back(names[i]);
                 } else {
                     pending = true;
                 }
-            } else if (!pending && !unreadable && denied.empty()) {
-                out.push_back(std::move(proof));
+            } else if (!pending && unavailable.empty() && denied.empty()) {
+                out.push_back({i, std::move(found.proof)});
             }
         }
-        return !denied.empty() ? State::Protected : unreadable ? State::Unreadable :
-               pending ? State::Pending : State::Ready;
+        return !denied.empty() ? State::Protected : pending ? State::Pending :
+               !unavailable.empty() ? State::Unreadable : State::Ready;
     }
     void run() noexcept {
         std::unique_lock lock(mutex_);
@@ -347,7 +356,12 @@ private:
             std::shared_ptr<Job> job;
             cv_.wait(lock, [&] {
                 if (stopping_ || retired_) return true;
-                for (auto& j : jobs_) if (j->state == State::Queued) { job = j; return true; }
+                for (auto& j : jobs_) {
+                    if (j->state == State::Queued || (j->state == State::Unreadable && !j->proofs.empty())) {
+                        job = j;
+                        return true;
+                    }
+                }
                 return false;
             });
             if (retired_) {
@@ -358,26 +372,35 @@ private:
                 continue;
             }
             if (stopping_) return;
+            auto proofs = std::move(job->proofs);
+            if (job->state == State::Unreadable) {
+                lock.unlock();
+                proofs.clear();
+                job.reset();
+                lock.lock();
+                continue;
+            }
             job->state = State::Running;
             job->revision = revision_;
             job->terminal_epoch = terminal_epoch_locked();
             auto handler = handler_;
             auto oracle = oracle_;
-            auto proofs = std::move(job->proofs);
-            Names denied;
+            Names denied, unavailable;
             lock.unlock();
             proofs.clear(); // a failed current guard must not keep the previous attempt pinned
-            auto verdict = handler ? State::Pending : State::Protected;
-            try { verdict = resolve(job->names, handler, oracle, proofs, denied); } catch (...) {}
+            auto verdict = State::Unreadable;
+            try { verdict = resolve(job->names, handler, oracle, proofs, denied, unavailable); } catch (...) {}
             if (verdict != State::Ready) proofs.clear();
             lock.lock();
             const bool live = std::ranges::find(jobs_, job) != jobs_.end();
             if (live) {
                 job->proofs.swap(proofs);
                 job->denied.swap(denied);
+                job->unavailable.swap(unavailable);
                 job->state = verdict;
             }
-            const bool wake = live && (verdict != State::Pending || job->revision != revision_);
+            const bool wake = live && (verdict != State::Pending || job->revision != revision_ ||
+                                       (!job->unavailable.empty() && job->read_retry != revision_));
             lock.unlock();
             if (wake) wake_();
             proofs.clear();

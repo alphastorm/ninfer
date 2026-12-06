@@ -1808,20 +1808,33 @@ public:
             return result;
         };
         bool permission_pending = false;
+        bool pass_only = false;
         const auto authorize = [&](std::span<const Handle> handles) {
             auto permission = permit(handles, remember_denials);
             permission_pending = permission.access == CheckpointAccess::Pending;
-            if (replan.assess && !permission.denied.empty()) {
-                if (remember_denials && denials == &local_denials)
-                    denials = &denied_scans_[cursor.rights.request];
+            if (replan.assess && (!permission.denied.empty() || !permission.unavailable.empty())) {
+                // A spent read budget excludes the exact victim for this pass
+                // only. Try another placement or a settlement which clears it.
+                if (!permission.unavailable.empty() && !pass_only) {
+                    if (denials != &local_denials) local_denials = *denials;
+                    denials = &local_denials;
+                    pass_only = true;
+                }
+                auto* retained = remember_denials && !permission.denied.empty()
+                    ? &denied_scans_[cursor.rights.request] : nullptr;
+                if (retained && !pass_only) denials = retained;
                 // Use the live catalog's verifier identity, including any native
                 // publication witness. The quote needs only the affected owners.
                 std::vector<CheckpointVictim> names;
                 std::vector<OwnerToken> origins;
                 named_access(handles, true, &names, {}, {}, &origins);
                 for (std::size_t i = 0; i < names.size(); ++i) {
-                    if (std::ranges::find(permission.denied, names[i]) != permission.denied.end())
+                    if (std::ranges::find(permission.denied, names[i]) != permission.denied.end()) {
+                        if (retained && retained != denials) retained->insert(origins[i]);
                         denials->insert(origins[i]);
+                    } else if (std::ranges::find(permission.unavailable, names[i]) != permission.unavailable.end()) {
+                        denials->insert(origins[i]);
+                    }
                 }
             }
             return permission;
@@ -2326,7 +2339,7 @@ public:
                 }
                 if (*progress != ReclaimProgress::Protected) return *progress;
                 denied = true;
-                if (prior == denials->size()) return terminal(ReclaimProgress::Protected);
+                if (prior == denials->size()) break;
             }
             protected_named |= denied;
         }

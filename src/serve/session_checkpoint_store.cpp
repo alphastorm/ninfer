@@ -767,7 +767,7 @@ public:
         }
         // Only this exact candidate gained proof. Unselected failed publications
         // retain their scratch provenance until they are reclaimed.
-        if (uncertain_pointers.erase(key)) ++catalog.proof_changes;
+        if (scratch_generations.erase(key)) ++catalog.proof_changes;
         return Selection{at->second, std::move(dir)};
     }
 
@@ -903,6 +903,11 @@ public:
                 } else if (generation_name(name) && !uncertain) {
                     const bool selected = current && current->publication->current.name == name;
                     if (selected && digest == protected_digest) continue;
+                    if (!selected && scratch_generations.contains(pin_key(digest, name))) {
+                        // Private cleanup may already have unlinked its manifest.
+                        out.candidates.push_back({Kind::Staging, digest, name, bytes, 0});
+                        continue;
+                    }
                     try {
                         const auto manifest = read_manifest(dir, options, identity, digest, name);
                         const auto kind = !selected ? Kind::Stale
@@ -941,7 +946,7 @@ public:
             const auto generations = session.directory("generations");
             const auto live = confirmed_current(candidate.digest, session);
             const auto key = pin_key(candidate.digest, candidate.name);
-            const bool scratch = candidate.kind == Kind::Staging || uncertain_pointers.contains(key);
+            const bool scratch = candidate.kind == Kind::Staging;
             const auto tomb_name = scratch ? ".staging-" + nonce() : nonce();
             if (live && live->publication->current.name == candidate.name) {
                 if (candidate.kind < Kind::ShortCurrent ||
@@ -951,7 +956,7 @@ public:
                 (void)tombstones.remove_tree(tomb_name + "-current", &mutation.reclaimed);
             }
             generations.rename(candidate.name, tombstones, tomb_name, false);
-            uncertain_pointers.erase(key);
+            scratch_generations.erase(key);
             publications.erase(key);
             ++revision;
             generations.sync();
@@ -1008,7 +1013,7 @@ public:
     const std::shared_ptr<runtime::ContinuationCheckpointReadQueue> queue;
     CheckpointTerminalSignal terminal;
     Catalog catalog{terminal};
-    std::set<std::string> uncertain_pointers;
+    std::set<std::string> scratch_generations;
     std::unordered_map<std::string, std::shared_ptr<Publication>> publications;
     std::string writing_digest, writing_name;
     std::uint64_t revision = 0;
@@ -1040,24 +1045,26 @@ public:
     const runtime::DurableLimits& limits() const noexcept override { return owner_->options.limits; }
     const runtime::RuntimeFingerprintV2& fingerprint() const noexcept override { return owner_->identity.runtime(); }
 
-    bool attest() noexcept override {
+    runtime::ProofStatus attest() noexcept override {
+        using Status = runtime::ProofStatus;
         attested_.store(false);
         try {
             std::lock_guard lock(owner_->catalog);
-            if (!owner_->is_current(*generation_) || !reader_->attest_index()) return false;
+            if (!owner_->is_current(*generation_)) return Status::Rejected;
+            if (!reader_->attest_index()) return runtime::failed_proof(reader_->failure_reason());
             const auto manifest = read_manifest(generation_->dir, owner_->options, owner_->identity,
                                                 generation_->digest, generation_->publication->current.name);
             if (!manifest.authenticated || manifest.replay_only || manifest.tag != tag_ ||
                 manifest.engine.payload_bytes != stats_.payload_bytes ||
                 manifest.engine.frontier_tokens != stats_.frontier_tokens ||
                 manifest.engine.restored_tokens != stats_.restored_tokens)
-                return false;
+                return Status::Rejected;
             const auto index = std::find_if(manifest.files.begin(), manifest.files.end(),
                                             [](const auto& f) { return f.path == kIndex; });
-            if (index == manifest.files.end() || reader_->file_descriptor(kIndex) != *index) return false;
+            if (index == manifest.files.end() || reader_->file_descriptor(kIndex) != *index) return Status::Rejected;
             attested_.store(true, std::memory_order_release);
-            return true;
-        } catch (...) { return false; }
+            return Status::Available;
+        } catch (...) { return runtime::failed_proof(active_reason()); }
     }
     runtime::CurrentGenerationGuard try_guard_current() const noexcept override {
         if (!attested_.load(std::memory_order_acquire) || !generation_->acquire()) return {};
@@ -1113,6 +1120,7 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
     Impl::StorageMutation mutation{store.terminal};
     std::optional<DurableDirectory> session, generations;
     std::string name, staging, temporary;
+    decltype(store.scratch_generations) scratch;
     bool owns_save = false, staged = false, renamed = false, pointer_attempted = false;
     const auto cleanup = [&] {
         if (!owns_save) return;
@@ -1121,7 +1129,20 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
             try { (void)dir.remove_tree(path); } catch (...) {}
         };
         if (staged && !renamed) remove(*generations, staging);
-        if (renamed && !pointer_attempted) remove(*generations, name);
+        if (renamed && !pointer_attempted) {
+            std::uint64_t removed = 0;
+            try {
+                (void)generations->remove_tree(name, &removed);
+                mutation.retained = 0;
+            } catch (...) {
+                mutation.retained -= removed;
+                // A failed sync can follow the final rmdir. Don't leak a key
+                // for an absent name, but fail closed if stat itself fails.
+                bool remains = true;
+                try { remains = generations->entry(name).has_value(); } catch (...) {}
+                if (remains) store.scratch_generations.merge(scratch);
+            }
+        }
         if (session) remove(*session, temporary);
         store.writing_digest.clear();
         store.writing_name.clear();
@@ -1226,14 +1247,16 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
                 result.pinned_quota = pinned_quota;
                 refuse(Reason::Quota, "checkpoint storage quota refused");
             }
+            // Reserve provenance before the output loses its staging name.
+            scratch.emplace(pin_key(digest, name));
             generations->rename(staging, *generations, name, false);
             renamed = true;
+            mutation.retained = incoming;
             generations->sync();
             plan_revision = store.revision;
         }
-        // Preallocate success and uncertain-rename bookkeeping before the epoch gate.
+        // Preallocate the success response before the epoch gate.
         result.generation = name;
-        decltype(store.uncertain_pointers) uncertain{pin_key(digest, name)};
         bool invoked = false, ack = false;
         Reason failure = Reason::None;
         const auto publication = publish(std::move(exported.captured_epoch), [&] {
@@ -1280,10 +1303,7 @@ SessionCheckpointSaveResult SessionCheckpointStore::save(const OpenAIResponseSto
                 ack = true;
             } catch (...) {
                 failure = active_reason();
-                if (pointer_attempted) {
-                    store.uncertain_pointers.merge(uncertain);
-                    mutation.retained = incoming;
-                }
+                if (pointer_attempted) store.scratch_generations.merge(scratch);
                 store.failed_rename(*session, previous, prior, pointer_attempted);
             }
             return ack;
@@ -1453,16 +1473,17 @@ void SessionCheckpointStore::quarantine(const SessionCheckpointVersion& version,
     } catch (...) {}
 }
 
-std::unique_ptr<runtime::ReclaimableSessionProof>
+runtime::ProofLookup
 SessionCheckpointStore::pin_recoverable(std::string_view digest, std::string_view tag) const noexcept {
     try {
         auto loaded = load(digest, tag);
-        if (loaded.native_coverage(tag) != Reason::None) return {};
+        if (const auto reason = loaded.native_coverage(tag); reason != Reason::None)
+            return {runtime::failed_proof(reason)};
         auto& found = *loaded.checkpoint;
-        return std::make_unique<Proof>(impl_, found.version.generation_,
+        return {runtime::ProofStatus::Available, std::make_unique<Proof>(impl_, found.version.generation_,
             std::static_pointer_cast<const DirectoryReader>(found.engine), found.expected_engine,
-            std::move(found.responses.latest_response_id));
-    } catch (...) { return {}; }
+            std::move(found.responses.latest_response_id))};
+    } catch (...) { return {runtime::failed_proof(active_reason())}; }
 }
 
 void SessionCheckpointStore::collect_garbage() const {

@@ -568,7 +568,7 @@ struct Proof : ReclaimableSessionProof {
     const DurableCheckpointStats& expected_stats() const noexcept override { return stats; }
     const DurableLimits& limits() const noexcept override { return bound; }
     const RuntimeFingerprintV2& fingerprint() const noexcept override { return identity; }
-    bool attest() noexcept override { return evidence->valid; }
+    ProofStatus attest() noexcept override { return evidence->valid ? ProofStatus::Available : ProofStatus::Rejected; }
     CurrentGenerationGuard try_guard_current() const noexcept override {
         if (digest == "b" && !evidence->current) return {};
         evidence->order.push_back(digest);
@@ -588,18 +588,17 @@ void cancelled_pressure_releases_generation() {
             const PinnedStore& store;
             ~Pinned() override { store.retired_on = std::this_thread::get_id(); store.unpinned.release(); }
         };
-        std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view,
-                                                                 std::string_view) const noexcept override {
+        ProofLookup pin_recoverable(std::string_view, std::string_view) const noexcept override {
             auto proof = std::make_unique<Pinned>(*this);
             proof->evidence = std::make_shared<Evidence>();
-            return proof;
+            return {ProofStatus::Available, std::move(proof)};
         }
     };
     auto store = std::make_shared<PinnedStore>();
     std::binary_semaphore reading{0}, resume{0}, ready{0};
     CheckpointPressure pressure([&](auto&, const auto&) {
         reading.release();
-        return resume.try_acquire_for(2s);
+        return resume.try_acquire_for(2s) ? ProofStatus::Available : ProofStatus::Rejected;
     }, [&] { ready.release(); });
     pressure.oracle(store);
     Fixture f(0);
@@ -633,12 +632,11 @@ void cancelled_pressure_releases_generation() {
 }
 struct Oracle final : ReclaimableSessionOracle {
     std::shared_ptr<Evidence> evidence = std::make_shared<Evidence>();
-    std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view digest,
-                                                             std::string_view) const noexcept override {
+    ProofLookup pin_recoverable(std::string_view digest, std::string_view) const noexcept override {
         auto p = std::make_unique<Proof>();
         p->evidence = evidence;
         p->digest = digest;
-        return p;
+        return {ProofStatus::Available, std::move(p)};
     }
 };
 
@@ -654,12 +652,11 @@ void rejected_proof_releases_quota_before_retry() {
         mutable std::atomic<unsigned> pins{0};
         std::binary_semaphore retried{0};
         bool replaced = false;
-        std::unique_ptr<ReclaimableSessionProof> pin_recoverable(std::string_view digest,
-                                                                 std::string_view) const noexcept override {
+        ProofLookup pin_recoverable(std::string_view digest, std::string_view) const noexcept override {
             auto p = std::make_unique<Reader>(*this);
             p->digest = digest;
             p->evidence = generation;
-            return p;
+            return {ProofStatus::Available, std::move(p)};
         }
         void save_before_eviction(std::span<PressureCheckpointVictim> victims) noexcept override {
             for (auto& v : victims) v.outcome = PressureCheckpointOutcome::Settled;
@@ -675,7 +672,8 @@ void rejected_proof_releases_quota_before_retry() {
     auto store = std::make_shared<Store>();
     std::binary_semaphore ready{0};
     CheckpointPressure pressure([&](auto& proof, const auto&) {
-        return static_cast<Proof&>(proof).digest == "a" || store->generation->current.load();
+        return static_cast<Proof&>(proof).digest == "a" || store->generation->current.load()
+            ? ProofStatus::Available : ProofStatus::Rejected;
     }, [&] { ready.release(); });
     pressure.handler(store);
     pressure.oracle(store);
@@ -713,7 +711,7 @@ void bounded_pressure_loss() {
         }
     };
     auto handler = std::make_shared<Handler>();
-    CheckpointPressure pressure([](auto&, const auto&) { return false; }, [] {});
+    CheckpointPressure pressure([](auto&, const auto&) { return ProofStatus::Rejected; }, [] {});
     pressure.handler(handler);
     Fixture f(0);
     f.cache.pressure = &pressure;
@@ -785,7 +783,7 @@ void export_space_guards() {
     auto oracle = std::make_shared<Oracle>();
     CheckpointPressure pressure([&](auto&, const auto&) {
         if (!oracle->evidence->valid) throw std::runtime_error("victim checksum mismatch");
-        return true;
+        return ProofStatus::Available;
     }, [] {});
     pressure.oracle(oracle);
     SpaceWorker worker{&pressure};
@@ -836,7 +834,7 @@ void guarded_pressure() {
     const auto worker = std::this_thread::get_id();
     CheckpointPressure pressure([&](auto&, const auto&) {
         if (!oracle->evidence->valid) throw std::runtime_error("obsolete victim index");
-        return std::this_thread::get_id() != worker;
+        return std::this_thread::get_id() != worker ? ProofStatus::Available : ProofStatus::Rejected;
     }, [&] { wake.release(); });
     pressure.handler(handler);
     pressure.oracle(oracle);
@@ -903,6 +901,19 @@ void guarded_pressure() {
     require(pressure.permit(plan).access == CheckpointAccess::Pending && wake.try_acquire_for(2s) &&
             pressure.permit(plan).access == CheckpointAccess::Protected,
             "an unsuccessful oracle-only consultation deferred without a save producer");
+    oracle->evidence->valid = true;
+    oracle->evidence->current = false;
+    pressure.notified();
+    require(!pressure.permit(plan) && wake.try_acquire_for(2s) &&
+            !pressure.permit(plan) && wake.try_acquire_for(2s), "guard failure got no off-worker recheck");
+    const auto busy = pressure.permit(plan);
+    require(busy.access == CheckpointAccess::Protected && busy.denied.empty() &&
+            busy.unavailable.size() == 1 && busy.unavailable[0].digest == "b" && !oracle->evidence->held,
+            "second guard failure denied an endpoint, leaked a guard or invented a producer");
+    oracle->evidence->current = true;
+    pressure.notified();
+    require(!pressure.permit(plan) && wake.try_acquire_for(2s) && pressure.permit(plan).guards.size() == 2,
+            "ordinary wake did not recover a temporarily frozen current generation");
 }
 } // namespace
 
