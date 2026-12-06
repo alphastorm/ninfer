@@ -9,14 +9,20 @@
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ninfer::serve {
+
+struct SessionCheckpointBindings;
+struct OpenAIResponseStoreSnapshot;
+class CheckpointDAG;
 
 struct OpenAIResponseContextNode {
     std::shared_ptr<const OpenAIResponseContextNode> parent;
@@ -56,16 +62,46 @@ public:
     void put(StoredOpenAIResponse response);
     bool erase_for_session(const std::string& id, const std::optional<std::string>& session);
 
+    // Installed before HTTP admission; callbacks are never invoked under the DAG mutex.
+    void bind_checkpoints(SessionCheckpointBindings&);
+    void observe_publications(std::function<void()> changed) { changed_ = std::move(changed); }
+    using Restore = std::function<void(std::string_view, std::optional<std::string_view>)>;
+    void on_miss(Restore restore) { restore_ = std::move(restore); }
+    void restore_if_empty(const std::optional<std::string>& session);
+    std::shared_ptr<const StoredOpenAIResponse> find_or_restore(const std::string& id,
+                                                               const std::optional<std::string>& session);
+    void begin_publication(const std::string& session, const std::string& id);
+    void end_publication(const std::string& session, const std::string& id) noexcept;
+
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] std::size_t bytes() const;
 
 private:
+    friend class CheckpointDAG;
+    [[nodiscard]] bool has_session(std::string_view session) const;
     struct Entry {
         std::shared_ptr<const StoredOpenAIResponse> response;
         std::list<std::string>::iterator lru;
         std::size_t envelope_bytes = 0;
+        bool live = true, replay_only = false;
+        std::uint64_t engine_order = 0;
     };
 
+    struct Revision {
+        std::uint64_t version = 0;
+        std::size_t guards = 0;
+        std::unordered_set<std::string> publishing;
+    };
+    void prune_locked(const std::string& session);
+    void changed_locked(const StoredOpenAIResponse&);
+    const Entry* latest_locked(std::string_view) const;
+    std::optional<OpenAIResponseStoreSnapshot> snapshot_locked(std::string_view) const;
+    void insert_locked(std::shared_ptr<const StoredOpenAIResponse>, std::size_t, bool live = true,
+                       bool replay_only = false, std::uint64_t historical_engine_order = 0);
+    void swap_records(OpenAIResponsesStore&) noexcept;
+    std::unordered_map<std::string, Revision> revisions_;
+    std::function<void()> changed_;
+    Restore restore_;
     void retain_context_locked(const OpenAIResponseContext& context);
     void release_context_locked(const OpenAIResponseContext& context);
     void erase_locked(const std::string& id);

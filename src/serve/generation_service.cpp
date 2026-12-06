@@ -1,4 +1,5 @@
 #include "serve/generation_service.h"
+#include "runtime/contract/durable_engine_api.h"
 #include "serve/client_identity.h"
 
 #include "product/media_acquire/acquire.h"
@@ -377,7 +378,7 @@ GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) cons
 std::function<bool()>
 GenerationService::preparation_cancellation(std::function<bool()> external) const {
     return [this, external = std::move(external)] {
-        if (!engine_->is_available())
+        if (draining_.load() || !engine_->is_available())
             throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable");
         return external && external();
     };
@@ -387,14 +388,15 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
                                            GenerationConsumerMode consumer_mode,
                                            ninfer::GenerationObservationOptions observation,
                                            std::function<bool()> is_cancelled,
-                                           ContextCacheHints context_cache) const {
+                                           ContextCacheHints context_cache,
+                                           std::unique_ptr<ResponsePublication> publication) const {
     apply_client_identity_cache_hints(request, !options_.api_key.empty(), context_cache);
     context_cache.shared_reuse_scope = principal_reuse_scope_;
     return prepare_impl(request, consumer_mode, std::move(observation), std::move(is_cancelled),
                         std::move(context_cache),
                         options_.launch.engine.context_cache.enabled ? CacheParticipation::ReadWrite
                                                                      : CacheParticipation::Disabled,
-                        DeadlinePolicy::ClientPendingTimeout);
+                        DeadlinePolicy::ClientPendingTimeout, std::move(publication));
 }
 
 PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request,
@@ -403,9 +405,11 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                                                 std::function<bool()> is_cancelled,
                                                 ContextCacheHints context_cache,
                                                 CacheParticipation cache_participation,
-                                                DeadlinePolicy deadline_policy) const {
+                                                DeadlinePolicy deadline_policy,
+                                                std::unique_ptr<ResponsePublication> publication) const {
     is_cancelled = preparation_cancellation(std::move(is_cancelled));
     PreparedRequest prepared;
+    prepared.publication = std::move(publication);
     prepared.constraint_param = request.constraint_param;
     for (const auto& tool : request.tools) prepared.tool_schema_params.push_back(tool.schema_param);
     const PromptOptionInputs semantics = collect_prompt_options(request, options_);
@@ -449,6 +453,8 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             .cancellation = CancellationView(is_cancelled),
         };
         ninfer::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
+        if (prepared.publication)
+            runtime::CheckpointEngineAccess::set_checkpoint_tag(prompt, prepared.publication->tag());
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
         prepared.enable_thinking = prompt.summary().thinking_enabled;
         if (!prepared.enable_thinking) { prepared.thinking_budget.reset(); }
@@ -470,6 +476,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                                                   ? ninfer::OutputConsumerMode::Streaming
                                                   : ninfer::OutputConsumerMode::Aggregate,
                                               std::move(observation), prepared.lifetime->deadline);
+        if (prepared.publication) prepared.publication->submitted(prepared.generation);
         prepared.sampling   = prepared.generation.resolved_sampling();
     } catch (const ApiException&) { throw; } catch (const ninfer::RequestError& exception) {
         throw_request_error(exception, request.constraint_param, prepared.tool_schema_params);
@@ -516,7 +523,9 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
 void GenerationService::wait_for_admission(PreparedRequest& prepared,
                                            std::function<bool()> is_cancelled) const {
     try {
-        prepared.generation.wait_for_admission(ninfer::CancellationView(is_cancelled));
+        prepared.generation.wait_for_admission(ninfer::CancellationView([&] {
+            return draining_.load() || (is_cancelled && is_cancelled());
+        }));
     } catch (const ninfer::RequestError& exception) {
         throw_request_error(exception, prepared.constraint_param, prepared.tool_schema_params);
     }
@@ -528,10 +537,10 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     if (sink != nullptr) { output_sink = std::make_unique<ServiceOutputSink>(*sink); }
     ninfer::OutputSink* public_sink = output_sink.get();
     ninfer::CancellationView cancellation;
-    if (is_cancelled || sink != nullptr) {
+    if (is_cancelled || sink != nullptr || checkpoints_) {
         cancellation = ninfer::CancellationView(
-            [external = std::move(is_cancelled), sink, observed = output_sink.get()]() {
-                return (observed && observed->disconnected()) || (external && external()) ||
+            [this, external = std::move(is_cancelled), sink, observed = output_sink.get()]() {
+                return draining_.load() || (observed && observed->disconnected()) || (external && external()) ||
                        (sink != nullptr && sink->is_cancelled && sink->is_cancelled());
             });
     }

@@ -508,7 +508,7 @@ server.stop_event = 'Global\NInfer-Serve-Stop-0123456789abcdef0123456789abcdef'
     }
 }
 
-void test_serve_durability_refused(const Files& files) {
+void test_serve_durability(const Files& files) {
     struct Setting {
         const char* flag;
         const char* cli_value;
@@ -528,23 +528,50 @@ void test_serve_durability_refused(const Files& files) {
         {"--no-session-checkpoint-pressure-save", nullptr, "server.checkpoints.pressure_save", "false"},
         {"--shutdown-report", "stop.json", "server.shutdown_report", "'stop.json'"},
     };
-    const auto expect_refusal = [](const std::vector<std::string>& args, std::string_view key) {
-        const auto error = rejection([&] { serve(args); });
-        require(error.find(key) != std::string::npos &&
-                    error.find("not available in this build") != std::string::npos,
-                "durability setting was not recognized and refused before startup");
-    };
+    const std::string key(32, 'k'), sha(64, 'a');
+    const std::vector<std::string> prerequisites{"ninfer-serve", "model.ninfer", "--api-key", key,
+        "--binary-sha256", sha, "--artifact-sha256", sha, "--config-sha256", sha,
+        "--host-cache-capacity", "1GiB"};
+    auto args = prerequisites;
+    std::string toml;
     for (const auto& setting : phase_b) {
-        std::vector<std::string> args{"ninfer-serve", setting.flag};
+        args.emplace_back(setting.flag);
         if (setting.cli_value) args.emplace_back(setting.cli_value);
-        expect_refusal(args, setting.key);
-        const auto config = files.write(std::string(setting.key) + " = " + setting.toml_value);
-        expect_refusal({"ninfer-serve", "--config", config.string()}, setting.key);
+        toml += std::string(setting.key) + " = " + setting.toml_value + "\n";
     }
+    auto from_file = prerequisites;
+    from_file.insert(from_file.end(), {"--config", files.write(toml).string()});
+    for (const auto& settings : {args, from_file}) {
+        const auto o = serve(settings);
+        require(o.checkpoint_directory.filename() == "state" && o.checkpoint_quota == 24ULL << 30 &&
+            o.checkpoint_staging_capacity == 256ULL << 20 && o.checkpoint_write_buffer_capacity == 6ULL << 30 &&
+            o.checkpoint_min_tokens == 0 && !o.checkpoint_autosave && o.checkpoint_require_origin_auth &&
+            !o.checkpoint_pressure_save && o.shutdown_report.filename() == "stop.json", "checkpoint options lost");
+    }
+    for (const auto& flag : {"--api-key", "--binary-sha256", "--config-sha256", "--artifact-sha256"}) {
+        auto missing = args;
+        auto it = std::find(missing.begin(), missing.end(), flag);
+        missing.erase(it, it+2);
+        require(rejection([&]{ serve(missing); }).find("server.checkpoints.directory") != std::string::npos,
+                "configured directory accepted missing prerequisite");
+    }
+    auto disabled = args;
+    disabled.emplace_back("--no-prefix-reuse");
+    require(rejection([&]{ serve(disabled); }).find("Host backing") != std::string::npos, "cache disabled");
+    auto zero = args;
+    *std::next(std::find(zero.begin(), zero.end(), "--host-cache-capacity")) = "0B";
+    require(rejection([&]{ serve(zero); }).find("Host backing") != std::string::npos, "zero Host budget");
+    auto short_key = args;
+    *std::next(std::find(short_key.begin(), short_key.end(), "--api-key")) = std::string(31, 'k');
+    require(rejection([&]{ serve(short_key); }).find("32 API key bytes") != std::string::npos, "short strict key");
+    auto no_root = prerequisites;
+    no_root.emplace_back("--session-checkpoint-require-origin-auth");
+    require(rejection([&]{ serve(no_root); }).find("requires a checkpoint directory") != std::string::npos,
+            "strict origin accepted without root");
     require(rejection([] {
                 serve({"ninfer-serve", "--session-checkpoint-quota-mib", "0"});
             }).find("expected an integer") != std::string::npos,
-            "phase B gate hid an invalid quota rather than validating its type and range");
+            "zero quota accepted");
 }
 
 void test_file_merge(const Files& files) {
@@ -839,7 +866,7 @@ int main() {
         test_memory_headroom(files);
         test_serve_api_key_file(files);
         test_serve_product_launch(files);
-        test_serve_durability_refused(files);
+        test_serve_durability(files);
         test_file_merge(files);
         test_file_errors_and_example(files);
         test_deployment(files);

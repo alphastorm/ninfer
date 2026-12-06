@@ -106,7 +106,6 @@ struct FieldSpec {
     std::string_view description;
     Scope scope            = Scope::Generation;
     ConfigurationUnit unit = ConfigurationUnit::None;
-    bool requires_durability = false;
 };
 
 struct DefaultValue {};

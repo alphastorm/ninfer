@@ -162,11 +162,11 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
 
     std::shared_ptr<const StoredOpenAIResponse> parent_record;
     if (request.previous_response_id) {
-        parent_record = store.get_for_session(*request.previous_response_id,
+        parent_record = store.find_or_restore(*request.previous_response_id,
                                                request.generation.client_session_sha256);
         if (!parent_record) { response_not_found(*request.previous_response_id); }
         resolved.parent = parent_record->context;
-    }
+    } else if (store_response) store.restore_if_empty(request.generation.client_session_sha256);
 
     const std::optional<bool> parent_preserve =
         parent_record ? parent_record->preserve_thinking : std::nullopt;
