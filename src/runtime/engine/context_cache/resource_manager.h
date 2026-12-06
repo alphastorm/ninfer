@@ -105,11 +105,11 @@ public:
         return quote;
     }
 
-    CheckpointPermission permit(std::span<const Handle> handles) const {
+    CheckpointPermission permit(std::span<const Handle> handles, bool admission_scan = false) const {
         std::vector<CheckpointVictim> names;
         const auto access = named_access(handles, can_prove_named(), &names);
         auto permission = access == CheckpointAccess::Granted && !names.empty()
-                              ? pressure->permit(std::move(names))
+                              ? pressure->permit(std::move(names), admission_scan)
                               : CheckpointPermission{access};
         if (permission.access == CheckpointAccess::Pending) waiting_for_checkpoint = true;
         return permission;
@@ -1802,7 +1802,7 @@ public:
         };
         bool permission_pending = false;
         const auto authorize = [&](std::span<const Handle> handles) {
-            auto permission = permit(handles);
+            auto permission = permit(handles, remember_denials);
             permission_pending = permission.access == CheckpointAccess::Pending;
             if (!permission.denied.empty()) {
                 if (remember_denials && denials == &local_denials)

@@ -152,7 +152,7 @@ public:
         return true;
     }
 
-    CheckpointPermission permit(Names names) {
+    CheckpointPermission permit(Names names, bool admission_scan = false) {
         if (names.empty()) return {};
         const auto unprovable = [&] {
             CheckpointPermission result{CheckpointAccess::Protected};
@@ -181,7 +181,11 @@ public:
         });
         if (waiter == job.waiters.end()) job.waiters.push_back(*selection_);
         else waiter->pass = selection_->pass;
-        if ((job.state == State::Pending && job.revision != revision_) ||
+        // Only a participating admission scan coalesces terminal completion
+        // notifications. A direct permission probe must retry on its notification
+        // even during publication, before the producer updates its epoch.
+        if ((job.revision != revision_ && (job.state == State::Pending ||
+                                           (!admission_scan && job.state == State::Protected))) ||
             (job.state == State::Protected && job.terminal_epoch != terminal_epoch_locked())) {
             job.state = State::Queued;
             cv_.notify_one();
