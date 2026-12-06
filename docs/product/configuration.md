@@ -7,10 +7,9 @@ directory. Upstream spellings are canonical; replaced fork spellings are not ali
 native RTX 4090 and RTX 3090 releases still use their shipped fork's configuration.
 
 The tables cover the shipped RTX 5090 product arguments, the arguments added by the launchers,
-and the remaining fork server options in the configuration union. **Phase A is for bring-up**:
-leave out every Phase B setting, including explicit `false` and `0`. A valid Phase B assignment
-from either source fails startup with `<key>: not available in this build`, before the artifact
-or key file is opened. The public deployment requires Phase B.
+and the remaining fork server options in the configuration union. Durable sessions are opt-in:
+set `server.checkpoints.directory` to enable checkpoint save, restore and synchronous final save.
+Without a directory Responses storage remains process-local and checkpoint routes return 503.
 
 ## Process, listener and identity
 

@@ -139,33 +139,29 @@ constexpr FieldSpec kFields[] = {
     {Field::ResponseSize, "server.responses.max_size", "--response-store-max-size", "", "SIZE",
      "Responses store capacity (256MiB).", Scope::Serve, ConfigurationUnit::Bytes},
     {Field::CheckpointDirectory, "server.checkpoints.directory", "--session-checkpoint-dir", "",
-     "DIR", "Durable session checkpoint store directory.", Scope::Serve, ConfigurationUnit::None,
-     true},
+     "DIR", "Durable session checkpoint store directory.", Scope::Serve},
     {Field::CheckpointQuota, "server.checkpoints.quota", "--session-checkpoint-quota-mib", "", "N",
-     "Positive disk quota in MiB.", Scope::Serve, ConfigurationUnit::Bytes, true},
+     "Positive disk quota in MiB.", Scope::Serve, ConfigurationUnit::Bytes},
     {Field::CheckpointStagingCapacity, "server.checkpoints.staging_capacity",
      "--session-checkpoint-staging-mib", "", "N", "Positive staging capacity in MiB.", Scope::Serve,
-     ConfigurationUnit::Bytes, true},
+     ConfigurationUnit::Bytes},
     {Field::CheckpointWriteBufferCapacity, "server.checkpoints.write_buffer_capacity",
      "--session-checkpoint-write-buffer-mib", "", "N", "Positive write buffer capacity in MiB.",
-     Scope::Serve, ConfigurationUnit::Bytes, true},
+     Scope::Serve, ConfigurationUnit::Bytes},
     {Field::CheckpointMinTokens, "server.checkpoints.min_tokens", "--session-checkpoint-min-tokens",
      "", "N", "Minimum frontier length for an automatic checkpoint of a new session.",
-     Scope::Serve, ConfigurationUnit::None, true},
+     Scope::Serve},
     {Field::CheckpointAutosave, "server.checkpoints.autosave", "--session-checkpoint-autosave",
      "--no-session-checkpoint-autosave", "", "Save completed session turns automatically.",
-     Scope::Serve, ConfigurationUnit::None, true},
+     Scope::Serve},
     {Field::CheckpointRequireOriginAuth, "server.checkpoints.require_origin_auth",
      "--session-checkpoint-require-origin-auth", "--no-session-checkpoint-require-origin-auth", "",
-     "Require authenticated origin metadata on checkpoints.", Scope::Serve,
-     ConfigurationUnit::None, true},
+     "Require authenticated origin metadata on checkpoints.", Scope::Serve},
     {Field::CheckpointPressureSave, "server.checkpoints.pressure_save",
      "--session-checkpoint-pressure-save", "--no-session-checkpoint-pressure-save", "",
-     "Save checkpointable sessions before eviction under pressure.", Scope::Serve,
-     ConfigurationUnit::None, true},
+     "Save checkpointable sessions before eviction under pressure.", Scope::Serve},
     {Field::ShutdownReport, "server.shutdown_report", "--shutdown-report", "", "FILE",
-     "Write the final durable-save receipt on shutdown.", Scope::Serve, ConfigurationUnit::None,
-     true},
+     "Write the final durable-save receipt on shutdown.", Scope::Serve},
     {Field::LogLevel, "logging.level", "--log-level", "", "LEVEL",
      "trace/debug/info/warning/error/critical/off.", Scope::Common},
     {Field::StatsInterval, "logging.stats_interval", "--stats-interval", "", "DURATION",
@@ -484,9 +480,9 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::Messages:
     case Field::GrammarFile:
     case Field::JsonSchemaFile:
+        return text(value, true);
     case Field::CheckpointDirectory:
     case Field::ShutdownReport:
-        return text(value, true);
     case Field::SpecCostTable:
     case Field::SpecSaveCostTable:
     case Field::ApiKeyFile: {

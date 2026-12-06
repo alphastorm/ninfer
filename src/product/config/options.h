@@ -100,6 +100,15 @@ struct ServeOptions {
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;
     std::size_t response_store_max_records = kDefaultResponseStoreRecords;
     std::size_t response_store_max_bytes   = kDefaultResponseStoreBytes;
+    std::filesystem::path checkpoint_directory;
+    std::uint64_t checkpoint_quota = 64ULL << 30;
+    std::uint64_t checkpoint_staging_capacity = 256ULL << 20;
+    std::uint64_t checkpoint_write_buffer_capacity = 6ULL << 30;
+    std::uint32_t checkpoint_min_tokens = 32768;
+    bool checkpoint_autosave = true;
+    bool checkpoint_require_origin_auth = false;
+    bool checkpoint_pressure_save = true;
+    std::filesystem::path shutdown_report;
 };
 
 [[nodiscard]] CliOptions parse_cli_options(int argc, char** argv);

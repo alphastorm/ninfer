@@ -54,6 +54,7 @@ surfaces = {
     }),
     "AutomaticCheckpointQueue": ("automatic_checkpoint_queue", {
         "lifecycle and getters": "AutomaticCheckpointQueue ~AutomaticCheckpointQueue stopping allows_pressure_loss",
+        "sse_stop_insert": "guard_response_insert",
         "explicit_handoff": "published",
         "mixed_pinned_refusal": "save_before_eviction invalidate_saved",
         "orphan_retry and partial_unlink": "progress_changed",
@@ -66,11 +67,15 @@ surfaces = {
         "rejected_native_proof_reexports": "quarantine",
     }),
     "SessionCheckpointService": ("session_checkpoint_service", {
-        "lifecycle and getters": "SessionCheckpointService ~SessionCheckpointService terminal_revision allows_pressure_loss",
+        "lifecycle and getters": "SessionCheckpointService ~SessionCheckpointService terminal_revision allows_pressure_loss stopping",
+        "sse_stop_insert": "guard_response_insert",
         "confirmation_surface": "save status restore erase_response pin_recoverable",
         "terminal_revision and mutation_orders": "erase response_stored publication_changed storage_changed",
         "capacity_feedback and slot_revision": "engine_progress_changed save_before_eviction",
         "invalidate_full": "invalidate_saved",
+        "ingress_stop": "request_stop",
+        "eviction_before_ack and eviction_after_ack": "observe_responses",
+        "late_proof_detach": "detach",
         "shutdown_reconciles_eviction": "final_save",
     }),
 }

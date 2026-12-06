@@ -1561,6 +1561,7 @@ void service_admission(ServiceEdge event, const char* root, std::shared_ptr<cons
                 throw std::logic_error("restore of a missing response reached native import");
             },
             .response_stored = [](auto, auto) { throw std::logic_error("unexpected response publication"); },
+            .response_deleted = [](auto, auto) { throw std::logic_error("unexpected response deletion"); },
             .engine_progress = [&] { return core.durable_progress_.load(); },
             .notify_engine = [&] {
                 {

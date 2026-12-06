@@ -157,16 +157,20 @@ void AutomaticCheckpointQueue::completed_turn(std::string_view session, std::str
 void AutomaticCheckpointQueue::save_before_eviction(
     std::span<runtime::PressureCheckpointVictim> victims) noexcept {
     Lock lock(*this);
+    // A verifier can hold a copied handler past detach. After the Stop latch
+    // it must not consult even the Engine progress getter.
+    if (stopping_) {
+        for (auto& victim : victims) {
+            victim.outcome = Outcome::Settled;
+            victim.reason = Reason::Cancelled;
+        }
+        return;
+    }
     const auto now = now_();
     const auto progress = progress_();
     for (auto& victim : victims) {
         victim.outcome = Outcome::Pending;
         victim.reason = Reason::None;
-        if (stopping_) {
-            victim.outcome = Outcome::Settled;
-            victim.reason = Reason::Cancelled;
-            continue;
-        }
         if (victim.checkpoint_tag.empty()) {
             victim.outcome = Outcome::Settled;
             victim.reason = Reason::EmptyTag;

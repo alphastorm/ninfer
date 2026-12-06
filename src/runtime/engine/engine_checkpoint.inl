@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/engine/checkpoint_identity.h"
 #include "runtime/engine/checkpoint_space.h"
 
 namespace ninfer::runtime {
@@ -77,29 +78,21 @@ models::frontend::PreparedSessionKey checkpoint_scope(std::string_view name) {
 }
 } // namespace
 
+models::Architecture CheckpointEngineAccess::loaded_architecture(const Engine& engine) {
+    return engine.impl_->durable_core().instance_.architecture;
+}
+
 DurableNativeLayout CheckpointEngineAccess::checkpoint_layout(const Engine& engine) {
     return *engine.impl_->durable_core().instance_.session->checkpoint_layout();
 }
 
 DurableFrontendIdentity CheckpointEngineAccess::frontend_identity(const Engine& engine) {
-    const auto& f = engine.impl_->durable_core().instance_.frontend.loaded_identity();
-    return {f.template_sha256, f.tokenizer_sha256, f.resources_sha256, f.vision_preprocessing,
-            std::string(f.parser_codec), std::string(f.identity_codec)};
+    return checkpoint_frontend_identity(engine.impl_->durable_core().instance_.frontend.loaded_identity());
 }
 
 DurableEngineIdentity CheckpointEngineAccess::engine_identity(const Engine& engine) {
     (void)engine.impl_->durable_core();
-    const auto& o = engine.options();
-    const auto& pools = engine.description().context_pools;
-    const auto device = std::ranges::find(pools, ContextMemoryDomain::Device, &ContextPoolCapacity::domain);
-    if (device == pools.end() || device->rank != 0)
-        throw CheckpointError(Reason::UnsupportedCodec, "no local Device context pool");
-    return {o.max_context, device->capacity_bytes, kv_cache_profile_info(o.kv_cache).name,
-            linear_state_dtype_name(o.linear_state_dtype), o.max_concurrency, o.prefill_chunk,
-            product::speculative_backend_name(o.speculative.backend), o.speculative.draft_tokens,
-            product::speculative_length_policy_name(o.speculative.length_policy),
-            o.speculative.proposal_head == ProposalHead::Optimized ? "optimized" : "full",
-            o.enable_vision, o.use_cuda_graph, false};
+    return checkpoint_engine_identity(engine.options(), engine.description());
 }
 
 DurableSessionEpoch CheckpointEngineAccess::session_epoch(Engine& engine, std::string_view digest) {
@@ -152,6 +145,18 @@ void CheckpointEngineAccess::response_stored(Engine& e, std::string_view s, std:
 }
 void CheckpointEngineAccess::response_abandoned(Engine& e, std::string_view s, std::string_view t) noexcept {
     settle_response(e, s, t, false);
+}
+void CheckpointEngineAccess::response_deleted(Engine& engine, std::string_view digest, std::string_view tag) {
+    auto& core = engine.impl_->durable_core();
+    if (auto gate = core.sessions_.find(digest)) {
+        // Only the caller may wait for a pointer fsync. Worker publication
+        // commands try-lock this latch; none block the queued control command.
+        std::lock_guard publishing(gate->publication);
+        using Call = Engine::Impl::DurableCore::CheckpointCall;
+        core.checkpoint_call(Call::Control, [&] {
+            if (core.resources_.retire_name(*gate, tag)) core.checkpoint_wake();
+        });
+    }
 }
 
 DurablePublicationResult CheckpointEngineAccess::publish_export(Engine& engine,

@@ -1,6 +1,8 @@
 #include "fixtures/durable/file_faults.h"
 #include "fixtures/durable/saturated_reads.h"
 #include "runtime/resource_manager_fixture.h"
+#include "ninfer/engine.h"
+#include "serve/serving_checkpoints.h"
 #include "serve/session_checkpoint_service.h"
 
 #include <fcntl.h>
@@ -12,6 +14,8 @@
 using namespace durable_test;
 using State = rt::DurableExportState;
 using Import = rt::DurableImportState;
+
+namespace durable_test { void stop_ingress(std::shared_ptr<sv::SessionCheckpointService>); }
 
 // Arm on the coordinator thread after its save refusal, for the next JSON object
 // allocation (the loss receipt). No other thread's allocations are affected.
@@ -68,6 +72,7 @@ public:
                 return rt::DurablePrepareResult{rt::DurablePrepareState::Prepared, Reason::None, std::move(prepared)};
             },
             .response_stored = [&](auto, auto) { ++epoch; },
+            .response_deleted = [](auto, auto) {},
             .engine_progress = [&] { return epoch.load(); },
             .notify_engine = [] {},
             .snapshot = [&](std::string_view session) -> std::optional<sv::OpenAIResponseStoreSnapshot> {
@@ -2281,7 +2286,7 @@ void mixed_closure_trace(bool pending_first, bool stale_saved_peer) {
           "closure did not release both endpoints after both proofs became current");
 }
 
-void receipted_pressure_and_stop(bool stop) {
+void receipted_pressure_and_stop(bool stop, bool ingress = false) {
     Temp temp;
     sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
     Authority owner;
@@ -2321,12 +2326,17 @@ void receipted_pressure_and_stop(bool stop) {
         return;
     }
     bool no_new_loss = false, unused_revoked = false;
-    enumerating = [&] {
+    auto consume = [&] {
         rt::PressureCheckpointVictim victim{session, "resp-a"};
         service->save_before_eviction(std::span(&victim, 1));
         no_new_loss = victim.outcome == rt::PressureCheckpointOutcome::Settled && victim.reason == Reason::Cancelled;
         unused_revoked = endpoint.pending();
     };
+    if (ingress) {
+        stop_ingress(service);
+        consume(); // Before HTTP join, the Engine retire barrier, or final_save.
+        enumerating = [] {};
+    } else enumerating = consume;
     owner.refuse_export = [&](auto) {
         return endpoint.native.program.valid_checkpoint(endpoint.point) ? Reason::None : Reason::SessionNotIndexed;
     };
@@ -2334,6 +2344,187 @@ void receipted_pressure_and_stop(bool stop) {
     check(no_new_loss, "Stop exposed abandonment while enumerating its final saves");
     check(unused_revoked && saved && store.pin_recoverable(session, "resp-a").proof,
           "ready abandonment outlived Stop and lost the final native export");
+}
+
+void delete_named(bool replay) {
+    Temp tmp;
+    sv::SessionCheckpointStore store(store_options(tmp.path), identity(), std::make_shared<FileReadQueue>());
+    Authority owner;
+    auto b = owner.bind();
+    sv::OpenAIResponsesStore responses(4, 1U << 20);
+    responses.bind_checkpoints(b);
+    Fixture native{0};
+    rt::CheckpointSessions sessions;
+    auto gate = sessions.get(session);
+    auto put = [&](const char* id, unsigned token) {
+        const auto point = native.program.add({token}, {}, Role::Continuation);
+        native.cache.finished_candidate(native.publish(point), gate, id);
+        native.cache.resolve_candidate(session,id,true);
+        responses.put(record(session,id,native.next_order));
+        return point;
+    };
+    b.export_session = [&](auto,auto id,auto& writer,const auto&,auto) {
+        if (gate->tag != id || native.cache.export_points(*gate).empty())
+            return rt::DurableExportResult{.reason=Reason::TagMismatch};
+        return stream(writer);
+    };
+    b.response_deleted = [&](auto digest, auto id) {
+        if (auto target = sessions.find(digest)) native.cache.retire_name(*target,id);
+    };
+    auto service = std::make_shared<sv::SessionCheckpointService>(store,std::move(b),
+        sv::SessionCheckpointServiceOptions{.principal_scope=principal}, [](const auto&){return true;});
+    if (replay) put("survivor",1);
+    const auto deleted = put("gone",2);
+    const auto captured = sessions.epoch(session);
+    responses.begin_publication(session,"concurrent");
+    check(!service->erase_response(session,"gone").erased &&
+          native.cache.permit({&deleted,1}).access == rt::CheckpointAccess::Protected,
+          "failed DELETE cleared native ownership");
+    responses.end_publication(session,"concurrent");
+    check(service->erase_response(session,"gone").erased, "DELETE did not commit");
+    auto loaded = store.load(session);
+    check(replay ? loaded.checkpoint && loaded.checkpoint->responses.replay_only : !loaded.checkpoint,
+          "wrong DELETE replacement");
+    check(native.program.valid_checkpoint(deleted), "DELETE released ordinary cache reference");
+    check(sessions.publish(session,"gone",captured,[]{return true;})
+              .reason == Reason::StalePublication, "DELETE did not invalidate an in-flight export");
+    // Demand the entire occupied allocation; releasing only an older unnamed
+    // owner cannot satisfy this admission.
+    const auto demand = native.program.physical_usage().occupied.device_bytes;
+    const auto request = native.program.pressure(demand).demand;
+    auto cursor = native.cache.begin_reclaim(native.program,{}, {rt::ReclaimPurpose::FreshAdmission,3});
+    while (!native.program.assess(request).ready() &&
+           native.cache.reclaim(native.program,native.program.assess(request),{},cursor) == rt::ReclaimProgress::Changed) {}
+    check(!native.program.valid_checkpoint(deleted) && native.program.assess(request).ready(),
+          "deleted native name blocks the next admission");
+    const auto next = put("newer",3);
+    check(!native.cache.retire_name(*gate,"gone") && gate->tag == "newer" &&
+          native.cache.permit({&next,1}).access == rt::CheckpointAccess::Protected,
+          "delayed retirement cleared a different acknowledged name");
+}
+
+void evicted_name(bool before_ack) {
+    Temp tmp;
+    Authority owner;
+    auto b = owner.bind();
+    sv::OpenAIResponsesStore responses(1,1U<<20);
+    responses.bind_checkpoints(b);
+    Fixture native{0};
+    rt::CheckpointSessions sessions;
+    const auto gate = sessions.get(session);
+    const auto point = native.program.add({42},{},Role::Continuation);
+    native.cache.finished_candidate(native.publish(point),gate,"gone");
+    auto evict = [&] {
+        auto other = record(foreign,"other");
+        other.client_session_sha256.reset();
+        responses.put(std::move(other));
+    };
+    b.response_stored = [&](auto digest,auto id) {
+        if (before_ack) evict();
+        native.cache.resolve_candidate(digest,std::string(id),true);
+    };
+    b.response_deleted = [&](auto digest,auto id) {
+        if (auto target = sessions.find(digest)) native.cache.retire_name(*target,id);
+    };
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        sv::SessionCheckpointStore(store_options(tmp.path),identity(),std::make_shared<FileReadQueue>()),
+        std::move(b),sv::SessionCheckpointServiceOptions{.principal_scope=principal,.autosave=false},
+        [](const auto&){return true;});
+    sv::ServingCheckpoints attached(service,responses,[](auto){},[](auto){});
+    ninfer::Engine engine({});
+    auto p = attached.publication(true,session,"gone",[&](auto s,auto t){native.cache.resolve_candidate(s,std::string(t),false);});
+    p->submitted(engine.submit({},{}));
+    p->put(record(session,"gone"),4);
+    if (!before_ack) {
+        check(gate->tag=="gone","fixture failed to promote stored candidate");
+        evict();
+    }
+    check(!responses.get_for_session("gone",session) && native.program.valid_checkpoint(point),
+          "LRU failed to discard Responses row or released an ordinary cache reference");
+    const auto demand = native.program.pressure(native.program.physical_usage().occupied.device_bytes).demand;
+    auto cursor = native.cache.begin_reclaim(native.program,{}, {rt::ReclaimPurpose::FreshAdmission,3});
+    check(native.cache.reclaim(native.program,native.program.assess(demand),{},cursor)==rt::ReclaimProgress::Changed &&
+          native.program.assess(demand).ready() && !native.program.valid_checkpoint(point),
+          "discarded Responses name blocks the next admission");
+}
+
+void late_proof_detach() {
+    Temp tmp;
+    Authority owner;
+    owner.live.emplace(session,snapshot());
+    auto b = owner.bind();
+    std::atomic<unsigned> wakes{0}, progress_reads{0};
+    b.notify_engine = [&]{++wakes;};
+    b.engine_progress = [&]{++progress_reads; return owner.epoch.load();};
+    auto service = std::make_shared<sv::SessionCheckpointService>(
+        sv::SessionCheckpointStore(store_options(tmp.path),identity(),std::make_shared<FileReadQueue>()),
+        std::move(b),sv::SessionCheckpointServiceOptions{.principal_scope=principal},[](const auto&){return true;});
+    check(service->save(session).at("committed")==true,"seed exact native generation");
+    auto proof = service->pin_recoverable(session,"resp-a").proof;
+    check(bool(proof),"cannot pin generation for late verifier");
+    auto generation = read(current(tmp.path));
+    generation.pop_back();
+    write(generations(tmp.path)/generation/"engine/state/0.bin",std::string(16,'x'));
+    sv::OpenAIResponsesStore responses(1,1U<<20);
+    bool corrupt = false, notified = false, called_engine = false;
+    {
+        sv::ServingCheckpoints attached(service,responses,[](auto){},[&](auto provider) {
+            if (provider) return;
+            const auto before = wakes.load();
+            const auto revision = service->terminal_revision().value();
+            std::array<std::byte,16> delivered;
+            corrupt = !proof->reader()->read_file("engine/state/0.bin",0,delivered) &&
+                      proof->reader()->failure_reason()==Reason::PayloadDigestMismatch &&
+                      service->terminal_revision()==revision+1;
+            notified = wakes!=before;
+            const auto reads = progress_reads.load();
+            rt::PressureCheckpointVictim victim{session,"resp-a"};
+            service->save_before_eviction({&victim,1});
+            called_engine = progress_reads!=reads || victim.reason!=Reason::Cancelled;
+        });
+        service->request_stop();
+    }
+    check(corrupt && !notified,"late native proof fact called Engine notifier during detach");
+    check(!called_engine,"detached pressure handler queried Engine progress");
+}
+
+void native_subset() {
+    Temp tmp;
+    Authority owner;
+    PressureObserver observer;
+    auto b = observer.bind(owner);
+    sv::OpenAIResponsesStore responses(2,1U<<20);
+    responses.bind_checkpoints(b);
+    b.publication = [&,original=std::move(b.publication)](auto s,auto t) {
+        if (s=="fence") observer.verifier_fence.release();
+        return original(s,t);
+    };
+    PressureEndpoint* resident = nullptr;
+    b.export_session = [&,export_native=std::move(b.export_session)](auto s,auto id,auto& w,const auto& l,auto i) {
+        if (!resident || id!=resident->session_gate->tag || !resident->native.program.valid_checkpoint(resident->point))
+            return rt::DurableExportResult{.reason=Reason::SessionNotIndexed};
+        return export_native(s,id,w,l,i);
+    };
+    sv::SessionCheckpointStore store(store_options(tmp.path),identity(),std::make_shared<FileReadQueue>());
+    auto service = std::make_shared<sv::SessionCheckpointService>(store,std::move(b),
+        sv::SessionCheckpointServiceOptions{.principal_scope=principal,.shutdown_report=tmp.path/"report"},
+        [](const auto&){return true;});
+    PressureEndpoint endpoint(service);
+    resident = &endpoint;
+    responses.put(record(session,"older",1));
+    responses.put(record(session,"resp-a",2));
+    check(service->save(session).at("committed")==true,"seed two-row native generation");
+    observer.await_saved(*service);
+    check(endpoint.pending(),"reclaim skipped proof validation");
+    endpoint.verify(observer);
+    endpoint.expect_release();
+    auto other = record(foreign,"other");
+    other.client_session_sha256.reset();
+    responses.put(std::move(other));
+    check(!responses.get_for_session("older",session) && responses.get_for_session("resp-a",session),
+          "eviction did not leave only the disk endpoint");
+    check(service->final_save() && Json::parse(read(tmp.path/"report")).at("skipped")==1,
+          "Stop refused covered endpoint after native reclaim and historical eviction");
 }
 
 void exhausted_automatic_save_recovers_under_pressure() {
@@ -2643,6 +2834,11 @@ int main(int argc, char** argv) {
                     for (bool stale : {false, true}) mixed_closure_trace(first, stale);
             } else if (name == "abandoned") receipted_pressure_and_stop(false);
             else if (name == "stop") receipted_pressure_and_stop(true);
+            else if (name == "ingress_stop") receipted_pressure_and_stop(true,true);
+            else if (name == "delete_last_name" || name == "delete_replay_name") delete_named(name == "delete_replay_name");
+            else if (name == "eviction_before_ack" || name == "eviction_after_ack") evicted_name(name=="eviction_before_ack");
+            else if (name == "late_proof_detach") late_proof_detach();
+            else if (name == "native_subset") native_subset();
             else if (name == "busy_promotion") exhausted_automatic_save_recovers_under_pressure();
             else throw std::invalid_argument("unknown pressure case");
             return;
