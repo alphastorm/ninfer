@@ -21,7 +21,7 @@ EngineOptions pin_prices(std::uint64_t host_bytes, const fs::path& table) {
                 "DFlash2 startup did not measure and pin prices");
     }
     o.save_speculative_cost_table.clear();
-    o.speculative_cost_table = table;
+    o.speculative_cost_table.path = table;
     return o;
 }
 

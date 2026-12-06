@@ -93,10 +93,13 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
     group->reserve_control_capacity(protocol::control_transport_limits(
         codec.control_budget(), setup.capacity(), setup.topology().ranks.size(), true));
     LoadSummary load;
+    std::optional<price_profile::Refusal> price_refusal;
     if (needs_price_profile(options)) {
-        load.price_rank_profiles = rank_price_profiles(*group, prepared,
-            std::chrono::milliseconds(options.deployment->connect_timeout_ms));
-        load.price_parallel_plan = price_profile::digest(setup.parallel_plan());
+        price_refusal = collect_price_attestation([&] {
+            load.price_rank_profiles = rank_price_profiles(*group, prepared,
+                std::chrono::milliseconds(options.deployment->connect_timeout_ms));
+            load.price_parallel_plan = price_profile::digest(setup.parallel_plan());
+        });
     }
     activate_execution_group(*group, prepared,
                              std::chrono::milliseconds(options.deployment->connect_timeout_ms));
@@ -144,7 +147,7 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
     auto instance = std::make_unique<InferenceInstance<Types>>(
         setup.definition(), std::move(frontend), std::move(executor), std::move(*session),
         std::move(memory));
-    return {std::move(instance), std::move(load), std::move(cost.model)};
+    return {std::move(instance), std::move(load), std::move(cost.model), std::move(price_refusal)};
 }
 
 } // namespace ninfer::runtime::detail

@@ -632,7 +632,7 @@ format_request_scheduling_json(const std::string& server_instance_id,
 
 std::string format_status_json(const product::ServeOptions& options, const EngineOptions& engine,
                                const std::string& public_model_id, const EngineDescription& description,
-                               const LoadSummary& load, const RuntimeStats& runtime, bool available) {
+                               const StartupReport& startup, const RuntimeStats& runtime, bool available) {
     const auto [device_states, host_states, host_history_bytes] = cache_resource_occupancy(runtime);
     Json acceptance_ratio = nullptr;
     if (runtime.speculative_draft_tokens != 0) {
@@ -646,7 +646,9 @@ std::string format_status_json(const product::ServeOptions& options, const Engin
     }
     return Json{
         {"artifact_type", "ninfer_server_status"}, {"schema_version", 2},
-        {"status", available ? "ok" : "unavailable"}, {"identity", server_identity_json(options, load, public_model_id)},
+        {"status", available ? "ok" : "unavailable"},
+        {"identity", server_identity_json(options, startup.load, public_model_id)},
+        {"speculative", product::speculative_startup_json(startup.speculative)},
         {"effective_weights", unattributed_effective_weights()},
         {"runtime", {{"public_model_id", public_model_id}, {"max_context", engine.max_context},
             {"kv_capacity_mode", context_capacity_mode_name(engine.context_capacity.mode)},

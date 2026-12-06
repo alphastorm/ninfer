@@ -1,4 +1,5 @@
 #include "runtime/engine/rank_price_profile.h"
+#include "runtime/executor/rank_price_wire.h"
 #include "distributed/communication.h"
 #include "distributed/communication/price_profile.h"
 #include "models/common/speculative/price_resources.h"
@@ -159,10 +160,69 @@ template<class T> void check(const char* name, Census expected) {
         ++changed_schemas;
     }
 }
+
+void preexisting_v4_key() {
+    EngineOptions options;
+    options.speculative = {.backend = SpeculativeBackend::DFlash2, .draft_tokens = 7};
+    EngineDescription execution;
+    execution.ranks = {{.hardware = "GPU A"}};
+    LoadSummary load;
+    load.prefill_signature = "resident";
+    load.price_rank_profiles = {"v4:" + std::string(64, 'a')};
+    const std::array artifact{std::byte{42}};
+    const std::array widths{1U, 4U, 8U};
+    const speculative::CostModelConfig config{SpeculativeBackend::DFlash2, 7};
+    const speculative::CalibrationConstraints constraints{};
+    // Recorded with the pre-import-control v4 encoder for these exact inputs.
+    constexpr std::string_view old_key = "596eb353fba34ad38c0565e9abb2fb5ac4aef6c60f6586cb4291f9bb4484c1aa";
+    for (auto policy : {SpeculativeCostTablePolicy::Error, SpeculativeCostTablePolicy::Adaptive}) {
+        options.speculative_cost_table = {"table.json", std::string(64, 'b'), policy};
+        const auto key = pp::digest(std::span<const std::byte>(artifact), config, options, execution,
+                                    load, std::span<const std::uint32_t>(widths), constraints);
+        if (key != old_key) throw std::runtime_error("pin controls broke an existing v4 table key");
+    }
+}
+
+void rank_price_refusals() {
+    namespace wire = distributed::wire;
+    using Refusal = SpeculativeCostTableRefusal;
+    const auto reply = [](auto attest, std::uint32_t attempt = 2) {
+        wire::Encoder out;
+        out.u64(1);
+        out.u32(attempt);
+        runtime::encode_rank_price(out, attest);
+        return wire::Payload{std::move(out).take()};
+    };
+    const auto first = "v4:" + std::string(64, 'a');
+    const auto second = "v4:" + std::string(64, 'b');
+    const std::array accepted{reply([&] { return first; }), reply([&] { return second; })};
+    if (runtime::decode_rank_prices(accepted, 1, 2) != std::vector{first, second})
+        throw std::runtime_error("rank price collection did not preserve rank order");
+    for (auto reason : {Refusal::UnattestedRank, Refusal::UnattestedBuild,
+                        Refusal::UnattestedDisk, Refusal::UnattestedTransport}) {
+        std::array refused{reply([&] { return first; }),
+                           reply([&]() -> std::string { throw pp::Refusal(reason); })};
+        try {
+            (void)runtime::decode_rank_prices(refused, 1, 2);
+            throw std::logic_error("rank refusal certified a partial profile");
+        } catch (const pp::Refusal& error) {
+            if (error.reason() != reason) throw;
+        }
+        const std::array mixed{std::move(refused[1]), reply([&] { return second; }, 3)};
+        try {
+            (void)runtime::decode_rank_prices(mixed, 1, 2);
+            throw std::logic_error("a rank reply for the wrong attempt was accepted");
+        } catch (const pp::Refusal&) {
+            throw std::logic_error("rank protocol failure was hidden by a pin refusal");
+        } catch (const std::runtime_error&) {}
+    }
+}
 } // namespace
 
 int main() {
-    check<EngineOptions>("engine options", {57, 8});
+    preexisting_v4_key();
+    rank_price_refusals();
+    check<EngineOptions>("engine options", {57, 10});
     check<EngineDescription>("executor", {37, 1});
     check<LoadSummary>("load", {17, 7});
     check<speculative::CostModelConfig>("pricing", {6, 0});
@@ -186,7 +246,10 @@ int main() {
         try {
             pp::Fingerprint key;
             distributed::append_price_route(key, route);
-        } catch (const std::invalid_argument&) { ok = false; }
+        } catch (const pp::Refusal& error) {
+            if (error.reason() != SpeculativeCostTableRefusal::UnattestedTransport) throw;
+            ok = false;
+        }
         if (ok != (collective != CommunicationBackend::Nccl && peers != CommunicationBackend::Nccl))
             throw std::runtime_error("unidentified NCCL transport price policy changed");
         ++(ok ? accepted : refused);

@@ -1,5 +1,6 @@
 #include "runtime/executor/preparation.h"
 #include "distributed/communication/preparation.h"
+#include "runtime/executor/rank_price_wire.h"
 
 #include <algorithm>
 
@@ -256,15 +257,8 @@ std::vector<std::string> rank_price_profiles(dist::ExecutionGroup& group,
                                             const GroupPreparation& prepared,
                                             std::chrono::milliseconds timeout) {
     enter(group, prepared, prepared.attempt, PreparationAction::DescribePriceProfile);
-    std::vector<std::string> profiles;
-    for (const auto& bytes : receive(group, wire::Kind::Allocated, timeout)) {
-        wire::Decoder in(bytes);
-        if (in.u64() != group.topology().plan || in.u32() != prepared.attempt)
-            throw std::runtime_error("rank price profile belongs to another preparation attempt");
-        profiles.push_back(in.string());
-        in.finish();
-    }
-    return profiles;
+    return decode_rank_prices(receive(group, wire::Kind::Allocated, timeout), group.topology().plan,
+                              prepared.attempt);
 }
 
 void activate_execution_group(dist::ExecutionGroup& group, const GroupPreparation& prepared,

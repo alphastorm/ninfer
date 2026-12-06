@@ -12,6 +12,7 @@
 #include "product/speculative_options.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -223,8 +224,15 @@ public:
                 } else {
                     auto generation = std::make_unique<runtime::EngineCore<Instance>>(
                         *instance, options, std::move(constructed.context_cost), description,
-                        startup.load);
+                        startup.load, constructed.price_refusal);
                     startup.speculative = generation->take_speculative_startup();
+                    if (const auto reason = startup.speculative->refusal_reason) {
+                        startup.load.price_rank_profiles.clear();
+                        startup.load.price_parallel_plan.clear();
+                        std::fprintf(stderr,
+                                     "warning: speculative cost table refused (%s); serving with adaptive costs\n",
+                                     speculative_cost_table_refusal_name(*reason));
+                    }
                     core                = std::move(generation);
                 }
             },

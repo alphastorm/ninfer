@@ -5,6 +5,7 @@
 #include "ninfer/observability/request.h"
 #include "ninfer/deployment.h"
 #include "ninfer/linear_state_format.h"
+#include "ninfer/speculative_cost_table.h"
 
 #include <filesystem>
 
@@ -202,6 +203,10 @@ struct SpeculativeStartupSummary {
     double calibration_seconds         = 0.0;
     std::vector<std::uint32_t> target_widths;
     bool costs_pinned = false;
+    SpeculativeCostTableState state = SpeculativeCostTableState::Unpinned;
+    SpeculativeCostTablePolicy on_refusal = SpeculativeCostTablePolicy::Error;
+    std::string expected_sha256, loaded_sha256;
+    std::optional<SpeculativeCostTableRefusal> refusal_reason;
 };
 
 struct StartupReport {

@@ -68,8 +68,9 @@ CpuTopology::CpuTopology() : impl_(std::make_unique<Impl>()) {
     Bitmap allowed;
     check(hwloc_get_cpubind(state.topology, allowed.value, HWLOC_CPUBIND_THREAD),
           "read CPU affinity");
-    hwloc_bitmap_and(allowed.value, allowed.value,
-                     hwloc_topology_get_allowed_cpuset(state.topology));
+    check(hwloc_bitmap_and(allowed.value, allowed.value,
+                          hwloc_topology_get_allowed_cpuset(state.topology)),
+          "intersect allowed CPU topology");
     std::map<hwloc_obj_t, std::uint32_t> caches;
     hwloc_obj_t pu = nullptr;
     while ((pu = hwloc_get_next_obj_by_type(state.topology, HWLOC_OBJ_PU, pu))) {
@@ -90,7 +91,8 @@ CpuTopology::CpuTopology() : impl_(std::make_unique<Impl>()) {
         }
         state.info.processors.push_back(processor);
     }
-    if (state.info.processors.empty()) throw std::runtime_error("no available CPUs");
+    if (state.info.processors.empty())
+        throw std::system_error(std::make_error_code(std::errc::no_such_device), "no available CPUs");
 }
 
 CpuTopology::~CpuTopology() = default;

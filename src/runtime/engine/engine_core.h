@@ -68,7 +68,8 @@ public:
 
     EngineCore(Instance& instance, const EngineOptions& options,
                ContextMachineCostModel context_cost, const EngineDescription& execution = {},
-               const LoadSummary& load = {})
+               const LoadSummary& load = {},
+               const std::optional<price_profile::Refusal>& rank_refusal = {})
         : instance_(instance), max_context_(options.max_context),
           max_concurrency_(options.max_concurrency),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
@@ -114,7 +115,8 @@ public:
         std::promise<std::optional<SpeculativeStartupSummary>> startup;
         auto started = startup.get_future();
         worker_ =
-            std::thread([this, &options, &execution, &load, &observer = options.startup_observer,
+            std::thread([this, &options, &execution, &load, &rank_refusal,
+                         &observer = options.startup_observer,
                          startup = std::move(startup)]() mutable {
                 try {
                     instance_.executor->bind_to_current_thread();
@@ -125,7 +127,8 @@ public:
                             std::fprintf(stderr, "warning: GPU keep-warm disabled: %s\n", error.what());
                         }
                     }
-                    auto summary = prepare_speculative_startup(options, execution, load, observer);
+                    auto summary = prepare_speculative_startup(options, execution, load, rank_refusal,
+                                                               observer);
                     StartupPhaseScope phase(observer, StartupPhase::EngineFinalize);
                     publish_runtime_stats();
                     phase.complete();
@@ -820,40 +823,34 @@ private:
 
     std::optional<SpeculativeStartupSummary>
     prepare_speculative_startup(const EngineOptions& engine, const EngineDescription& execution,
-                                const LoadSummary& load_summary, const StartupObserver& observer) {
+                                const LoadSummary& load_summary,
+                                const std::optional<price_profile::Refusal>& rank_refusal,
+                                const StartupObserver& observer) {
         const auto& options = engine.speculative;
-        const bool load = !engine.speculative_cost_table.empty();
-        const bool save = !engine.save_speculative_cost_table.empty();
-        if ((load && save) || ((load || save) && (options.backend == SpeculativeBackend::None ||
-                              options.length_policy != SpeculativeLengthPolicy::Adaptive)))
-            throw std::invalid_argument("choose one cost table input or output and an adaptive backend");
-        if (options.backend == SpeculativeBackend::None) return {};
         SpeculativeStartupSummary summary{.backend       = options.backend,
                                           .length_policy = options.length_policy,
-                                          .draft_window  = options.draft_tokens,
-                                          .target_widths =
-                                              instance_.session->decode_target_widths()};
+                                          .draft_window  = options.draft_tokens};
+        if (options.backend == SpeculativeBackend::None) return summary;
+        summary.target_widths = instance_.session->decode_target_widths();
         if (options.length_policy != SpeculativeLengthPolicy::Adaptive) return summary;
         const auto constraints = instance_.session->calibration_constraints();
-        if (!load) {
-            const auto mode = save ? CalibrationMode::Capture : CalibrationMode::Adaptive;
-            if (const auto calibration = calibrate_speculative(instance_, observer, constraints, mode)) {
-                summary.calibrated           = true;
-                summary.calibration_anchors  = calibration->anchors;
-                summary.calibration_contexts = calibration->contexts;
-                summary.calibration_seconds  = calibration->seconds;
-            }
-        }
-        if (load || save) {
-            if constexpr (requires { instance_.definition->artifact_id(); }) {
-                instance_.session->startup_cost_model().pin_startup_table(
-                    engine, execution, load_summary, instance_.definition->artifact_id(),
-                    summary.target_widths, constraints);
-            } else {
-                throw std::logic_error("a speculative cost table requires an identified model");
-            }
-            summary.costs_pinned = true;
-        }
+        prepare_speculative_costs(engine, rank_refusal, summary,
+            [&]() -> std::string {
+                if constexpr (requires { instance_.definition->artifact_id(); })
+                    return instance_.session->startup_cost_model().pin_startup_table(
+                        engine, execution, load_summary, instance_.definition->artifact_id(),
+                        summary.target_widths, constraints);
+                else
+                    throw std::logic_error("a speculative cost table requires an identified model");
+            },
+            [&](CalibrationMode mode) {
+                if (const auto calibration = calibrate_speculative(instance_, observer, constraints, mode)) {
+                    summary.calibrated           = true;
+                    summary.calibration_anchors  = calibration->anchors;
+                    summary.calibration_contexts = calibration->contexts;
+                    summary.calibration_seconds  = calibration->seconds;
+                }
+            });
         return summary;
     }
 

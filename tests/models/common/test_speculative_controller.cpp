@@ -1,6 +1,7 @@
 #include "models/common/speculative/calibration.h"
 #include "models/common/speculative/controller.h"
 #include "runtime/engine/rank_price_profile.h"
+#include "runtime/engine/speculative_cost_startup.h"
 #include "models/glm5next/program/planning.h"
 #include "distributed/communication.h"
 #include "distributed/communication/price_profile.h"
@@ -28,6 +29,9 @@ using namespace ninfer::models;
 using namespace ninfer::models::speculative;
 using Backend = SpeculativeBackend;
 using Bucket  = ops::ContextBucket;
+using Refusal = SpeculativeCostTableRefusal;
+using TableState = SpeculativeCostTableState;
+using Policy = SpeculativeCostTablePolicy;
 
 using Extents = std::vector<std::uint32_t>;
 
@@ -209,9 +213,10 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
         price_profile::Fingerprint route;
         distributed::append_price_route(route, p.group);
         const auto transport = route.finish();
+        constexpr std::array uuid{'p'};
         const auto describe_ranks = [&](const PriceResources& resources) {
             for (auto& key : summary.price_rank_profiles)
-                key = runtime::rank_price_profile(runtime::PriceDevice{}, key, p.build,
+                key = runtime::rank_price_profile(runtime::PriceDevice{.uuid = uuid}, key, p.build,
                                                   resources, transport);
         };
         if (!p.backing_partition.empty() && summary.ple->placement == ResolvedPlePlacement::Disk) {
@@ -236,12 +241,12 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
     SpeculativeCostModel loaded(measured.config());
     const auto load = [&](const Profile& p, std::byte id = std::byte{42}) {
         auto options = p.options;
-        options.speculative_cost_table = path;
+        options.speculative_cost_table.path = path;
         loaded.pin_startup_table(options, p.execution, describe(p), std::array{id}, widths, p.calibration);
     };
     const auto must_refuse = [](auto attempt, std::string_view reason = {}) {
         try { attempt(); }
-        catch (const std::invalid_argument& e) {
+        catch (const price_profile::Refusal& e) {
             require(std::string_view(e.what()).find(reason) != std::string_view::npos, e.what());
             return;
         }
@@ -396,6 +401,137 @@ void pinned_tables(SpeculativeCostModel& measured, const CostQuery& query) {
         throw std::runtime_error("export replaced an existing file");
     } catch (const std::filesystem::filesystem_error&) {}
     require(durable_test::read(path) == "existing operator file", "failed export damaged the file");
+
+    const auto digest = [](std::string_view bytes) {
+        return crypto::sha256_hex(crypto::sha256(std::as_bytes(std::span(bytes))));
+    };
+    const auto restore = valid.dump(2) + '\n';
+    EngineOptions requested = base.options;
+    requested.speculative_cost_table = {path, digest(restore)};
+    const auto identity = describe(base);
+    const auto boot = [&](const EngineOptions& options,
+                          const std::optional<price_profile::Refusal>& early,
+                          std::optional<Refusal> expected) {
+        SpeculativeCostModel model(measured.config());
+        SpeculativeStartupSummary summary;
+        unsigned imports = 0, measurements = 0;
+        try {
+            runtime::prepare_speculative_costs(options, early, summary, [&] {
+                ++imports;
+                return model.pin_startup_table(options, base.execution, identity, artifact, widths,
+                                               base.calibration);
+            }, [&](runtime::CalibrationMode mode) {
+                require(mode == runtime::CalibrationMode::Adaptive,
+                        "a refused import used capture calibration");
+                ++measurements;
+                model.fit(std::array{TimedCostAnchor{query, 3.5}}, 1.0);
+            });
+        } catch (const price_profile::Refusal& failure) {
+            require(expected && failure.reason() == *expected &&
+                        options.speculative_cost_table.on_refusal == Policy::Error &&
+                        imports == !early && !measurements && !model.summary().fitted,
+                    "strict refusal calibrated, partially applied prices or lost its reason");
+            return;
+        }
+        require(summary.expected_sha256 == options.speculative_cost_table.sha256 &&
+                    summary.on_refusal == options.speculative_cost_table.on_refusal &&
+                    imports == !early,
+                "startup retried the pin or lost its original request");
+        const auto price = model.predict_ms(query);
+        model.observe_retired_step(query, price * 1.5);
+        if (expected) {
+            require(options.speculative_cost_table.on_refusal == Policy::Adaptive &&
+                        summary.state == TableState::Degraded && summary.refusal_reason == expected &&
+                        !summary.costs_pinned && summary.loaded_sha256.empty() &&
+                        measurements == 1 && model.summary().anchor_count == 1 &&
+                        model.summary().online_cell_count == 1 && model.predict_ms(query) > price,
+                    "refusal did not resume one ordinary fit and online updates");
+        } else {
+            require(summary.state == TableState::Loaded && summary.costs_pinned &&
+                        summary.loaded_sha256 == requested.speculative_cost_table.sha256 &&
+                        !summary.refusal_reason && !measurements &&
+                        model.weights() == measured.weights() && price == model.predict_ms(query),
+                    "valid digest-bound boot did not apply and freeze the pin");
+        }
+    };
+    const auto reject_both = [&](EngineOptions options, Refusal reason,
+                                 std::optional<price_profile::Refusal> early = {}) {
+        for (auto policy : {Policy::Error, Policy::Adaptive}) {
+            options.speculative_cost_table.on_refusal = policy;
+            boot(options, early, reason);
+        }
+    };
+    std::filesystem::remove(path);
+    reject_both(requested, Refusal::TableUnavailable);
+    durable_test::write(path, restore + ' ');
+    reject_both(requested, Refusal::DigestMismatch);
+    require(durable_test::read(path) == restore + ' ', "refused import rewrote the asset");
+
+    auto other_bytes = requested;
+    const auto reject_bytes = [&](const std::string& bytes, Refusal reason) {
+        durable_test::write(path, bytes);
+        other_bytes.speculative_cost_table.sha256 = digest(bytes);
+        reject_both(other_bytes, reason);
+    };
+    auto changed = valid;
+    changed["format"] = "ninfer.speculative-cost.v3";
+    reject_bytes(changed.dump(), Refusal::UnsupportedFormat);
+    reject_bytes(restore + '\0', Refusal::InvalidTable);
+    reject_bytes(std::string(8192, ' '), Refusal::InvalidTable);
+    changed = valid;
+    changed["weights"][0] = -1;
+    reject_bytes(changed.dump(), Refusal::InvalidTable);
+    changed = valid;
+    changed["key"] = std::string(64, '1');
+    reject_bytes(changed.dump(), Refusal::ProfileMismatch);
+
+    durable_test::write(path, restore);
+    const auto early = [&](Refusal reason, auto attest) {
+        const auto failure = runtime::collect_price_attestation(attest);
+        require(failure && failure->reason() == reason, "rank attestation lost its typed refusal");
+        reject_both(requested, reason, failure);
+        SpeculativeStartupSummary summary;
+        must_refuse([&] {
+            runtime::prepare_speculative_costs(capture, failure, summary,
+                []() -> std::string { throw std::logic_error("capture attempted an unattested pin"); },
+                [](auto) { throw std::logic_error("capture calibrated an unattested profile"); });
+        });
+    };
+    early(Refusal::UnattestedRank, [&] {
+        (void)runtime::rank_price_profile(runtime::PriceDevice{}, plan, base.build);
+    });
+    early(Refusal::UnattestedBuild, [&] { (void)build_with(PRICE_CPU_O2, true); });
+    early(Refusal::UnattestedDisk, [] { (void)qwen4::ple::disk::price_file({}); });
+    early(Refusal::UnattestedTransport, [] {
+        price_profile::Fingerprint key;
+        distributed::ResolvedGroupRoute route{};
+        route.routing.peers = CommunicationBackend::Nccl;
+        distributed::append_price_route(key, route);
+    });
+    requested.speculative_cost_table.on_refusal = Policy::Adaptive;
+    boot(requested, {}, {});
+    boot(requested, {}, {}); // A fresh boot retries the unchanged request and skips calibration.
+
+    struct StartupFailure : std::runtime_error { using std::runtime_error::runtime_error; };
+    const auto must_fail = [](auto attempt) {
+        try { attempt(); }
+        catch (const StartupFailure&) { return; }
+        throw std::runtime_error("non-pin startup failure was swallowed");
+    };
+    must_fail([] {
+        (void)runtime::collect_price_attestation([] { throw StartupFailure("rank initialization"); });
+    });
+    SpeculativeStartupSummary summary;
+    must_fail([&] {
+        runtime::prepare_speculative_costs(requested, {}, summary,
+            []() -> std::string { throw StartupFailure("resource allocation"); },
+            [](auto) { throw std::logic_error("non-pin failure downgraded"); });
+    });
+    must_fail([&] {
+        runtime::prepare_speculative_costs(requested, {}, summary,
+            []() -> std::string { throw price_profile::Refusal(Refusal::InvalidTable); },
+            [](auto) { throw StartupFailure("ordinary calibration"); });
+    });
 }
 
 void cost_fit_and_online() {

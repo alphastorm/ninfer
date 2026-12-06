@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/price_profile.h"
+#include "core/price_refusal.h"
 #include "distributed/communication.h"
 
 #include <algorithm>
@@ -13,8 +14,8 @@ inline void append_price_route(price_profile::Fingerprint& key, const ResolvedGr
         std::ranges::any_of(route.routing.collectives, [](const CollectiveRoute& r) {
             return r.backend == CommunicationBackend::Nccl;
         }))
-        throw std::invalid_argument(
-            "cannot pin speculative prices: NCCL does not expose the selected transport/device");
+        throw price_profile::Refusal(SpeculativeCostTableRefusal::UnattestedTransport,
+                                     "NCCL does not expose the selected transport/device");
     key.append(route);
 }
 } // namespace ninfer::distributed

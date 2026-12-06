@@ -88,6 +88,11 @@ foreach(case IN ITEMS capture draft-capture draft-terminal calibration-prefill c
   set_tests_properties(${test} PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
   ninfer_bounded_host_test(${test} ninfer_qwen4_packed_prefill_test)
 endforeach()
+add_test(NAME ninfer_qwen4_pin_fallback_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
+    $<TARGET_FILE:ninfer_qwen4_packed_prefill_test> pin-fallback)
+set_tests_properties(ninfer_qwen4_pin_fallback_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
+ninfer_bounded_host_test(ninfer_qwen4_pin_fallback_test ninfer_qwen4_packed_prefill_test)
 foreach(case IN ITEMS shared_tail_permit export_compaction import_compaction import_cancel address_pin codec_cancel cancel_capture_retry
                       leased_root leased_growth release_then_compact superseded_writer_forks import_nonfinite_draft
                       dormant_cold_capture dormant_growth response_settlement settlement_expiry replacement_stored replacement_failed

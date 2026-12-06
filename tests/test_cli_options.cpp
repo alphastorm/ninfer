@@ -221,7 +221,7 @@ speculative.length_policy = 'adaptive'
 speculative.save_cost_table = 'first.json'
 )");
     const auto pin = parse({"ninfer", "--config", path.string(), "--spec-cost-table", "chosen.json"});
-    require(pin.launch.engine.speculative_cost_table.filename() == "chosen.json" &&
+    require(pin.launch.engine.speculative_cost_table.path.filename() == "chosen.json" &&
                 pin.launch.engine.save_speculative_cost_table.empty(),
             "a CLI input table did not replace the configured calibration export");
     const auto off = parse({"ninfer", "--config", path.string(), "--spec", "none"});
@@ -240,6 +240,99 @@ speculative.length_policy = 'fixed'
                 conflict.find("disabled speculative backend requires default length policy") !=
                     std::string::npos,
             "file policy conflict lost the length policy diagnostic");
+}
+
+void test_speculative_cost_table_options(const Files& files) {
+    using namespace ninfer;
+    using namespace ninfer::product;
+    const std::string digest(64, 'a');
+    const auto path = files.write(
+        "model.path = 'model.ninfer'\nspeculative.backend = 'dflash2'\n"
+        "speculative.draft_tokens = 7\nspeculative.cost_table = 'prices.json'\n"
+        "speculative.cost_table_on_refusal = 'adaptive'\nspeculative.cost_table_sha256 = '" +
+        digest + "'\n");
+    const auto from = [&](std::initializer_list<std::string> extra) {
+        std::vector<std::string> args{"ninfer-serve", "--config", path.string()};
+        args.insert(args.end(), extra);
+        return serve(std::move(args));
+    };
+    const auto file = from({});
+    const auto& pin = file.launch.engine.speculative_cost_table;
+    require(pin.path == files.root / "prices.json" && pin.sha256 == digest &&
+                pin.on_refusal == SpeculativeCostTablePolicy::Adaptive,
+            "relative TOML pin lost its digest or policy");
+    const auto strict = from({"--spec-cost-table-on-refusal=error"});
+    const auto& strict_pin = strict.launch.engine.speculative_cost_table;
+    require(strict_pin.path == pin.path && strict_pin.sha256 == digest &&
+                strict_pin.on_refusal == SpeculativeCostTablePolicy::Error,
+            "policy-only override changed the table or digest");
+    const auto view = configuration_view(strict);
+    const auto resolved = std::ranges::find(view.items, "speculative.cost_table_on_refusal",
+                                            &ConfigurationItem::key);
+    require(resolved != view.items.end() && std::get<std::string>(resolved->value) == "error" &&
+                resolved->source.kind == ConfigSourceKind::CommandLine,
+            "normalized configuration lost the effective pin posture");
+    const auto other = from({"--spec-cost-table", "other.json"});
+    const auto& other_pin = other.launch.engine.speculative_cost_table;
+    require(other_pin.path.filename() == "other.json" && other_pin.sha256.empty() &&
+                other_pin.on_refusal == SpeculativeCostTablePolicy::Error,
+            "replacement table inherited another table's controls");
+    const auto changed_digest = std::string(64, 'b');
+    for (const auto& [sha256, policy] :
+         {std::pair{changed_digest, SpeculativeCostTablePolicy::Error},
+          {digest, SpeculativeCostTablePolicy::Adaptive}}) {
+        const auto override = from({"--spec-cost-table-sha256", sha256});
+        const auto& selected = override.launch.engine.speculative_cost_table;
+        require(selected.path == pin.path && selected.sha256 == sha256 &&
+                    selected.on_refusal == policy,
+                "digest-only override did not scope refusal policy to the selected bytes");
+    }
+    const auto opted_in = from({"--spec-cost-table-sha256", changed_digest,
+                                "--spec-cost-table-on-refusal=adaptive"});
+    const auto& rotated = opted_in.launch.engine.speculative_cost_table;
+    require(rotated.path == pin.path && rotated.sha256 == changed_digest &&
+                rotated.on_refusal == SpeculativeCostTablePolicy::Adaptive,
+            "explicit policy was not applied to a digest-only rotation");
+    const auto replaced = from({"--spec-cost-table=other.json", "--spec-cost-table-sha256",
+                                changed_digest, "--spec-cost-table-on-refusal=adaptive"});
+    require(replaced.launch.engine.speculative_cost_table.sha256 == changed_digest &&
+                replaced.launch.engine.speculative_cost_table.on_refusal ==
+                    SpeculativeCostTablePolicy::Adaptive,
+            "explicit CLI import controls were not applied to the replacement");
+    for (auto args : {std::initializer_list<std::string>{"--spec", "none"},
+                      {"--save-spec-cost-table", "new.json"}}) {
+        const auto replaced = from(args);
+        const auto& dropped = replaced.launch.engine.speculative_cost_table;
+        require(dropped.path.empty() && dropped.sha256.empty() &&
+                    dropped.on_refusal == SpeculativeCostTablePolicy::Error,
+                "disabling or replacing an import retained its controls");
+    }
+    for (const auto& [args, diagnostic] :
+         {std::pair{std::vector<std::string>{"--spec-cost-table-sha256", std::string(64, 'A')},
+                    "lowercase SHA-256"},
+          {{"--spec-cost-table-on-refusal", "ignore"}, "invalid enum"},
+          {{"--spec-cost-table-on-refusal", "error"}, "requires an input cost table"},
+          {{"--spec-cost-table-sha256=" + digest}, "requires an input cost table"},
+          {{"--save-spec-cost-table", "new.json", "--spec-cost-table-on-refusal", "adaptive"},
+           "cannot be used for capture"},
+          {{"--save-spec-cost-table", "new.json", "--spec-cost-table-sha256=" + digest},
+           "cannot be used for capture"},
+          {{"--save-spec-cost-table", "new.json", "--spec-cost-table", "prices.json"},
+           "choose either an input or an output"},
+          {{"--spec-cost-table", "prices.json", "--spec-length-policy", "fixed"},
+           "require an enabled adaptive speculative backend"}}) {
+        std::vector<std::string> command{"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                         "--draft-tokens", "7"};
+        command.insert(command.end(), args.begin(), args.end());
+        require(rejection([&] { (void)serve(command); }).find(diagnostic) != std::string::npos,
+                "cost table option conflict lacked its diagnostic");
+    }
+    const auto capture = files.write(
+        "model.path = 'model.ninfer'\nspeculative.backend = 'dflash2'\n"
+        "speculative.save_cost_table = 'new.json'\nspeculative.cost_table_on_refusal = 'adaptive'\n");
+    require(rejection([&] { (void)serve({"ninfer-serve", "--config", capture.string()}); })
+                .find("cannot be used for capture") != std::string::npos,
+            "TOML allowed adaptive capture");
 }
 
 void test_memory_headroom(const Files& files) {
@@ -742,6 +835,7 @@ int main() {
         test_arguments();
         test_ple_placement(files);
         test_speculative_length_policy(files);
+        test_speculative_cost_table_options(files);
         test_memory_headroom(files);
         test_serve_api_key_file(files);
         test_serve_product_launch(files);

@@ -2,6 +2,7 @@
 
 #include "runtime/engine/instance.h"
 #include "runtime/engine/rank_price_profile.h"
+#include "runtime/engine/speculative_cost_startup.h"
 #include "runtime/executor/local_executor.h"
 #include "runtime/executor/preparation.h"
 #include "runtime/engine/context_cache/context_cost.h"
@@ -69,7 +70,7 @@ template <class Plan>
 struct CalibratedPlan {
     Plan startup;
     GraphMemorySummary graph;
-    std::string price_profile;
+    std::string price_plan;
 };
 
 template <class Setup>
@@ -162,8 +163,8 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
             auto control_plan = plan_session(startup.sequence);
             // The complete plan is about to be moved. Snapshot it now, but identify
             // executable images and worker/storage resources only on the accepted program.
-            const auto profile = needs_price_profile(options) ? price_profile::digest(startup)
-                                                              : std::string{};
+            auto profile = needs_price_profile(options) ? price_profile::digest(startup)
+                                                        : std::string{};
             instance.program = create_rank_program(instance.parameters, std::move(startup.sequence),
                                                    device, options.startup_observer,
                                                    models::GraphPreparationMode::Capture);
@@ -174,9 +175,7 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
             device.synchronize();
             ready = device_memory_snapshot(device.device());
             if (budget.fits(*ready)) {
-                if (!profile.empty())
-                    plan.price_profile = rank_price_profile(device, profile,
-                                                            instance.program->price_resources());
+                plan.price_plan = std::move(profile);
                 options.prefill_chunk                                      = startup.chunk;
                 options.context_cache.host_capacity_bytes                  = host_bytes;
                 memory.context_capacities                                  = {startup.capacity};
@@ -234,6 +233,7 @@ struct BuiltModel {
     std::unique_ptr<InferenceInstance<Types>> instance;
     LoadSummary load;
     ContextMachineCostModel context_cost;
+    std::optional<price_profile::Refusal> price_refusal;
 };
 
 template <class Setup>
@@ -437,8 +437,13 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     summary.architecture      = models::architecture_name(setup.architecture());
     summary.model_name        = setup.definition()->info().name;
     summary.prefill_signature = signature;
-    if (needs_price_profile(options))
-        summary.price_rank_profiles.push_back(std::move(calibrated->price_profile));
+    std::optional<price_profile::Refusal> price_refusal;
+    if (needs_price_profile(options)) {
+        price_refusal = collect_price_attestation([&] {
+            summary.price_rank_profiles.push_back(rank_price_profile(
+                device, calibrated->price_plan, instance->program->price_resources()));
+        });
+    }
     std::set<std::string> formats;
     for (const auto& weight : setup.definition()->weight_data()) {
         for (const auto& part : weight.view.parts) {
@@ -475,7 +480,8 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     auto inference = std::make_unique<InferenceInstance<Types>>(
         setup.definition(), std::move(frontend), std::move(executor), std::move(*prepared_session),
         std::move(memory));
-    return {std::move(inference), std::move(summary), std::move(context_cost.model)};
+    return {std::move(inference), std::move(summary), std::move(context_cost.model),
+            std::move(price_refusal)};
 }
 
 } // namespace ninfer::runtime::detail

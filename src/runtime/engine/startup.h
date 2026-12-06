@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/price_refusal.h"
 #include "runtime/engine/instance.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "models/qwen3_5/runtime_types.h"
@@ -26,6 +27,7 @@ struct ConstructedModel {
     ActiveModel instance;
     LoadSummary load;
     ContextMachineCostModel context_cost;
+    std::optional<price_profile::Refusal> price_refusal;
 };
 
 [[nodiscard]] ConstructedModel construct_model(EngineOptions&);

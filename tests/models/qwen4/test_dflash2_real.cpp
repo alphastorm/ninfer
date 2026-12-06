@@ -68,7 +68,7 @@ void replay_greedy(const std::filesystem::path& path, std::string_view mode,
         options.speculative = {SpeculativeBackend::DFlash2, 7, ProposalHead::Full,
                                SpeculativeLengthPolicy::Adaptive};
     if (mode == "replay-save") options.save_speculative_cost_table = table;
-    if (mode == "replay-pinned") options.speculative_cost_table = table;
+    if (mode == "replay-pinned") options.speculative_cost_table.path = table;
     Engine engine(options);
     if (speculative) {
         const auto& startup = engine.startup_report().speculative;

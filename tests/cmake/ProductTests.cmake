@@ -50,6 +50,11 @@ ninfer_add_test(ninfer_request_log_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_request_log.cpp"
   LIBRARIES ninfer_serve)
 
+ninfer_add_test(ninfer_speculative_status_test BOUNDED_HOST
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_speculative_status.cpp"
+          "${PROJECT_SOURCE_DIR}/src/serve/request_log.cpp"
+  LIBRARIES ninfer_product_config ninfer_runtime_support)
+
 ninfer_add_test(ninfer_metrics_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_metrics.cpp"
   LIBRARIES ninfer_serve)
