@@ -129,6 +129,8 @@ public:
             })) return;
         owner->gate = std::move(gate);
         owner->tag = std::move(tag);
+        owner->pressure_lifetime.reset();
+        owner->pressure_save_only = false;
         owner->awaiting_store = Clock::now() + timeout;
         if (next_settlement_) next_settlement_ = std::min(*next_settlement_, *owner->awaiting_store);
     }
@@ -217,10 +219,17 @@ public:
             if (auto* owner = find_owner(waiting.choice.owner); owner && owner->reuse_scope == incoming.reuse_scope)
                 return false;
         if (!publish()) return false;
+        // A disk import is not a completed turn. Only a current native predecessor
+        // can pass on its turn (including a veto already charged against it).
+        incoming.pressure_save_only = true;
         for (auto& old : owners_)
             if (old.gate == gate) {
-                old.gate.reset();
-                old.tag.clear();
+                if (!old.awaiting_store && old.tag == incoming.tag && old.publication_order == gate->order) {
+                    incoming.pressure_save_only = old.pressure_save_only;
+                    incoming.pressure_lifetime = std::move(old.pressure_lifetime);
+                    if (incoming.pressure_lifetime) incoming.pressure_lifetime->store(order);
+                }
+                clear_name(old);
                 old.session.reset();
             }
         incoming.retained_at = ++retention_clock_;
@@ -2332,7 +2341,12 @@ private:
                 if (!owner.gate || (projection && projection->clears(owner))) continue;
                 if (owner.awaiting_store) access = CheckpointAccess::Pending;
                 else if (!can_prove) return CheckpointAccess::Protected;
-                else if (names) names->push_back({owner.gate->digest, owner.tag});
+                else if (names) {
+                    if (!owner.pressure_lifetime)
+                        owner.pressure_lifetime = std::make_shared<std::atomic<std::uint64_t>>(owner.publication_order);
+                    names->push_back({owner.gate->digest, owner.tag,
+                                      PressureEndpoint{owner.publication_order, owner.pressure_lifetime, owner.pressure_save_only}});
+                }
             }
         }
         return access;
@@ -2424,6 +2438,9 @@ private:
         std::optional<SessionKey> reuse_scope, shared_scope;
         std::shared_ptr<CheckpointGate> gate;
         std::string tag;
+        // Worker-only, allocated only for a real pressure consultation.
+        mutable std::shared_ptr<std::atomic<std::uint64_t>> pressure_lifetime;
+        bool pressure_save_only = false;
         std::optional<Clock::time_point> awaiting_store;
         std::vector<Point> points;
 
@@ -2455,6 +2472,7 @@ private:
         retire_settlement(owner);
         owner.gate.reset();
         owner.tag.clear();
+        owner.pressure_lifetime.reset();
     }
 
     std::vector<Handle> visible_matches(const Session& session, const Base& base) const {

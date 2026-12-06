@@ -52,14 +52,14 @@ public:
         std::string_view session, std::optional<std::string_view> tag)>;
     // Read-only counters and clock; these providers must not throw or enter Engine/Responses.
     using Progress = std::function<CheckpointSaveProgress()>;
-    using Abandoned = std::function<void(const PressureAbandonment&)>;
+    using Abandoned = std::function<bool(const PressureAbandonment&)>;
 
     AutomaticCheckpointQueue(CheckpointQueueSignal&, Save, Progress, std::function<void()> notify_engine, Abandoned,
                              Now now = Clock::now);
     ~AutomaticCheckpointQueue() override;
     [[nodiscard]] bool stopping() const noexcept { return stopping_.load(); }
     [[nodiscard]] bool allows_pressure_loss() const noexcept override { return !stopping(); }
-    void completed_turn(std::string_view session, std::string_view tag, bool worthwhile) noexcept;
+    void completed_turn(std::string_view session, std::string_view tag, std::uint64_t order, bool worthwhile) noexcept;
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;
     void invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
     void published(std::string_view session, std::string_view tag) noexcept;
@@ -70,10 +70,12 @@ public:
 
 private:
     enum class Phase { Ready, Running, Deferred, PinBlocked, Exhausted, RecordLoss, Settled };
-    enum class FinalRetry { Unused, Signalled, ReceiptWithdrawn };
     struct Entry {
         std::string tag;
         std::uint64_t revision = 0;
+        // Rejects delayed completion notifications, never native consultations.
+        std::uint64_t notification_floor = 0;
+        std::optional<runtime::PressureEndpoint> endpoint;
         Phase phase = Phase::Ready;
         runtime::DurableReason reason = runtime::DurableReason::None;
         unsigned attempts = 0;
@@ -82,6 +84,8 @@ private:
         bool pressure = false;
         bool busy = false;
         bool abandoned = false;
+        bool receipt_spent = false;
+        bool final_retry_used = false;
         CheckpointProgressSource progress = CheckpointProgressSource::None;
         CheckpointSaveProgress observed;
         std::uint64_t observed_releases = 0;
@@ -89,9 +93,9 @@ private:
         Clock::time_point pressed_at{};
         std::optional<Clock::time_point> window_from;
         PressureAbandonLimit loss_limit = PressureAbandonLimit::Budget;
-        FinalRetry final_retry = FinalRetry::Unused;
+        bool retired() const noexcept { return endpoint && endpoint->lifetime.expired(); }
         bool rearm_if_signalled(CheckpointSaveProgress, std::uint64_t pin_releases) noexcept;
-        bool retry_at_limit(CheckpointSaveProgress, FinalRetry) noexcept;
+        bool retry_at_limit(CheckpointSaveProgress) noexcept;
     };
     struct DigestHash {
         using is_transparent = void;

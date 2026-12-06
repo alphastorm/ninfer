@@ -36,6 +36,7 @@ public:
                 losses_.push_back(receipt);
                 seen_.notify_all();
                 seen_.wait(lock, [&] { return !block_loss_; });
+                return true;
             },
             [&] { return base_ + std::chrono::milliseconds(ticks_.load()); }) {}
 
@@ -43,7 +44,7 @@ public:
 
     void fence() {
         const auto key = "fence-" + std::to_string(++fences_);
-        queue.completed_turn(key, "tag", true);
+        queue.completed_turn(key, "tag", 1, true);
         await([&] { return calls_.contains(key); });
     }
     void advance(unsigned ms) {
@@ -54,8 +55,9 @@ public:
         std::lock_guard lock(mutex_);
         return calls_[std::move(key)];
     }
-    Victim ask(std::string_view session, std::string_view tag = "tag") {
-        Victim victim{session, tag};
+    Victim ask(std::string_view session, std::string_view tag = "tag",
+               std::optional<ninfer::runtime::PressureEndpoint> endpoint = {}) {
+        Victim victim{.session_sha256 = session, .checkpoint_tag = tag, .endpoint = std::move(endpoint)};
         queue.save_before_eviction(std::span(&victim, 1));
         return victim;
     }
@@ -240,7 +242,7 @@ void promoted_busy_saves_retry_under_pressure() {
                     return AutomaticCheckpointResult{"tag", Reason::IoUnavailable};
                 return AutomaticCheckpointResult{"tag", Reason::None};
             });
-            scenario.queue.completed_turn("owner", "tag", true);
+            scenario.queue.completed_turn("owner", "tag", 1, true);
             scenario.fence();
             for (unsigned i = 0; i < kCheckpointRetryRearms; ++i) {
                 scenario.advance(1000);
@@ -297,7 +299,7 @@ void recovery_at_loss_boundary() {
         }
         return AutomaticCheckpointResult{"tag", attempt <= 1 + kCheckpointRetryRearms ? Reason::Capacity : Reason::None};
     });
-    promoted.queue.completed_turn("owner", "tag", true);
+    promoted.queue.completed_turn("owner", "tag", 1, true);
     promoted.fence();
     for (unsigned i = 0; i < kCheckpointRetryRearms; ++i) {
         promoted.advance(1000);
@@ -350,6 +352,36 @@ void recovery_at_loss_boundary() {
           "progress throughout exhaustion did not terminate with the native endpoint protected");
 }
 
+void receipt_belongs_to_turn() {
+    Scenario s([](auto key, unsigned) {
+        return key == "owner" ? AutomaticCheckpointResult{"", Reason::IoUnavailable}
+                              : AutomaticCheckpointResult{"", Reason::TransactionBusy, true};
+    });
+    auto endpoint = std::make_shared<std::atomic<std::uint64_t>>(1);
+    (void)s.ask("owner", "tag", ninfer::runtime::PressureEndpoint{1, endpoint});
+    s.fence();
+    s.await_wakes(1); // the fence has settled, so the slot can be pruned below
+    s.advance(kPressureRetryWindow.count());
+    (void)s.abandonment();
+    s.await_wakes(2); // receipted settlement
+    s.queue.published("owner", "tag");
+    s.queue.completed_turn("owner", "tag", 1, true); // duplicate notification, not a new turn
+    s.queue.completed_turn("owner", "not-promoted", 2, false);
+    check(s.ask("owner").outcome == Outcome::Settled && s.ask("owner").reason == Reason::None &&
+          s.ask("owner", "stale-plan").reason == Reason::TagMismatch, "a consultation replaced a receipted turn");
+    for (unsigned i = 0; i < 63; ++i)
+        check(s.ask(std::to_string(i)).outcome == Outcome::Pending, "could not fill queue beside receipt");
+    check(s.ask("overflow").reason == Reason::Capacity, "pruned a turn that already spent its loss receipt");
+    const auto wakes = s.wakes();
+    s.queue.invalidate_saved("owner", "tag");
+    s.await_wakes(wakes + 1);
+    check(s.ask("owner").outcome == Outcome::Settled && s.ask("owner").reason == Reason::IoUnavailable &&
+          s.receipts() == 1, "lost the spent receipt at the table bound");
+    endpoint.reset();
+    s.queue.completed_turn("owner", "next", 3, false);
+    check(s.ask("overflow").outcome == Outcome::Pending, "fresh response did not retire the old turn's receipt");
+}
+
 void untagged_save_wakes_claimant() {
     std::binary_semaphore held{0}, resume{0};
     Scenario scenario([&](auto, unsigned) {
@@ -357,7 +389,7 @@ void untagged_save_wakes_claimant() {
         resume.acquire();
         return AutomaticCheckpointResult{"tag", Reason::Quota, false, false, true};
     });
-    scenario.queue.completed_turn("owner", "", true);
+    scenario.queue.completed_turn("owner", "", 1, true);
     check(held.try_acquire_for(1500ms), "untagged save did not start");
     const auto waiting = scenario.ask("owner");
     resume.release();
@@ -374,6 +406,7 @@ void untagged_save_wakes_claimant() {
 int main() {
     return run([] {
         retry_sources(); bounded_pressure(); promoted_busy_saves_retry_under_pressure();
-        window_and_full_table(); stop_during_loss_receipt(); recovery_at_loss_boundary(); untagged_save_wakes_claimant();
+        window_and_full_table(); stop_during_loss_receipt(); recovery_at_loss_boundary(); receipt_belongs_to_turn();
+        untagged_save_wakes_claimant();
     });
 }

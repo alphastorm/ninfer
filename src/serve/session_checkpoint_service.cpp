@@ -96,7 +96,7 @@ SessionCheckpointService::SessionCheckpointService(SessionCheckpointStore store,
           [this](auto session, auto tag) { return automatic_save(session, tag); },
           [this] { return CheckpointSaveProgress{bindings_.engine_progress(), publication_.load(), storage_.load()}; },
           [this] { bindings_.notify_engine(); },
-          [this](const auto& abandonment) { pressure_abandoned(abandonment); }, std::move(now)) {
+          [this](const auto& abandonment) { return pressure_abandoned(abandonment); }, std::move(now)) {
     if (!emit_) throw std::invalid_argument("checkpoint service requires a receipt sink");
     if (!options_.principal_scope.starts_with("principal:") ||
         !checkpoint_digest(std::string_view(options_.principal_scope).substr(10)))
@@ -109,13 +109,13 @@ void SessionCheckpointService::receipt(const Json& value) const noexcept {
     try { emit_(value); } catch (...) {}
 }
 
-void SessionCheckpointService::pressure_abandoned(const PressureAbandonment& abandonment) const {
+bool SessionCheckpointService::pressure_abandoned(const PressureAbandonment& abandonment) const {
     auto value = operation("pressure", "abandoned", abandonment.reason, false);
     value["attempts"] = abandonment.attempts;
     value["elapsed_ms"] = abandonment.elapsed_ms;
     value["abandoned_total"] = abandonment.total;
     value["limit"] = pressure_abandon_limit_name(abandonment.limit);
-    receipt(value);
+    return emit_(value);
 }
 
 runtime::DurableImportResult SessionCheckpointService::restore(
@@ -175,6 +175,7 @@ runtime::DurableImportResult SessionCheckpointService::restore(
         const auto reason = caught_reason();
         result = {import_state(reason), reason};
     }
+    if (result.state == Import::Imported && result.reason == Reason::None) publication_changed();
     if (replay_only) result.stats = {};
     try {
         auto value = operation("restore", import_name(result.state), result.reason,
@@ -361,7 +362,7 @@ void SessionCheckpointService::response_stored(std::string_view session, std::st
             // An older handler can publish after a newer one. Notify Engine about the
             // exact completed tag above, but autosave only the store's live endpoint.
             if (const auto latest = bindings_.latest_tag(session))
-                automatic_.completed_turn(session, *latest, worthwhile);
+                automatic_.completed_turn(session, latest->tag, latest->publication_order, worthwhile);
         } catch (...) {}
     }
 }

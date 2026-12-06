@@ -4,12 +4,19 @@
 
 #include <condition_variable>
 #include <thread>
+#include <tuple>
 
 namespace ninfer::runtime {
 
 struct CheckpointVictim {
     std::string digest, tag;
-    auto operator<=>(const CheckpointVictim&) const = default;
+    std::optional<PressureEndpoint> endpoint;
+    auto key() const noexcept {
+        return std::tuple<const std::string&, const std::string&, std::uint64_t>{
+            digest, tag, endpoint ? endpoint->publication_order : 0};
+    }
+    auto operator<=>(const CheckpointVictim& other) const noexcept { return key() <=> other.key(); }
+    bool operator==(const CheckpointVictim& other) const noexcept { return key() == other.key(); }
 };
 
 struct CheckpointProofPins {
@@ -237,12 +244,16 @@ private:
                  const std::shared_ptr<const ReclaimableSessionOracle>& oracle, Proofs& out) {
         std::vector<PressureCheckpointVictim> victims;
         victims.reserve(names.size());
-        for (const auto& name : names) victims.push_back({name.digest, name.tag});
+        for (const auto& name : names)
+            victims.push_back({.session_sha256 = name.digest, .checkpoint_tag = name.tag, .endpoint = name.endpoint});
         if (handler) handler->save_before_eviction(victims);
         else for (auto& victim : victims) victim.outcome = PressureCheckpointOutcome::Settled;
-        if (!std::ranges::all_of(victims, settled)) return State::Pending;
+        bool pending = !std::ranges::all_of(victims, settled);
         for (std::size_t i = 0; i < victims.size(); ++i) {
-            if (victims[i].outcome == PressureCheckpointOutcome::Abandoned) continue;
+            if (victims[i].outcome != PressureCheckpointOutcome::Settled) continue;
+            // A pending peer prevents release, not refusal. Only inspect proofs
+            // that could still change the closure verdict from Pending to Protected.
+            if (pending && victims[i].reason == DurableReason::None && oracle && handler) continue;
             auto proof = oracle ? oracle->pin_recoverable(names[i].digest, names[i].tag) : nullptr;
             if (!proof || !verified(*proof, proof->limits())) {
                 // Invalidation can start a quota-limited replacement before it returns.
@@ -253,11 +264,12 @@ private:
                 // this plan rather than parking resident work on a nonexistent producer.
                 if (!handler || !oracle || victims[i].reason != DurableReason::None) return State::Protected;
                 handler->invalidate_saved(names[i].digest, names[i].tag);
-                return State::Pending;
+                pending = true;
+            } else if (!pending) {
+                out.push_back(std::move(proof));
             }
-            out.push_back(std::move(proof));
         }
-        return State::Ready;
+        return pending ? State::Pending : State::Ready;
     }
     void run() noexcept {
         std::unique_lock lock(mutex_);
