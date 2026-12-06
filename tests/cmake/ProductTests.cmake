@@ -127,7 +127,7 @@ ninfer_add_test(ninfer_serving_checkpoints_test BOUNDED_HOST
             ninfer_grammar ninfer::httplib)
 target_compile_options(ninfer_serving_checkpoints_test PRIVATE -ffunction-sections -fdata-sections)
 target_link_options(ninfer_serving_checkpoints_test PRIVATE "LINKER:--gc-sections")
-foreach(case IN ITEMS tags order latest eviction restore delete replay_eviction routes receipts stop neutral)
+foreach(case IN ITEMS tags order latest eviction restore delete replay_eviction replay_continuation routes receipts stop neutral)
   set(test ninfer_serving_checkpoint_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_serving_checkpoints_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 10)
@@ -153,8 +153,9 @@ ninfer_add_test(ninfer_checkpoint_http_completion_test BOUNDED_HOST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_checkpoint_http_completion.cpp"
   LIBRARIES ninfer_checkpoint_http_host ninfer_checkpoint_store)
 target_link_options(ninfer_checkpoint_http_completion_test PRIVATE "LINKER:--gc-sections"
+  "LINKER:--wrap=pthread_mutex_lock"
   "LINKER:--wrap=_ZN6ninfer7product13media_acquire13acquire_bytesERKNS1_6SourceERKNS1_6PolicyE")
-foreach(case IN ITEMS media_data media_url sse_disconnect)
+foreach(case IN ITEMS media_data media_url sse_disconnect sse_retain_boundary)
   set(test ninfer_checkpoint_http_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_checkpoint_http_completion_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 10)
@@ -162,7 +163,7 @@ foreach(case IN ITEMS media_data media_url sse_disconnect)
 endforeach()
 target_link_libraries(ninfer_session_checkpoint_service_test PRIVATE ninfer_checkpoint_http_host)
 target_link_options(ninfer_session_checkpoint_service_test PRIVATE "LINKER:--gc-sections")
-foreach(case IN ITEMS ingress_stop delete_last_name delete_replay_name)
+foreach(case IN ITEMS ingress_stop delete_last_name delete_replay_name eviction_before_ack eviction_after_ack late_proof_detach native_subset)
   set(test ninfer_checkpoint_${case}_test)
   add_test(NAME ${test} COMMAND ninfer_session_checkpoint_service_test ${case})
   set_tests_properties(${test} PROPERTIES TIMEOUT 8)

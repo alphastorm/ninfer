@@ -219,7 +219,7 @@ struct Redirect {
     ~Redirect() { ::dup2(previous, STDERR_FILENO); ::close(previous); std::clearerr(stderr); }
 };
 
-void replay_eviction() {
+void replay_eviction(bool continue_by_id) {
     Temp tmp;
     {
         Live live(tmp.path);
@@ -238,6 +238,19 @@ void replay_eviction() {
         live.responses.put(std::move(other));
         check(!live.responses.get_for_session("b",session) && live.responses.get_for_session("a",session),
               "ordinary eviction missed marker");
+        if (continue_by_id) {
+            check(live.responses.erase_for_session("other",{}),"unrelated row did not free space");
+            sv::OpenAIResponsesPromptRequest req;
+            req.generation.client_session_sha256 = session;
+            req.previous_response_id = "b";
+            req.input_turns.push_back({.content={{.text="continue",.type_raw="text"}}});
+            const auto prompt = sv::resolve_openai_responses_prompt(req,live.responses,"next",true);
+            const auto restored = live.b.snapshot(session);
+            check(prompt.generation.messages.back().content.front().text=="continue" && restored &&
+                  restored->replay_only && restored->latest_response_id=="b" && restored->records.size()==2,
+                  "continuation did not replenish authenticated replay endpoint");
+            return;
+        }
         if (newer) live.responses.put(record(session,"new",99));
         live.refuse = true;
         check(live.service->final_save() == !newer, "incorrect final coverage after replay marker eviction");
@@ -338,7 +351,7 @@ int main(int argc,char** argv) {
         if (name == "registration" || name == "tags" || name == "order") registration_and_tags(name == "order");
         else if (name == "latest") simultaneous_latest();
         else if (name == "eviction") eviction();
-        else if (name == "replay_eviction") replay_eviction();
+        else if (name == "replay_eviction" || name == "replay_continuation") replay_eviction(name == "replay_continuation");
         else if (name == "restore" || name == "delete") reopens(name == "delete");
         else if (name == "receipts") receipts();
         else if (name == "stop") final_save();

@@ -5,6 +5,7 @@
 
 #include <spdlog/logger.h>
 #include <spdlog/sinks/null_sink.h>
+#include <semaphore>
 #include <sys/socket.h>
 
 using namespace durable_test;
@@ -13,6 +14,19 @@ extern std::vector<ninfer::OwnedMedia> consumed;
 extern std::uint64_t completions;
 }
 namespace media = ninfer::product::media_acquire;
+
+// Observe the provider entering the real DAG lock, without moving its
+// cancellation check or relying on a sleep to place the disconnect.
+static thread_local pthread_mutex_t* put_mutex = nullptr;
+static std::binary_semaphore at_put{0};
+extern "C" int __real_pthread_mutex_lock(pthread_mutex_t*);
+extern "C" int __wrap_pthread_mutex_lock(pthread_mutex_t* m) {
+    if (put_mutex == m) {
+        put_mutex = nullptr;
+        at_put.release();
+    }
+    return __real_pthread_mutex_lock(m);
+}
 
 // The production fetcher disallows private networks. Permit exactly the test
 // server's bound URL in this executable, without external DNS or egress.
@@ -182,12 +196,74 @@ void sse_disconnect() {
     check(server.generation.checkpoints()->save(session).at("committed") &&
           server.store.load(session).checkpoint->responses.records.size()==1,"failed stream became durable");
 }
+
+void sse_retain_boundary(bool before) {
+    Temp tmp;
+    Server server(tmp.path);
+    const auto previous = server.create("first");
+    auto& responses = server.http.openai_responses_store_;
+    sv::SessionCheckpointBindings b;
+    responses.bind_checkpoints(b);
+    responses.put(record(foreign,"unrelated"));
+    auto deletion = b.begin_delete(foreign,"unrelated");
+    check(deletion->prepare(nullptr).found,"unrelated DELETE did not stage");
+    int sockets[2];
+    check(::socketpair(AF_UNIX,SOCK_STREAM,0,sockets)==0,"socketpair failed");
+    bool preterminal = false, delivered = true, closed = false;
+    {
+        httplib::Request req;
+        req.is_connection_closed = []{return false;};
+        req.set_header("X-NInfer-Session",session);
+        req.body = R"({"model":"test","input":"next","store":true,"stream":true})";
+        httplib::Response res;
+        server.http.handle_responses(req,res);
+        check(bool(res.content_provider_),"stream was not admitted");
+        httplib::DataSink sink;
+        sink.is_writable = [&]{return httplib::detail::is_socket_alive(sockets[0]);};
+        sink.done = []{};
+        sink.write = [&](const char* data,std::size_t size) {
+            const std::string_view frame(data,size);
+            if (!before && frame.find("response.completed") != frame.npos)
+                closed = ::shutdown(sockets[1],SHUT_RDWR)==0;
+            const auto sent = ::send(sockets[0],data,size,MSG_NOSIGNAL);
+            if (sent==static_cast<ssize_t>(size) && frame.find("response.output_item.done") != frame.npos) {
+                preterminal = true;
+                if (before) put_mutex = responses.mutex_.native_handle();
+            }
+            return sent==static_cast<ssize_t>(size);
+        };
+        std::binary_semaphore start{0};
+        std::jthread provider([&]{start.acquire(); delivered = res.content_provider_(0,0,sink);});
+        if (before) {
+            const auto result = deletion->commit(false,[&] {
+                start.release();
+                if (at_put.try_acquire_for(std::chrono::seconds(3)))
+                    closed = ::shutdown(sockets[1],SHUT_RDWR)==0;
+                return rt::DurablePublicationResult{rt::DurableExportState::Exported,Reason::None};
+            });
+            check(result.reason==Reason::None,"unrelated DELETE failed");
+        } else start.release();
+    }
+    ::close(sockets[0]);
+    ::close(sockets[1]);
+    check(preterminal && closed && !delivered,"disconnect did not reach the retention boundary");
+    check((server.endpoint==previous)==before,before ? "close during DAG lock wait superseded previous endpoint"
+                                                   : "close after insertion abandoned stored endpoint");
+    check(server.generation.checkpoints()->save(session).at("committed"),"surviving endpoint was not saveable");
+    auto saved = server.store.load(session,server.endpoint).checkpoint;
+    check(saved && saved->responses.latest_response_id==server.endpoint &&
+          saved->responses.records.size()==(before ? 1U : 2U),"wrong durable endpoint after disconnect");
+}
 }
 
 int main(int argc,char** argv) {
     return run([&]{
         const std::string_view name = argc>1 ? argv[1] : "media_data";
         if (name=="sse_disconnect") sse_disconnect();
+        else if (name=="sse_retain_boundary") {
+            sse_retain_boundary(false);
+            sse_retain_boundary(true);
+        }
         else media_completion(name=="media_url");
     });
 }
