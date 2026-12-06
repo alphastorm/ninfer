@@ -78,6 +78,10 @@ models::frontend::PreparedSessionKey checkpoint_scope(std::string_view name) {
 }
 } // namespace
 
+models::Architecture CheckpointEngineAccess::loaded_architecture(const Engine& engine) {
+    return engine.impl_->durable_core().instance_.architecture;
+}
+
 DurableNativeLayout CheckpointEngineAccess::checkpoint_layout(const Engine& engine) {
     return *engine.impl_->durable_core().instance_.session->checkpoint_layout();
 }

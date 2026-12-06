@@ -63,6 +63,7 @@ surfaces = {
         "terminal_revision and mutation_orders": "erase response_stored publication_changed storage_changed",
         "capacity_feedback and slot_revision": "engine_progress_changed save_before_eviction",
         "invalidate_full": "invalidate_saved",
+        "ingress_stop": "request_stop",
         "shutdown_reconciles_eviction": "final_save",
     }),
 }

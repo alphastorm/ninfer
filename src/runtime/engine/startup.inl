@@ -434,8 +434,8 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
          .prefill_signature = signature},
         options.context_cost.preset_path);
     const auto& stats         = instance->model->storage_stats();
-    summary.architecture      = models::architecture_name(setup.architecture());
-    summary.model_name        = setup.definition()->info().name;
+    const auto architecture = setup.architecture();
+    describe_loaded_model(summary, architecture, setup.definition()->info().name);
     summary.prefill_signature = signature;
     std::optional<price_profile::Refusal> price_refusal;
     if (needs_price_profile(options)) {
@@ -478,7 +478,7 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     auto executor = std::make_unique<LocalExecutor<Types>>(std::move(worker), next_session_epoch(),
                                                            options.max_concurrency);
     auto inference = std::make_unique<InferenceInstance<Types>>(
-        setup.definition(), std::move(frontend), std::move(executor), std::move(*prepared_session),
+        architecture, setup.definition(), std::move(frontend), std::move(executor), std::move(*prepared_session),
         std::move(memory));
     return {std::move(inference), std::move(summary), std::move(context_cost.model),
             std::move(price_refusal)};

@@ -4,6 +4,7 @@
 #include "serve/serving_checkpoints.h"
 #include "serve/session_checkpoint_service.h"
 
+#include <barrier>
 #include <fcntl.h>
 #include <thread>
 
@@ -109,16 +110,24 @@ void simultaneous_latest() {
     responses.bind_checkpoints(b);
     responses.put(record(session, "r-2", 2));
     responses.put(record(session, "r-1", 1));
-    std::atomic<bool> done{false};
+    // Race the read and write, not an unbounded polling reader against the writer's mutex.
+    std::barrier round(2);
+    constexpr unsigned end = 67;
     std::thread writer([&] {
-        for (unsigned i = 3; i < 1000; ++i) responses.put(record(session, "r-"+std::to_string(i), i));
-        done.store(true);
+        for (unsigned i = 3; i < end; ++i) {
+            round.arrive_and_wait();
+            responses.put(record(session, "r-"+std::to_string(i), i));
+            round.arrive_and_wait();
+        }
     });
     bool coherent = true;
-    do {
+    for (unsigned i = 3; i < end; ++i) {
+        round.arrive_and_wait();
         const auto t = b.latest_tag(session);
-        coherent &= t && t->publication_order >= 2 && t->tag == "r-"+std::to_string(t->publication_order);
-    } while (!done.load());
+        coherent &= t && (t->publication_order == i-1 || t->publication_order == i) &&
+                    t->tag == "r-"+std::to_string(t->publication_order);
+        round.arrive_and_wait();
+    }
     writer.join();
     check(coherent, "latest combined publication order and tag from different responses");
 }

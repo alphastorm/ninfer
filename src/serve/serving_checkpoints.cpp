@@ -2,6 +2,7 @@
 #include "serve/session_checkpoint_service.h"
 #include "serve/generation_service.h"
 #include "ninfer/build_info.h"
+#include "models/registry.h"
 
 #include <cstdio>
 
@@ -88,7 +89,9 @@ CheckpointIdentity GenerationService::checkpoint_identity(const std::string& mod
         std::string(build.build_profile), std::string(build.build_type), options_.binary_sha256, "linux",
         std::string(build.cxx_compiler), std::string(build.cuda_compiler), std::string(build.cuda_toolkit),
         std::string(build.cuda_architecture)};
-    fp.model = {options_.artifact_sha256, startup_report().load.architecture, model, options_.artifact_sha256};
+    if (Access::loaded_architecture(engine) != models::Architecture::Qwen4)
+        throw std::invalid_argument("unsupported checkpoint model architecture");
+    fp.model = {options_.artifact_sha256, "qwen4", model, options_.artifact_sha256};
     fp.frontend = Access::frontend_identity(engine);
     fp.native_layout = Access::checkpoint_layout(engine);
     fp.engine = Access::engine_identity(engine);

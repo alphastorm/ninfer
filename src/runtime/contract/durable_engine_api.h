@@ -7,6 +7,7 @@
 #include <utility>
 
 namespace ninfer { class Engine; class PreparedPrompt; class GenerationHandle; }
+namespace ninfer::models { enum class Architecture; }
 
 namespace ninfer::runtime {
 
@@ -174,6 +175,7 @@ public:
 // Local generation engines only. Serving never owns a Session or rank resource.
 class CheckpointEngineAccess {
 public:
+    [[nodiscard]] static models::Architecture loaded_architecture(const Engine&);
     [[nodiscard]] static DurableNativeLayout checkpoint_layout(const Engine&);
     [[nodiscard]] static DurableFrontendIdentity frontend_identity(const Engine&);
     [[nodiscard]] static DurableEngineIdentity engine_identity(const Engine&);

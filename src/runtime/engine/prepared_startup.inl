@@ -191,8 +191,8 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
             load.price_rank_profiles.push_back(rank_price_profile(*device, instance->program->plan()));
         });
     }
-    load.architecture           = models::architecture_name(setup.architecture());
-    load.model_name             = setup.definition()->info().name;
+    const auto architecture = setup.architecture();
+    describe_loaded_model(load, architecture, setup.definition()->info().name);
     load.prefill_signature      = setup.prefill_signature(options.prefill_chunk);
     load.artifact_bytes_read    = weights.read_bytes + definition.read_bytes;
     load.host_to_device_bytes   = weights.h2d_bytes;
@@ -218,7 +218,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     auto executor  = std::make_unique<LocalExecutor<Types>>(std::move(worker), next_session_epoch(),
                                                             options.max_concurrency);
     auto inference = std::make_unique<InferenceInstance<Types>>(
-        setup.definition(), std::move(frontend), std::move(executor), std::move(*session),
+        architecture, setup.definition(), std::move(frontend), std::move(executor), std::move(*session),
         std::move(memory));
     return {std::move(inference), std::move(load), std::move(cost.model), std::move(price_refusal)};
 }

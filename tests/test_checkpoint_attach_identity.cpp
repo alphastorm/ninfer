@@ -1,6 +1,7 @@
 #include "fixtures/durable/store_test.h"
 #include "models/registry.h"
 #include "runtime/engine/checkpoint_identity.h"
+#include "runtime/engine/instance.h"
 #include "serve/generation_service.h"
 
 using namespace ninfer;
@@ -17,8 +18,11 @@ Engine::Engine(EngineOptions o) : impl_(std::make_shared<Impl>(Impl{std::move(o)
 Engine::~Engine() = default;
 const EngineOptions& Engine::options() const { return impl_->options; }
 const StartupReport& Engine::startup_report() const {
-    static const StartupReport report{.load = {.architecture = std::string(models::architecture_name(architecture)),
-                                               .model_name = "q4-ninfer"}};
+    static const StartupReport report = [] {
+        StartupReport r;
+        runtime::describe_loaded_model(r.load, architecture, "q4-ninfer");
+        return r;
+    }();
     return report;
 }
 const EngineDescription& Engine::description() const {
@@ -26,6 +30,9 @@ const EngineDescription& Engine::description() const {
         {.domain = ContextMemoryDomain::Host, .capacity_bytes = 4096},
         {.domain = ContextMemoryDomain::Device, .capacity_bytes = 8192}}};
     return report;
+}
+models::Architecture runtime::CheckpointEngineAccess::loaded_architecture(const Engine&) {
+    return architecture;
 }
 runtime::DurableFrontendIdentity runtime::CheckpointEngineAccess::frontend_identity(const Engine& engine) {
     return checkpoint_frontend_identity(qwen4_fixture_loaded_identity(engine.options().enable_vision));
