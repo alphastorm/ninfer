@@ -29,7 +29,7 @@ int pointer_fault(Fault op, std::string_view name) {
     return 0;
 }
 
-void kill_at_pointer(const std::filesystem::path& root, Fault fault, std::string_view tag) {
+void kill_at_pointer(const sv::SessionCheckpointStoreOptions& options, Fault fault, std::string_view tag) {
     int notify[2];
     check(::pipe(notify) == 0, "create publication barrier pipe");
     const auto child = ::fork();
@@ -39,7 +39,7 @@ void kill_at_pointer(const std::filesystem::path& root, Fault fault, std::string
         barrier_fd = notify[1];
         barrier = fault;
         hook.store(pointer_fault);
-        sv::SessionCheckpointStore store(store_options(root), identity(), std::make_shared<FileReadQueue>());
+        sv::SessionCheckpointStore store(options, identity(), std::make_shared<FileReadQueue>());
         const auto result = save(store, snapshot(session, std::string(tag)), new_state);
         const char done = result.committed() ? 'A' : 'R';
         (void)__real_write(notify[1], &done, 1);
@@ -53,7 +53,7 @@ void kill_at_pointer(const std::filesystem::path& root, Fault fault, std::string
     ::close(notify[0]);
     bool excluded = false;
     try {
-        sv::SessionCheckpointStore rival(store_options(root), identity(), std::make_shared<FileReadQueue>());
+        sv::SessionCheckpointStore rival(options, identity(), std::make_shared<FileReadQueue>());
         rival.collect_garbage();
     } catch (const sv::CheckpointFailure& e) { excluded = e.reason == Reason::TransactionBusy; }
     const auto killed = ::kill(child, SIGKILL);
@@ -71,9 +71,9 @@ void publication_faults() {
     const auto old = save(store, snapshot());
     check(old.committed(), "initial checkpoint was not published");
     const auto anchor = read(current(temp.path));
-    auto proof = store.pin_recoverable(session, "resp-a");
+    auto proof = store.pin_recoverable(session, "resp-a").proof;
     validate(*proof->reader());
-    check(proof->attest(), "seed generation guard before rename failures");
+    check(proof->attest() == rt::ProofStatus::Available, "seed generation guard before rename failures");
     for (const int mode : {1, 2, 3}) {
         pointer_renamed = false;
         failure = mode;
@@ -100,7 +100,7 @@ void restart_with_exclusive_root() {
     check(save(sv::SessionCheckpointStore(store_options(temp.path), identity(), queue),
                snapshot(session, "resp-fault"), new_state).committed(), "seed restart generation");
     for (const auto gate : {Fault::BeforeRename, Fault::AfterRename}) {
-        kill_at_pointer(temp.path, gate, "resp-after-kill");
+        kill_at_pointer(store_options(temp.path), gate, "resp-after-kill");
         sv::SessionCheckpointStore reopened(store_options(temp.path), identity(), queue);
         const auto load = reopened.load(session);
         const auto expected = gate == Fault::BeforeRename ? "resp-fault" : "resp-after-kill";
@@ -203,12 +203,12 @@ void pinned_current_and_quota() {
     const auto first = save(sv::SessionCheckpointStore(options, identity(), queue), snapshot());
     options.quota_bytes = 2 * ninfer::io::DurableDirectory::open_root(temp.path, false).tree_bytes();
     sv::SessionCheckpointStore store(options, identity(), queue);
-    auto proof = store.pin_recoverable(session, "resp-a");
+    auto proof = store.pin_recoverable(session, "resp-a").proof;
     check(first.committed() && proof && !proof->try_guard_current(), "generation pin alone authorized reclaim");
-    check(!store.pin_recoverable(session, "different-tag") && !store.pin_recoverable(foreign, "resp-a"),
+    check(!store.pin_recoverable(session, "different-tag").proof && !store.pin_recoverable(foreign, "resp-a").proof,
           "store granted proof for a wrong owner/tag");
     validate(*proof->reader());
-    check(proof->attest(), "complete same-tag proof failed re-attestation");
+    check(proof->attest() == rt::ProofStatus::Available, "complete same-tag proof failed re-attestation");
     auto guard = proof->try_guard_current();
     check(static_cast<bool>(guard), "complete proof failed to acquire exclusion");
     const auto prior = store.load(session);
@@ -223,7 +223,7 @@ void pinned_current_and_quota() {
           "quota revoked an outstanding proof pin");
     guard = {};
     check(save(store, snapshot(session, "resp-b"), new_state).committed(), "valid replacement refused");
-    check(!proof->try_guard_current() && !proof->attest() &&
+    check(!proof->try_guard_current() && proof->attest() == rt::ProofStatus::Rejected &&
           store.erase(session, prior.checkpoint->version).reason == Reason::StaleRevision,
           "freshness guard still authorized a replaced generation");
     auto reread = proof->reader()->fresh_reader();
@@ -259,15 +259,124 @@ void exact_fit_replacement() {
           "replacement charged the retired pointer against its exact-fit quota");
 }
 
+void reopened_quota(bool making_space) {
+    Temp temp;
+    auto options = store_options(temp.path);
+    const auto queue = std::make_shared<FileReadQueue>();
+    const std::string larger(4096, 'r');
+    const auto first = save(sv::SessionCheckpointStore(options, identity(), queue), snapshot(), larger);
+    check(first.committed(), "could not seed acknowledged current");
+    const auto root = ninfer::io::DurableDirectory::open_root(temp.path, false);
+    options.quota_bytes = root.tree_bytes();
+    kill_at_pointer(options, Fault::BeforeRename, "resp-b");
+    sv::SessionCheckpointStore reopened(options, identity(), queue);
+    if (making_space) {
+        const auto next = save(reopened, snapshot(session, "resp-c"));
+        check(next.committed(), "make_space charged an already unlinked scratch marker");
+        const auto disk = reopened.load(session, "resp-c");
+        check(disk.checkpoint && disk.checkpoint->generation == next.generation, "replacement is not current");
+        validate(*disk.checkpoint->engine);
+    } else {
+        reopened.collect_garbage(); // No reader or protected digest.
+        const auto disk = reopened.load(session, "resp-a");
+        check(disk.checkpoint && disk.checkpoint->generation == first.generation,
+              "scratch collection evicted an acknowledged exact-fit current");
+        validate(*disk.checkpoint->engine, larger);
+    }
+    check(root.tree_bytes() <= options.quota_bytes, "reopened scratch cleanup left usage above quota");
+}
+
+void scratch_marker_sync_fit(bool fits) {
+    Temp temp;
+    auto options = store_options(temp.path);
+    const auto queue = std::make_shared<FileReadQueue>();
+    const auto first = save(sv::SessionCheckpointStore(options, identity(), queue), snapshot());
+    check(first.committed(), "could not seed acknowledged current");
+    const auto root = ninfer::io::DurableDirectory::open_root(temp.path, false);
+    const auto live = root.tree_bytes();
+    // Two identical live footprints fit, even if the unlinked marker returns.
+    options.quota_bytes = 2 * live + std::filesystem::file_size(current(temp.path)) - !fits;
+    kill_at_pointer(options, Fault::BeforeRename, "resp-b");
+    sv::SessionCheckpointStore reopened(options, identity(), queue);
+    check(reopened.load(session).checkpoint.value().generation == first.generation, "could not cache current");
+    static bool faulted;
+    faulted = false;
+    hook.store(+[](Fault op, std::string_view name) {
+        if (op == Fault::Sync && name.ends_with(session) && !std::exchange(faulted, true)) return EIO;
+        return 0;
+    });
+    const auto next = save(reopened, snapshot(foreign));
+    hook.store(nullptr);
+    check(faulted, "did not reach marker directory sync");
+    if (fits) {
+        check(next.committed(), "marker sync error skipped independently sufficient tombstone cleanup");
+        check(reopened.load(foreign).checkpoint.value().generation == next.generation, "new current was not retained");
+    } else {
+        check(!next.committed() && next.reason == Reason::IoUnavailable && reopened.load(foreign).state == Load::Missing,
+              "unconfirmed marker unlink proved a fit");
+    }
+    check(reopened.load(session).checkpoint.value().generation == first.generation, "scratch cleanup lost old current");
+}
+
+void retained_marker_credit() {
+    Temp temp;
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    check(save(store, snapshot()).committed(), "could not seed reclaimable generation");
+    const auto root = ninfer::io::DurableDirectory::open_root(temp.path, false);
+    const auto bytes = root.tree_bytes();
+    check(store.erase(session, store.load(session).checkpoint->version).erased, "could not retire current");
+    const auto before = store.terminal().storage();
+    hook.store(+[](Fault op, std::string_view name) { return op == Fault::BeforeRename && name == "current" ? EIO : 0; });
+    const auto failed = save(store, snapshot());
+    hook.store(nullptr);
+    check(failed.reason == Reason::IoUnavailable && !store.may_hold(session) && root.tree_bytes() == bytes,
+          "failed replacement did not retain exactly the independently reclaimed footprint");
+    check(store.terminal().storage() == before, "surviving marker funded a storage retry without freeing space");
+
+    // Repeat with the same footprint, but fail just after the pointer move.
+    // The marker now replaces the prior current pointer; those bytes really left.
+    store.collect_garbage();
+    check(save(store, snapshot(foreign)).committed() && save(store, snapshot()).committed() &&
+          store.erase(session, store.load(session).checkpoint->version).erased, "could not reseed reclaimed bytes");
+    const auto occupied = root.tree_bytes();
+    const auto prior = store.terminal().storage();
+    hook.store(+[](Fault op, std::string_view name) { return op == Fault::AfterRename && name == "current" ? EIO : 0; });
+    const auto moved = save(store, snapshot(foreign));
+    hook.store(nullptr);
+    check(moved.reason == Reason::IoUnavailable && root.tree_bytes() == occupied - read(current(temp.path, foreign)).size() &&
+          store.terminal().storage() == prior + 1, "displaced current pointer hid real net reclamation");
+}
+
+void durable_marker_cleanup() {
+    Temp temp;
+    sv::SessionCheckpointStore store(store_options(temp.path), identity(), std::make_shared<FileReadQueue>());
+    // Refuse before the pointer move. Private removal unlinks the generation
+    // but cannot sync its parent, leaving the original marker in place.
+    const auto failed = store.save(snapshot(), [](auto& w) { return stream(w); }, [](auto, const auto&) {
+        hook.store(+[](Fault op, std::string_view name) { return op == Fault::Sync && name.ends_with("/generations") ? EIO : 0; });
+        return rt::DurablePublicationResult{};
+    });
+    const auto dir = generations(temp.path);
+    std::filesystem::path marker;
+    for (const auto& entry : std::filesystem::directory_iterator(dir.parent_path()))
+        if (entry.path().filename().string().starts_with(".current-")) marker = entry.path();
+    check(!failed.committed() && std::filesystem::is_empty(dir) && !marker.empty(), "missing unconfirmed removal");
+    store.collect_garbage();
+    hook.store(nullptr);
+    check(std::filesystem::exists(marker), "sweep removed the marker without syncing the absent generation");
+    store.collect_garbage();
+    check(!std::filesystem::exists(marker), "confirmed removal failed to release its marker");
+}
+
 void export_proof_survives_quota_planning() {
     Temp temp;
     auto options = store_options(temp.path);
     options.quota_bytes = 9000;
     sv::SessionCheckpointStore store(options, identity(), std::make_shared<FileReadQueue>());
     check(save(store, snapshot()).committed(), "could not seed quota victim proof");
-    auto proof = store.pin_recoverable(session, "resp-a");
+    auto proof = store.pin_recoverable(session, "resp-a").proof;
     validate(*proof->reader());
-    check(proof->attest(), "victim proof could not re-attest");
+    check(proof->attest() == rt::ProofStatus::Available, "victim proof could not re-attest");
     auto only_pin = proof->reader();
     proof.reset();
     const std::string large(4000, 'l');
@@ -298,8 +407,20 @@ void unavailable_queue_has_no_fallback() {
 }
 } // namespace
 
-int main() {
-    return run([] {
+int main(int argc, char** argv) {
+    return run([&] {
+        if (argc == 2) {
+            const std::string_view name = argv[1];
+            if (name == "reopened_gc_quota") return reopened_quota(false);
+            if (name == "reopened_save_quota") return reopened_quota(true);
+            if (name == "scratch_marker_sync_fit") {
+                scratch_marker_sync_fit(false);
+                return scratch_marker_sync_fit(true);
+            }
+            if (name == "retained_marker_credit") return retained_marker_credit();
+            if (name == "durable_marker_cleanup") return durable_marker_cleanup();
+            throw std::runtime_error("unknown checkpoint store case");
+        }
         publication_faults();
         gc_requires_confirmed_pointer();
         restart_with_exclusive_root();

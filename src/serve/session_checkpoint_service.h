@@ -111,7 +111,7 @@ public:
     [[nodiscard]] bool allows_pressure_loss() const noexcept override { return automatic_.allows_pressure_loss(); }
     void save_before_eviction(std::span<runtime::PressureCheckpointVictim>) noexcept override;
     runtime::PressureCheckpointOutcome invalidate_saved(std::string_view session, std::string_view tag) noexcept override;
-    [[nodiscard]] std::unique_ptr<runtime::ReclaimableSessionProof>
+    [[nodiscard]] runtime::ProofLookup
     pin_recoverable(std::string_view session, std::string_view tag) const noexcept override;
 
 private:
